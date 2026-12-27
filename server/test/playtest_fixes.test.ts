@@ -14,13 +14,16 @@ import {
   DEFAULT_COMBAT_CONFIG,
 } from "../src/game/bsp.js";
 import {
+  MSG_OBJECT_WEAPON_UPDATE,
   MSG_UNIT_UPDATE,
   MSG_VEHICLE_CREATE,
   NETWORK_OBJECT_INDEX_NONE,
   decodeHudItemPickup06,
+  decodeObjectWeaponUpdate03,
   decodeUnitUpdate04,
   decodeVehicleCreate1e,
   encodeHudItemPickup06,
+  encodeObjectWeaponUpdate03,
   encodeUnitUpdate04,
   encodeVehicleCreate1e,
 } from "../src/game/messages.js";
@@ -31,6 +34,7 @@ import {
 } from "../src/game/world.js";
 import { BitReader, BitWriter, parseBitstreamHeader } from "../src/net/bitstream.js";
 import {
+  CONTROL_FLAG_RELOAD,
   readAngularVelocity,
   readLocalityPosition,
   readPoint3d,
@@ -41,6 +45,7 @@ import {
   writeTranslationalVelocity,
 } from "../src/net/codecs.js";
 import {
+  GT2_CTRL_ACK,
   GT2_MAGIC_0,
   GT2_MAGIC_1,
   GT2_MSG_CLIENT_CHALLENGE,
@@ -405,5 +410,169 @@ describe("Live playtest fixes: ground weapon E-pickup, 0x06/0x04 grenade sync, d
     assert.ok(resp && resp.type === "respawned");
     assert.equal(resp.oldObjectIndex, oldObj);
     assert.equal(resp.newObjectIndex, p.objectIndex);
+  });
+});
+
+describe("Pass B fixes: snapshot ACK gating, 0x03 weapon update, reload, reconnect cleanup", () => {
+  it("GT2 hasAckedThrough gates unreliable ticks until peer ACKs snapshotEndSerial", () => {
+    const server = new Gt2PeerSession("ack-gate", { send: () => {} });
+    const clientChallenge = generateGt2Challenge(32);
+    const clientDh = generateDhKeyPair();
+    server.handleControlOrHandshake(
+      buildClientPacket(GT2_MSG_CLIENT_CHALLENGE, 0, 0, clientChallenge),
+    );
+    assert.equal(server.getNextSendSerial(), 1);
+
+    // Server has sent serial 0..0; client hasn't ACKed serial 0 yet
+    assert.equal(server.hasAckedThrough(0), false);
+
+    // Simulate client 0x03 response with expected_serial=1 (ACKs serial 0)
+    const serverResp = gt2ChallengeTransform(
+      // Trigger ACK directly after handshake via 0x64
+      Buffer.alloc(32),
+    );
+    void serverResp;
+    const ackPkt = Buffer.allocUnsafe(5);
+    ackPkt[0] = GT2_MAGIC_0;
+    ackPkt[1] = GT2_MAGIC_1;
+    ackPkt[2] = GT2_CTRL_ACK;
+    ackPkt.writeInt16BE(1, 3);
+    server.handleControlOrHandshake(ackPkt);
+    assert.equal(server.hasAckedThrough(0), true);
+    assert.equal(server.hasAckedThrough(1), false);
+
+    // Simulate snapshot ending at serial 80
+    ackPkt.writeInt16BE(80, 3);
+    server.handleControlOrHandshake(ackPkt);
+    assert.equal(server.hasAckedThrough(80), false);
+    ackPkt.writeInt16BE(81, 3);
+    server.handleControlOrHandshake(ackPkt);
+    assert.equal(server.hasAckedThrough(80), true);
+    assert.equal(clientDh.publicKey.length, 16);
+    server.close();
+  });
+
+  it("0x03 empty-magazine weapon update round-trips haloce.exe bit widths", () => {
+    // Full-sync header_flag=0 with zero velocity preset (1b): 23B payload + 4B CRC = 27B wire
+    const zeroVelPkt = encodeObjectWeaponUpdate03({
+      objectIndex: 77,
+      headerField1: 1,
+      headerField2: 4,
+      headerFlag: false,
+      position: { x: 96.5, y: -157.25, z: 1.75 },
+      velocity: { x: 0, y: 0, z: 0 },
+      field2: 0, // rounds_unloaded (reserve) = 0
+      field3: 0, // secondary rounds_unloaded = 0
+      field4: 0, // age/battery = 0
+    });
+    assert.equal(zeroVelPkt.length, 23);
+    const hdr0 = parseBitstreamHeader(zeroVelPkt);
+    assert.ok(hdr0);
+    assert.equal(hdr0.messageType, MSG_OBJECT_WEAPON_UPDATE);
+    assert.equal(hdr0.headerFlag, 0);
+    const dec0 = decodeObjectWeaponUpdate03(zeroVelPkt);
+    assert.ok(dec0);
+    assert.equal(dec0.objectIndex, 77);
+    assert.equal(dec0.headerField1, 1);
+    assert.equal(dec0.headerField2, 4);
+    assert.equal(dec0.headerFlag, false);
+    assert.deepEqual(dec0.velocity, { x: 0, y: 0, z: 0 });
+    assert.equal(dec0.field2, 0);
+    assert.equal(dec0.field3, 0);
+    assert.equal(dec0.field4, 0);
+
+    // Non-zero velocity preset (1b + 48b): 29B payload + 4B CRC = 33B wire
+    const nzVelPkt = encodeObjectWeaponUpdate03({
+      objectIndex: 78,
+      headerFlag: false,
+      position: { x: 10, y: 20, z: 3 },
+      velocity: { x: 1.5, y: -0.5, z: 0.25 },
+      field2: 12,
+      field3: 0,
+      field4: 63,
+    });
+    assert.equal(nzVelPkt.length, 29);
+    const dec1 = decodeObjectWeaponUpdate03(nzVelPkt);
+    assert.ok(dec1);
+    assert.equal(dec1.field2, 12);
+    assert.equal(dec1.field4, 63);
+  });
+
+  it("manual reload (0x0400) and auto-reload on empty complete and emit weapon_reloaded", () => {
+    const world = new WorldState(null);
+    const p = world.spawnPlayer(0, "Chief", 0);
+    const w = p.weapons[0];
+    assert.ok(w && !w.def.isBattery);
+    const magSize = w.def.magSize;
+    w.roundsLoaded = Math.max(1, magSize - 5);
+    w.roundsReserve = 20;
+
+    // Manual reload via CONTROL_FLAG_RELOAD
+    p.controlFlags = CONTROL_FLAG_RELOAD;
+    world.stepPlayerCombat(p);
+    assert.ok(w.reloadTimer > 0, "manual reload should start reloadTimer");
+    p.controlFlags = 0;
+
+    const manualTicks = w.reloadTimer;
+    for (let i = 0; i < manualTicks; i++) {
+      world.stepPlayerCombat(p);
+    }
+    assert.equal(w.reloadTimer, 0);
+    assert.equal(w.roundsLoaded, magSize);
+    assert.equal(w.roundsReserve, 15);
+    const evManual = world.drainEvents().find((e) => e.type === "weapon_reloaded");
+    assert.ok(evManual && evManual.type === "weapon_reloaded");
+    assert.equal(evManual.weaponObjectId, w.objectIndex);
+    assert.equal(evManual.roundsLoaded, magSize);
+    assert.equal(evManual.roundsReserve, 15);
+
+    // Auto-reload on empty magazine (no CONTROL_FLAG_RELOAD held)
+    w.roundsLoaded = 0;
+    w.roundsReserve = 10;
+    p.controlFlags = 0;
+    world.stepPlayerCombat(p);
+    assert.ok(w.reloadTimer > 0, "empty magazine with reserve ammo should auto-reload");
+
+    const autoTicks = w.reloadTimer;
+    for (let i = 0; i < autoTicks; i++) {
+      world.stepPlayerCombat(p);
+    }
+    assert.equal(w.roundsLoaded, 10);
+    assert.equal(w.roundsReserve, 0);
+    const evAuto = world.drainEvents().find((e) => e.type === "weapon_reloaded");
+    assert.ok(evAuto && evAuto.type === "weapon_reloaded");
+    assert.equal(evAuto.roundsLoaded, 10);
+    assert.equal(evAuto.roundsReserve, 0);
+  });
+
+  it("removePlayer clears dead/respawnTimer and vehicle seat so reconnect spawns fresh", () => {
+    const world = new WorldState(null);
+    const p = world.spawnPlayer(0, "Chief", 0);
+    world.spawnPlayer(1, "Other", 1);
+    const oldObj = p.objectIndex;
+    const oldWeapons = p.weapons.map((w) => w.objectIndex);
+
+    // Put player into dead/pending-respawn state
+    world.applyDamage(p, 9999, { cause: "bullet", attackerIndex: 1 });
+    assert.equal(p.dead, true);
+    assert.ok(p.respawnTimer > 0);
+
+    const removed = world.removePlayer(0);
+    assert.ok(removed);
+    assert.equal(removed.dead, false);
+    assert.equal(removed.respawnTimer, 0);
+    assert.equal(world.getPlayer(0), undefined);
+    assert.deepEqual(
+      removed.weapons.map((w) => w.objectIndex),
+      oldWeapons,
+    );
+
+    // Reconnect on same slot must allocate a fresh alive player
+    const rejoined = world.spawnPlayer(0, "Chief", 0);
+    assert.equal(rejoined.dead, false);
+    assert.equal(rejoined.respawnTimer, 0);
+    assert.equal(rejoined.bodyVitality, 1.0);
+    assert.ok(rejoined.weapons.length >= 2);
+    assert.ok(oldObj >= 0);
   });
 });

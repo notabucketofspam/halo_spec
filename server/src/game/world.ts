@@ -594,6 +594,16 @@ export interface EntityDespawnedEvent {
   kind: "weapon" | "corpse";
 }
 
+export interface WeaponReloadedEvent {
+  type: "weapon_reloaded";
+  playerIndex: number;
+  objectIndex: number;
+  weaponObjectId: number;
+  roundsLoaded: number;
+  roundsReserve: number;
+  age: number;
+}
+
 export interface VehicleResetEvent {
   type: "vehicle_reset";
   vehicleId: number;
@@ -607,6 +617,7 @@ export type WorldLifecycleEvent =
   | PlayerRespawnedEvent
   | PlayerVitalitySyncEvent
   | WeaponSwappedEvent
+  | WeaponReloadedEvent
   | MeleeAttackEvent
   | GrenadeThrownEvent
   | ProjectileDetonatedEvent
@@ -1232,6 +1243,40 @@ export class WorldState {
     if (!state) {
       return null;
     }
+    // Clear vehicle occupancy if the disconnecting player was seated
+    if (state.vehicleId !== null) {
+      const veh = this.vehicles.get(state.vehicleId);
+      if (veh && state.seatIndex >= 0 && state.seatIndex < veh.occupants.length) {
+        veh.occupants[state.seatIndex] = null;
+      }
+      state.vehicleId = null;
+      state.seatIndex = -1;
+    }
+    // Drop any carried objectives (CTF flag / Oddball)
+    for (const flag of this.ctfFlags.values()) {
+      if (flag.carrierPlayerIndex === playerIndex) {
+        flag.carrierPlayerIndex = null;
+        flag.position = { x: state.position.x, y: state.position.y, z: state.position.z };
+        flag.atHome = false;
+        flag.dropResetTicks = CTF_FLAG_AUTO_RESET_TICKS;
+      }
+    }
+    if (this.oddball && this.oddball.carrierPlayerIndex === playerIndex) {
+      this.oddball.carrierPlayerIndex = null;
+      this.oddball.position = { x: state.position.x, y: state.position.y, z: state.position.z };
+      this.oddball.dropResetTicks = ODDBALL_DROP_RESET_TICKS;
+    }
+    // Clear stuck projectiles referencing this player
+    for (const proj of this.activeProjectiles) {
+      if (proj.stuckToPlayerIndex === playerIndex) {
+        proj.stuckToPlayerIndex = null;
+      }
+    }
+    // Clear any pending dead / respawn state
+    state.dead = false;
+    state.respawnTimer = 0;
+    state.holdingSkull = false;
+
     this.freeObjectIndex(state.objectIndex);
     for (const w of state.weapons) {
       this.freeObjectIndex(w.objectIndex);
@@ -2093,6 +2138,17 @@ export class WorldState {
           const transfer = Math.min(needed, w.roundsReserve);
           w.roundsLoaded += transfer;
           w.roundsReserve -= transfer;
+          if (transfer > 0) {
+            this.pendingEvents.push({
+              type: "weapon_reloaded",
+              playerIndex: p.playerIndex,
+              objectIndex: p.objectIndex,
+              weaponObjectId: w.objectIndex,
+              roundsLoaded: w.roundsLoaded,
+              roundsReserve: w.roundsReserve,
+              age: w.age,
+            });
+          }
         }
       }
     }
@@ -2117,12 +2173,15 @@ export class WorldState {
 
     const active = p.weapons[p.weaponIndex];
     if (active) {
-      // Reload
-      if (
+      // Manual reload (R / 0x0400) or auto-reload on empty magazine
+      const wantsManualReload =
         (cur & CONTROL_FLAG_RELOAD) !== 0 &&
+        active.roundsLoaded < active.def.magSize;
+      const needsAutoReload = active.roundsLoaded <= 0;
+      if (
+        (wantsManualReload || needsAutoReload) &&
         !active.def.isBattery &&
         active.reloadTimer <= 0 &&
-        active.roundsLoaded < active.def.magSize &&
         active.roundsReserve > 0
       ) {
         const reloadSec = active.def.chamberTimeSec > 0 ? active.def.chamberTimeSec : 1.0;

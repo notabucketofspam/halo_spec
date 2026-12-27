@@ -46,6 +46,7 @@ import {
   encodeMapReset17,
   encodeMotd36,
   encodeObjectDelete00,
+  encodeObjectWeaponUpdate03,
   encodeOddballScoreboard12,
   encodePlayerActionEvent0a,
   encodePlayerAdd07,
@@ -189,6 +190,8 @@ interface ClientSlot {
   flags: number;
   challenge: Buffer;
   player: RosterPlayer | null;
+  snapshotEndSerial?: number;
+  postSnapshotSeen?: boolean;
 }
 
 const cli = parseCliArgs(process.argv.slice(2));
@@ -287,6 +290,53 @@ function rejectClient(peer: Gt2PeerSession, reasonCode: number): void {
   console.log(`[REJECT] ${peer.id} reason=0x${reasonCode.toString(16).padStart(2, "0")} (${label})`);
   peer.sendReliablePayload(encodeMachineRejected06(reasonCode));
   peer.scheduleClose(1000);
+}
+
+function isPeerSnapshotSynced(slot: ClientSlot, peer: Gt2PeerSession): boolean {
+  if (slot.postSnapshotSeen) {
+    return true;
+  }
+  if (slot.snapshotEndSerial === undefined) {
+    return false;
+  }
+  return peer.hasAckedThrough(slot.snapshotEndSerial);
+}
+
+function logUnreliableTx(
+  msgId: number,
+  peerId: string,
+  payload: Buffer,
+  objectIndex?: number,
+): void {
+  if (!cli.verbose) {
+    return;
+  }
+  const msgHex = `0x${msgId.toString(16).padStart(2, "0")}`;
+  const objPart = objectIndex !== undefined ? ` obj=${objectIndex}` : "";
+  console.log(
+    `[tx] ${peerId} ${msgHex}${objPart} len=${payload.length} wireLen=${payload.length + 4} hex=${payload.toString("hex")}`,
+  );
+}
+
+function cleanupPeerSlot(id: string): void {
+  pendingChallenges.delete(id);
+  const slot = findSlotByPeer(id);
+  if (slot) {
+    actionTickCounts.delete(slot.index);
+    const removed = world.removePlayer(slot.index);
+    slot.flags = 0;
+    slot.snapshotEndSerial = undefined;
+    slot.postSnapshotSeen = false;
+    slots[slot.index] = null;
+    updateNumPlayers();
+    if (removed) {
+      broadcastReliable(encodeObjectDelete00(removed.objectIndex));
+      for (const w of removed.weapons) {
+        broadcastReliable(encodeObjectDelete00(w.objectIndex));
+      }
+    }
+  }
+  peers.delete(id);
 }
 
 function getReadySlots(): ClientSlot[] {
@@ -408,6 +458,27 @@ function flushWorldEvents(): void {
     }
     if (ev.type === "entity_despawned") {
       broadcastReliable(encodeObjectDelete00(ev.objectIndex));
+      continue;
+    }
+    if (ev.type === "weapon_reloaded") {
+      const p = world.getPlayer(ev.playerIndex);
+      const pkt03 = encodeObjectWeaponUpdate03({
+        objectIndex: ev.weaponObjectId,
+        headerField1: 0,
+        headerField2: 0,
+        headerFlag: false,
+        position: p ? p.position : { x: 0, y: 0, z: 0 },
+        velocity: { x: 0, y: 0, z: 0 },
+        field2: ev.roundsReserve,
+        field3: 0,
+        field4: Math.max(0, Math.min(63, Math.round(ev.age * 63))),
+      });
+      if (cli.verbose) {
+        console.log(
+          `[tx] 0x03 weaponReload obj=${ev.weaponObjectId} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt03.length} hex=${pkt03.toString("hex")}`,
+        );
+      }
+      broadcastReliable(pkt03);
       continue;
     }
     if (ev.type === "vehicle_reset") {
@@ -837,10 +908,16 @@ function flushWorldEvents(): void {
         const respawnSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
         if (respawnSlot) {
           const respawnPeer = peers.get(respawnSlot.peerId);
-          respawned.localSeq = (respawned.localSeq + 1) & 0x1f;
-          respawnPeer?.sendUnreliablePayload(
-            encodeLocalPlayerPos23(respawned.localSeq, respawned.updateId, respawned.position),
-          );
+          if (respawnPeer && isPeerSnapshotSynced(respawnSlot, respawnPeer)) {
+            respawned.localSeq = (respawned.localSeq + 1) & 0x1f;
+            const pkt23 = encodeLocalPlayerPos23(
+              respawned.localSeq,
+              respawned.updateId,
+              respawned.position,
+            );
+            logUnreliableTx(0x23, respawnPeer.id, pkt23, respawned.objectIndex);
+            respawnPeer.sendUnreliablePayload(pkt23);
+          }
         }
       }
     }
@@ -982,6 +1059,7 @@ function handleBitstreamGamePayload(peer: Gt2PeerSession, payload: Buffer): void
   }
 
   if (hdr.messageType === MSG_CLIENT_INPUT) {
+    slot.postSnapshotSeen = true;
     if (world.matchState !== 0) {
       return;
     }
@@ -1058,6 +1136,10 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
   );
 
   if (frame.packetType === CH0_PKT_CLIENT_PING) {
+    const pingSlot = findSlotByPeer(peer.id);
+    if (pingSlot && (pingSlot.flags & SLOT_FLAG_READY) !== 0) {
+      pingSlot.postSnapshotSeen = true;
+    }
     const ping = parseClientPing01(frame.payload);
     if (!ping) {
       logVerbose("<-", peer.id, payload.length, "CH0", "parse_error=invalid_client_ping_01");
@@ -1285,8 +1367,11 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       );
       actionTickCounts.set(spawned.playerIndex, 2);
     }
-    // Mark peer fully ready ONLY after the entire initial snapshot (0x36/0x1e/0x1f/0x20/0x07/0x15/0x1d/0x08/0x1b/0x26)
-    // has been emitted so simTimer never sends premature unreliable 0x26/0x23/0x05 packets.
+    // Mark peer ready ONLY after the entire initial snapshot (0x36/0x1e/0x1f/0x20/0x07/0x15/0x1d/0x08/0x1b/0x26)
+    // has been emitted. Unreliable ticks remain gated until the client ACKs snapshotEndSerial
+    // OR sends its first post-snapshot packet (CH0 0x01 / CH1 0x0d).
+    slot.snapshotEndSerial = (peer.getNextSendSerial() - 1) & 0x7fff;
+    slot.postSnapshotSeen = false;
     slot.flags |= SLOT_FLAG_READY;
   }
 }
@@ -1320,17 +1405,7 @@ function getOrCreatePeer(peerId: string, address: string, rport: number): Gt2Pee
             );
           }
         } else if (next === "closed") {
-          pendingChallenges.delete(id);
-          const slot = findSlotByPeer(id);
-          if (slot) {
-            const removed = world.removePlayer(slot.index);
-            slots[slot.index] = null;
-            updateNumPlayers();
-            if (removed) {
-              broadcastReliable(encodeObjectDelete00(removed.objectIndex));
-            }
-          }
-          peers.delete(id);
+          cleanupPeerSlot(id);
         }
       },
       onGamePayload(id, payload, _reliable) {
@@ -1417,10 +1492,16 @@ socket.on("message", (msg, rinfo) => {
       return;
     }
 
-    const peer =
-      msg[2] === GT2_MSG_CLIENT_CHALLENGE
-        ? getOrCreatePeer(peerId, rinfo.address, rinfo.port)
-        : peers.get(peerId);
+    let peer: Gt2PeerSession | undefined;
+    if (msg[2] === GT2_MSG_CLIENT_CHALLENGE) {
+      const existingPeer = peers.get(peerId);
+      if (existingPeer && existingPeer.state === "connected") {
+        cleanupPeerSlot(peerId);
+      }
+      peer = getOrCreatePeer(peerId, rinfo.address, rinfo.port);
+    } else {
+      peer = peers.get(peerId);
+    }
 
     if (peer) {
       peer.handleControlOrHandshake(msg);
@@ -1469,20 +1550,23 @@ const simTimer = setInterval(() => {
     if (!peer || !self) {
       continue;
     }
+    if (!isPeerSnapshotSynced(slot, peer)) {
+      continue;
+    }
 
     // Emit 30 Hz unreliable 0x26 to keep DAT_00692ea0 advancing in haloce.exe.
     if (cli.snapshotSteps >= 7) {
       const slotTick = actionTickCounts.get(slot.index) ?? 1;
-      peer.sendUnreliablePayload(
-        encodeRemotePlayerActionUpdate26(actionUpdate26Seq, 0, 0, {
-          updateTickCount: slotTick,
-          controlFlags: self.controlFlags,
-          aimNormal: world.aimNormal(self),
-          digitalThrottle: self.digitalThrottle,
-          weaponIndex: self.weaponIndex,
-          grenadeIndex: self.grenadeIndex,
-        }),
-      );
+      const pkt26 = encodeRemotePlayerActionUpdate26(actionUpdate26Seq, 0, 0, {
+        updateTickCount: slotTick,
+        controlFlags: self.controlFlags,
+        aimNormal: world.aimNormal(self),
+        digitalThrottle: self.digitalThrottle,
+        weaponIndex: self.weaponIndex,
+        grenadeIndex: self.grenadeIndex,
+      });
+      logUnreliableTx(0x26, peer.id, pkt26, self.objectIndex);
+      peer.sendUnreliablePayload(pkt26);
       actionTickCounts.set(slot.index, (slotTick + 1) & 0x1f);
     }
 
@@ -1490,21 +1574,21 @@ const simTimer = setInterval(() => {
       if (other.playerIndex === self.playerIndex) {
         continue;
       }
-      peer.sendUnreliablePayload(
-        encodeRemotePlayerState29({
-          playerIndex: other.playerIndex + 1,
-          updateId: other.updateId,
-          baselineId: other.baselineId,
-          remoteSeq: other.remoteSeq,
-          updateTickCount: other.updateTickCount,
-          controlFlags: other.controlFlags,
-          aimNormal: world.aimNormal(other),
-          digitalThrottle: other.digitalThrottle,
-          weaponIndex: other.weaponIndex,
-          grenadeIndex: other.grenadeIndex,
-          position: other.position,
-        }),
-      );
+      const pkt29 = encodeRemotePlayerState29({
+        playerIndex: other.playerIndex + 1,
+        updateId: other.updateId,
+        baselineId: other.baselineId,
+        remoteSeq: other.remoteSeq,
+        updateTickCount: other.updateTickCount,
+        controlFlags: other.controlFlags,
+        aimNormal: world.aimNormal(other),
+        digitalThrottle: other.digitalThrottle,
+        weaponIndex: other.weaponIndex,
+        grenadeIndex: other.grenadeIndex,
+        position: other.position,
+      });
+      logUnreliableTx(0x29, peer.id, pkt29, other.objectIndex);
+      peer.sendUnreliablePayload(pkt29);
     }
   }
   simTickCount += 1;
@@ -1530,8 +1614,8 @@ const simTimer = setInterval(() => {
         const driverSlot = ready.find((s) => s.index === driver.playerIndex);
         if (driverSlot) {
           const driverPeer = peers.get(driverSlot.peerId);
-          driverPeer?.sendUnreliablePayload(
-            encodeLocalPlayerVehicleUpdate24({
+          if (driverPeer && isPeerSnapshotSynced(driverSlot, driverPeer)) {
+            const pkt24 = encodeLocalPlayerVehicleUpdate24({
               localSeq: driver.localSeq,
               updateId: driver.prevUpdateId,
               objectIndex: veh.objectIndex,
@@ -1540,9 +1624,11 @@ const simTimer = setInterval(() => {
               angularVelocity: veh.angularVelocity,
               forward: veh.forward,
               up: veh.up,
-            }),
-          );
-          driver.localSeq = (driver.localSeq + 1) & 0x1f;
+            });
+            logUnreliableTx(0x24, driverPeer.id, pkt24, veh.objectIndex);
+            driverPeer.sendUnreliablePayload(pkt24);
+            driver.localSeq = (driver.localSeq + 1) & 0x1f;
+          }
         }
       }
 
@@ -1581,8 +1667,13 @@ const simTimer = setInterval(() => {
             continue;
           }
           const observerPeer = peers.get(observer.peerId);
-          observerPeer?.sendUnreliablePayload(pkt28);
-          observerPeer?.sendUnreliablePayload(pkt2a);
+          if (!observerPeer || !isPeerSnapshotSynced(observer, observerPeer)) {
+            continue;
+          }
+          logUnreliableTx(0x28, observerPeer.id, pkt28, veh.objectIndex);
+          observerPeer.sendUnreliablePayload(pkt28);
+          logUnreliableTx(0x2a, observerPeer.id, pkt2a, veh.objectIndex);
+          observerPeer.sendUnreliablePayload(pkt2a);
         }
       }
     }
@@ -1609,14 +1700,13 @@ const simTimer = setInterval(() => {
         forward: veh.forward,
         up: veh.up,
       });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x05 vehicleUpdate obj=${veh.objectIndex} len=${pkt05.length} hex=${pkt05.toString("hex")}`,
-        );
-      }
       for (const observer of ready) {
         const observerPeer = peers.get(observer.peerId);
-        observerPeer?.sendUnreliablePayload(pkt05);
+        if (!observerPeer || !isPeerSnapshotSynced(observer, observerPeer)) {
+          continue;
+        }
+        logUnreliableTx(0x05, observerPeer.id, pkt05, veh.objectIndex);
+        observerPeer.sendUnreliablePayload(pkt05);
       }
     }
   }

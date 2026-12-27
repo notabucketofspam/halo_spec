@@ -64,9 +64,26 @@ export class Gt2PeerSession {
   private teaKey: TeaKey | null = null;
 
   private sendSerial = 0;
+  private peerExpectedSerial = 0;
   private expectedRecvSerial = 0;
   private pendingReliable = new Map<number, Buffer>();
   private closeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Next reliable serial number that will be assigned (15-bit, wraps at 0x8000). */
+  getNextSendSerial(): number {
+    return this.sendSerial;
+  }
+
+  /** Highest `expected_serial` ACKed by the remote peer so far. */
+  getPeerExpectedSerial(): number {
+    return this.peerExpectedSerial;
+  }
+
+  /** Returns true once the peer has ACKed `serial` (i.e. `expected_serial > serial` mod 0x8000). */
+  hasAckedThrough(serial: number): boolean {
+    const needed = (serial + 1) & 0x7fff;
+    return ((this.peerExpectedSerial - needed) & 0x7fff) < 0x4000;
+  }
 
   constructor(id: string, callbacks: Gt2PeerCallbacks) {
     this.id = id;
@@ -161,6 +178,10 @@ export class Gt2PeerSession {
   }
 
   private dropAckedUpTo(expectedSerial: number): void {
+    const norm = expectedSerial & 0x7fff;
+    if (((norm - this.peerExpectedSerial) & 0x7fff) < 0x4000) {
+      this.peerExpectedSerial = norm;
+    }
     for (const serial of this.pendingReliable.keys()) {
       if (serial < expectedSerial) {
         this.pendingReliable.delete(serial);
@@ -277,6 +298,7 @@ export class Gt2PeerSession {
         );
       } else {
         this.sendSerial = 0;
+        this.peerExpectedSerial = 0;
         this.expectedRecvSerial = (serial + 1) & 0x7fff;
         this.serverChallenge = generateGt2Challenge(32);
         this.dhKeyPair = generateDhKeyPair();
