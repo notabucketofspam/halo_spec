@@ -4553,6 +4553,16 @@ export class WorldState {
       if (dx * dx + dy * dy + dz * dz > r2) continue;
       if (!sp.activeWeaponDef) continue;
 
+      // Never pick up or swap a weapon the player is already holding (same objectIndex or definitionIndex).
+      const alreadyHeld = p.weapons.some(
+        (w) =>
+          w.objectIndex === sp.objectIndex ||
+          w.definitionIndex === sp.activeWeaponDef!.datum,
+      );
+      if (alreadyHeld) {
+        continue;
+      }
+
       // Bind the EXISTING ground weapon's objectIndex into the player's inventory
       // instead of allocating a duplicate 0x20 weapon object.
       const groundObjIdx = sp.objectIndex;

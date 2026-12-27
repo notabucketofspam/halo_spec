@@ -1606,7 +1606,7 @@ const simTimer = setInterval(() => {
         continue;
       }
       const driver = world.getPlayer(driverId);
-      if (!driver || driver.dead) {
+      if (!driver || driver.dead || driver.vehicleId !== veh.id || driver.seatIndex !== 0) {
         continue;
       }
 
