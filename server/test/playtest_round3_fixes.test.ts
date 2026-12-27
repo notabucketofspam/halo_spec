@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  decodeLocalPlayerVehicleUpdate24,
+  decodeUnitVehicleEnterExit09,
+  decodeVehicleUpdate05,
+  encodeLocalPlayerVehicleUpdate24,
+  encodeUnitVehicleEnterExit09,
+  encodeVehicleUpdate05,
+} from "../src/game/messages.js";
+import {
+  CONTROL_FLAG_ACTION,
+  LOCAL_POS_UPDATE_INTERVAL_TICKS,
+  VEHICLE_TYPE_JEEP,
+  WorldState,
+} from "../src/game/world.js";
+import { CONTROL_FLAG_EXCHANGE_WEAPON } from "../src/net/codecs.js";
+import { Gt2PeerSession, type Gt2State } from "../src/net/gt2.js";
+
+function makeWarthogWorld(): WorldState {
+  const warthogDef = {
+    datum: 0xe1230001,
+    tagIndex: 1,
+    name: "vehicles\\warthog\\mp_warthog",
+    flags: 0,
+    type: VEHICLE_TYPE_JEEP,
+    maxForwardSpeed: 0.275,
+    maxReverseSpeed: 0.12,
+    speedAcceleration: 0.0028,
+    speedDeceleration: 0.011,
+    maxLeftTurn: 30,
+    maxRightTurn: -30,
+    turnRate: 1,
+    flipMin: -1,
+    flipMax: 1,
+    seats: [{ flags: 0x14, label: "W-driver" }],
+    physicsDatum: 0xffffffff,
+    physics: {
+      datum: 1,
+      tagIndex: 1,
+      name: "test_phys",
+      mass: 5000,
+      gravityScale: 1,
+      groundFriction: 0.23,
+      groundDepth: 0.15,
+      groundDampFrac: 0.05,
+      airFriction: 0.005,
+      poweredMassPoints: [],
+      massPoints: [],
+    },
+  };
+  return new WorldState(null, {
+    spawnPoints: [{ x: 10, y: 20, z: 0, facing: 0, teamIndex: 0 }],
+    vehicles: {
+      palette: [warthogDef],
+      spawns: [
+        {
+          paletteIndex: 0,
+          def: warthogDef,
+          position: { x: 10.5, y: 20, z: 0 },
+          rotation: { yaw: 0, pitch: 0, roll: 0 },
+        },
+      ],
+    },
+  });
+}
+
+describe("Playtest Round 3 Fixes", () => {
+  it("flags=0x4040 while seated emits vehicle_exited only (no weapon_swapped)", () => {
+    const world = makeWarthogWorld();
+    const p = world.spawnPlayer(0, "Driver", 0);
+    assert.ok(p.weapons.length >= 2, "player should spawn with at least 2 weapons");
+    const initialWeaponSlot = p.weaponIndex;
+
+    // Enter vehicle with E (0x4040 = ACTION | EXCHANGE_WEAPON)
+    p.controlFlags = CONTROL_FLAG_ACTION | CONTROL_FLAG_EXCHANGE_WEAPON;
+    p.prevControlFlags = 0;
+    world.stepPlayer(0);
+    const enterEvents = world.drainEvents();
+    assert.ok(
+      enterEvents.some((e) => e.type === "vehicle_entered"),
+      "expected vehicle_entered event",
+    );
+    assert.equal(
+      enterEvents.some((e) => e.type === "weapon_swapped"),
+      false,
+      "entering vehicle with 0x4040 must not emit weapon_swapped",
+    );
+    assert.notEqual(p.vehicleId, null);
+
+    // Release E for one tick, then press E (0x4040) to exit
+    p.controlFlags = 0;
+    world.stepPlayer(0);
+    world.drainEvents();
+
+    p.controlFlags = CONTROL_FLAG_ACTION | CONTROL_FLAG_EXCHANGE_WEAPON;
+    world.stepPlayer(0);
+    const exitEvents = world.drainEvents();
+    assert.ok(
+      exitEvents.some((e) => e.type === "vehicle_exited"),
+      "expected vehicle_exited event",
+    );
+    assert.equal(
+      exitEvents.some((e) => e.type === "weapon_swapped"),
+      false,
+      "exiting vehicle with 0x4040 must not fall through into weapon_swapped",
+    );
+    assert.equal(p.vehicleId, null);
+    assert.equal(p.weaponIndex, initialWeaponSlot);
+  });
+
+  it("suppresses 0x23 Local Player Position while seated in a vehicle", () => {
+    const world = makeWarthogWorld();
+    const p = world.spawnPlayer(0, "Driver", 0);
+    p.controlFlags = CONTROL_FLAG_ACTION;
+    p.prevControlFlags = 0;
+    world.stepPlayer(0);
+    world.drainEvents();
+    assert.notEqual(p.vehicleId, null);
+
+    p.controlFlags = 0;
+    for (let i = 0; i < LOCAL_POS_UPDATE_INTERVAL_TICKS * 2; i++) {
+      world.stepPlayer(0);
+      assert.equal(
+        world.consumeLocalPos23Update(0),
+        null,
+        "0x23 must be suppressed while player is seated in a vehicle",
+      );
+    }
+  });
+
+  it("0x09 enter and exit wire round-trip", () => {
+    const enterPkt = encodeUnitVehicleEnterExit09({ objectIndex: 42, isExiting: false });
+    const enterDec = decodeUnitVehicleEnterExit09(enterPkt);
+    assert.deepEqual(enterDec, { objectIndex: 42, isExiting: false });
+
+    const exitPkt = encodeUnitVehicleEnterExit09({ objectIndex: 42, isExiting: true });
+    const exitDec = decodeUnitVehicleEnterExit09(exitPkt);
+    assert.deepEqual(exitDec, { objectIndex: 42, isExiting: true });
+  });
+
+  it("0x24 and 0x05 non-zero vel/angVel bit-exact round-trip", () => {
+    const stationary24 = encodeLocalPlayerVehicleUpdate24({
+      localSeq: 3,
+      updateId: 12,
+      objectIndex: 21,
+      position: { x: 95.5, y: -150.25, z: 1.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      angularVelocity: { x: 0, y: 0, z: 0 },
+      forward: { x: 1, y: 0, z: 0 },
+      up: { x: 0, y: 0, z: 1 },
+    });
+    assert.equal(stationary24.length, 25, "stationary 0x24 should be 25 bytes (196 bits)");
+
+    const moving24 = encodeLocalPlayerVehicleUpdate24({
+      localSeq: 4,
+      updateId: 13,
+      objectIndex: 21,
+      position: { x: 96.25, y: -149.75, z: 1.6 },
+      velocity: { x: 0.35, y: -0.12, z: 0.04 },
+      angularVelocity: { x: 0.02, y: -0.05, z: 0.18 },
+      forward: { x: 0.8, y: 0.6, z: 0 },
+      up: { x: 0, y: 0, z: 1 },
+    });
+    assert.equal(moving24.length, 48, "moving 0x24 (non-zero vel+angVel) should be 48 bytes (382 bits)");
+    const dec24 = decodeLocalPlayerVehicleUpdate24(moving24);
+    assert.ok(dec24);
+    assert.equal(dec24.localSeq, 4);
+    assert.equal(dec24.updateId, 13);
+    assert.equal(dec24.objectIndex, 21);
+    assert.ok(Math.abs(dec24.position.x - 96.25) < 0.001);
+    assert.ok(Math.abs((dec24.velocity?.x ?? 0) - 0.35) < 1e-5);
+    assert.ok(Math.abs((dec24.velocity?.y ?? 0) - -0.12) < 1e-5);
+    assert.ok(Math.abs((dec24.velocity?.z ?? 0) - 0.04) < 1e-5);
+    assert.ok(Math.abs((dec24.angularVelocity?.x ?? 0) - 0.02) < 1e-5);
+    assert.ok(Math.abs((dec24.angularVelocity?.y ?? 0) - -0.05) < 1e-5);
+    assert.ok(Math.abs((dec24.angularVelocity?.z ?? 0) - 0.18) < 1e-5);
+
+    const moving05 = encodeVehicleUpdate05({
+      objectIndex: 21,
+      time: 1234,
+      flag: false,
+      position: { x: 96.25, y: -149.75, z: 1.6 },
+      velocity: { x: -1.25, y: 2.5, z: -0.5 },
+      angularVelocity: { x: -0.1, y: 0.2, z: -0.3 },
+      forward: { x: 0.8, y: 0.6, z: 0 },
+      up: { x: 0, y: 0, z: 1 },
+    });
+    const dec05 = decodeVehicleUpdate05(moving05);
+    assert.ok(dec05);
+    assert.equal(dec05.objectIndex, 21);
+    assert.equal(dec05.time, 1234);
+    assert.ok(Math.abs((dec05.velocity?.x ?? 0) - -1.25) < 1e-5);
+    assert.ok(Math.abs((dec05.velocity?.y ?? 0) - 2.5) < 1e-5);
+    assert.ok(Math.abs((dec05.velocity?.z ?? 0) - -0.5) < 1e-5);
+    assert.ok(Math.abs((dec05.angularVelocity?.x ?? 0) - -0.1) < 1e-5);
+    assert.ok(Math.abs((dec05.angularVelocity?.y ?? 0) - 0.2) < 1e-5);
+    assert.ok(Math.abs((dec05.angularVelocity?.z ?? 0) - -0.3) < 1e-5);
+  });
+
+  it("GT2 dead-peer inactivity timeout transitions to closed and triggers cleanup", () => {
+    const transitions: Array<{ prev: Gt2State; next: Gt2State }> = [];
+    const peer = new Gt2PeerSession("127.0.0.1:9999", {
+      send() {},
+      onStateChange(_id, prev, next) {
+        transitions.push({ prev, next });
+      },
+    });
+    peer.state = "connected";
+    const start = peer.getLastRecvTime();
+    assert.equal(peer.isTimedOut(10_000, start + 5_000), false);
+    assert.equal(peer.isTimedOut(10_000, start + 10_000), true);
+
+    peer.timeoutClose();
+    assert.equal(peer.state, "closed");
+    assert.deepEqual(transitions, [{ prev: "connected", next: "closed" }]);
+
+    // Calling timeoutClose again on an already-closed peer is a no-op
+    peer.timeoutClose();
+    assert.equal(transitions.length, 1);
+  });
+});

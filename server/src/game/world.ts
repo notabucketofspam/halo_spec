@@ -1352,12 +1352,13 @@ export class WorldState {
       }
     }
 
+    let handledVehAction = false;
     const actionPressed =
       (p.controlFlags & CONTROL_FLAG_ACTION) !== 0 &&
       (p.prevControlFlags & CONTROL_FLAG_ACTION) === 0;
     if (actionPressed) {
-      const handledVeh = this.handleVehicleAction(p);
-      if (!handledVeh) {
+      handledVehAction = this.handleVehicleAction(p);
+      if (!handledVehAction) {
         this.trySwapGroundWeapon(p);
       }
     }
@@ -1912,7 +1913,7 @@ export class WorldState {
     this.updatePlayerPowerupsAndPickups(p);
 
     // Combat input update (firing, reload, weapon swap, melee, grenade throw)
-    this.stepPlayerCombat(p);
+    this.stepPlayerCombat(p, handledVehAction);
     if ((p.controlFlags & CONTROL_FLAG_PRIMARY_TRIGGER) !== 0 && p.camoTimer > 0) {
       const active = p.weapons[p.weaponIndex];
       const dmg = active?.def.projectile?.damageEffect?.activeCamoDamage ?? 0.25;
@@ -2118,7 +2119,7 @@ export class WorldState {
     );
   }
 
-  stepPlayerCombat(p: PlayerWorldState): void {
+  stepPlayerCombat(p: PlayerWorldState, suppressExchangeWeapon = false): void {
     if (p.dead) return;
     const prev = p.prevControlFlags;
     const cur = p.controlFlags;
@@ -2153,8 +2154,10 @@ export class WorldState {
       }
     }
 
-    // Exchange weapon (rising edge) — cancels any in-progress reload
-    if (rising(CONTROL_FLAG_EXCHANGE_WEAPON) && p.weapons.length > 1) {
+    // Exchange weapon (rising edge) — cancels any in-progress reload.
+    // Suppressed on the same tick that 0x0040 handled vehicle enter/exit
+    // (pressing E sends flags=0x4040 = ACTION | EXCHANGE_WEAPON).
+    if (!suppressExchangeWeapon && rising(CONTROL_FLAG_EXCHANGE_WEAPON) && p.weapons.length > 1) {
       const curWeapon = p.weapons[p.weaponIndex];
       if (curWeapon) curWeapon.reloadTimer = 0;
       p.weaponIndex = (p.weaponIndex + 1) % p.weapons.length;
@@ -3652,7 +3655,7 @@ export class WorldState {
     playerIndex: number,
   ): { localSeq: number; updateId: number; position: Vec3 } | null {
     const p = this.players.get(playerIndex);
-    if (!p) {
+    if (!p || p.vehicleId !== null) {
       return null;
     }
     if (

@@ -68,6 +68,7 @@ export class Gt2PeerSession {
   private expectedRecvSerial = 0;
   private pendingReliable = new Map<number, Buffer>();
   private closeTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastRecvTime: number;
 
   /** Next reliable serial number that will be assigned (15-bit, wraps at 0x8000). */
   getNextSendSerial(): number {
@@ -88,6 +89,32 @@ export class Gt2PeerSession {
   constructor(id: string, callbacks: Gt2PeerCallbacks) {
     this.id = id;
     this.callbacks = callbacks;
+    this.lastRecvTime = Date.now();
+  }
+
+  /** Timestamp (ms) of the last incoming packet from this peer. */
+  getLastRecvTime(): number {
+    return this.lastRecvTime;
+  }
+
+  /** Returns true when no incoming packet has been received for at least `timeoutMs`. */
+  isTimedOut(timeoutMs: number, now = Date.now()): boolean {
+    return now - this.lastRecvTime >= timeoutMs;
+  }
+
+  /**
+   * Transitions a dead/timed-out peer to `closed` without waiting for a remote ACK,
+   * triggering `onStateChange` so server-side player/biped cleanup runs immediately.
+   */
+  timeoutClose(): void {
+    if (this.closeTimer) {
+      clearTimeout(this.closeTimer);
+      this.closeTimer = null;
+    }
+    if (this.state === "closed") {
+      return;
+    }
+    this.setState("closed", "inactivity_timeout");
   }
 
   /**
@@ -234,6 +261,7 @@ export class Gt2PeerSession {
     if (buf.length < 3 || buf[0] !== GT2_MAGIC_0 || buf[1] !== GT2_MAGIC_1) {
       return;
     }
+    this.lastRecvTime = Date.now();
 
     const msgType = buf[2];
 
@@ -387,6 +415,7 @@ export class Gt2PeerSession {
     if (this.state !== "connected" || !this.teaKey) {
       return;
     }
+    this.lastRecvTime = Date.now();
     const decrypted = teaDecryptPacket(buf, this.teaKey);
     const body = verifyAndStripCrc32(decrypted);
     this.logVerbose(

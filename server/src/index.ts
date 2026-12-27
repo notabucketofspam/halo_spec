@@ -110,6 +110,7 @@ import {
 const MAX_SLOTS = 16;
 const SLOT_FLAG_CONNECTED = 0x02; // Bit 1: pre-game 0x0e accepted
 const SLOT_FLAG_READY = 0x04; // Bit 2: map loaded / class 5 ready received
+const PEER_INACTIVITY_TIMEOUT_MS = 10_000;
 
 interface CliArgs {
   port: number;
@@ -1540,6 +1541,13 @@ socket.on("listening", () => {
 });
 
 const simTimer = setInterval(() => {
+  const now = Date.now();
+  for (const peer of [...peers.values()]) {
+    if (peer.state !== "closed" && peer.isTimedOut(PEER_INACTIVITY_TIMEOUT_MS, now)) {
+      console.log(`[GT2] ${peer.id}: inactivity timeout (${PEER_INACTIVITY_TIMEOUT_MS}ms)`);
+      peer.timeoutClose();
+    }
+  }
   const ready = getReadySlots();
   if (ready.length === 0) {
     return;
@@ -1623,6 +1631,7 @@ const simTimer = setInterval(() => {
         if (driverSlot) {
           const driverPeer = peers.get(driverSlot.peerId);
           if (driverPeer && isPeerSnapshotSynced(driverSlot, driverPeer)) {
+            driver.localSeq = (driver.localSeq + 1) & 0x1f;
             const pkt24 = encodeLocalPlayerVehicleUpdate24({
               localSeq: driver.localSeq,
               updateId: driver.prevUpdateId,
@@ -1639,7 +1648,6 @@ const simTimer = setInterval(() => {
               );
             }
             driverPeer.sendUnreliablePayload(pkt24);
-            driver.localSeq = (driver.localSeq + 1) & 0x1f;
           }
         }
       }
