@@ -481,7 +481,7 @@ describe("Pass B fixes: snapshot ACK gating, 0x03 weapon update, reload, reconne
     assert.equal(dec0.field3, 0);
     assert.equal(dec0.field4, 0);
 
-    // Non-zero velocity preset (1b + 93b PC): 35B payload + 4B CRC = 39B wire
+    // Non-zero velocity preset (1b + 48b retail DAT_00636a08 == 1): 29B payload + 4B CRC = 33B wire
     const nzVelPkt = encodeObjectWeaponUpdate03({
       objectIndex: 78,
       headerFlag: false,
@@ -491,7 +491,7 @@ describe("Pass B fixes: snapshot ACK gating, 0x03 weapon update, reload, reconne
       field3: 0,
       field4: 63,
     });
-    assert.equal(nzVelPkt.length, 35);
+    assert.equal(nzVelPkt.length, 29);
     const dec1 = decodeObjectWeaponUpdate03(nzVelPkt);
     assert.ok(dec1);
     assert.equal(dec1.field2, 12);

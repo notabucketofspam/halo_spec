@@ -122,7 +122,7 @@ describe("Phase 3: Bitstream Field Codecs", () => {
     const src = { x: 12.5, y: -45.25, z: 0.0 };
     const w = new BitWriter();
     writeTranslationalVelocity(w, src);
-    assert.equal(w.bitLength, 94);
+    assert.equal(w.bitLength, 49);
 
     const r = new BitReader(w.toBuffer());
     const dst = readTranslationalVelocity(r);

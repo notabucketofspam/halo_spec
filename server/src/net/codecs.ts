@@ -100,12 +100,12 @@ export function readNormal8(r: BitReader): Vec3 {
   };
 }
 
-const VELOCITY_31_MAX_Q = 0x7fffffff; // (1 << 31) - 1 = 2147483647 (PC mode DAT_00636a08 == 0)
+const VELOCITY_16_MAX_Q = 0xffff; // (1 << 16) - 1 = 65535 (retail default DAT_00636a08 == 1)
 
 /**
- * Encodes `translational_velocity` (matches `haloce.exe` `FUN_004ef1a0` with config `0x00630b40`, `[-100.0, +100.0]`):
+ * Encodes `translational_velocity` (matches `haloce.exe` `FUN_004ef1a0` / `FUN_004edda0` with config `0x00630b40`, `[-100.0, +100.0]`):
  * - 1-bit preset flag = `1` when `(0, 0, 0)` (1 bit total).
- * - 1-bit preset flag = `0` followed by 3 × 31-bit quantized `[-100.0, +100.0]` (94 bits total in PC mode `DAT_00636a08 == 0`).
+ * - 1-bit preset flag = `0` followed by 3 × 16-bit unsigned quantized `[-100.0, +100.0]` (49 bits total in retail default `DAT_00636a08 == 1`).
  */
 export function writeTranslationalVelocity(w: BitWriter, v: Vec3): void {
   if (v.x === 0 && v.y === 0 && v.z === 0) {
@@ -116,8 +116,8 @@ export function writeTranslationalVelocity(w: BitWriter, v: Vec3): void {
   const writeAxis = (val: number) => {
     const safe = Number.isFinite(val) ? val : 0;
     const c = clamp(safe, -100.0, 100.0);
-    const q = clamp(Math.round(((c + 100.0) / 200.0) * VELOCITY_31_MAX_Q), 0, VELOCITY_31_MAX_Q);
-    w.writeBits(q, 31);
+    const q = clamp(Math.round(((c + 100.0) / 200.0) * VELOCITY_16_MAX_Q), 0, VELOCITY_16_MAX_Q);
+    w.writeBits(q, 16);
   };
   writeAxis(v.x);
   writeAxis(v.y);
@@ -125,20 +125,20 @@ export function writeTranslationalVelocity(w: BitWriter, v: Vec3): void {
 }
 
 /**
- * Decodes `translational_velocity` (1 bit for preset `(0, 0, 0)`, or 1 + 93 = 94 bits in PC mode).
+ * Decodes `translational_velocity` (1 bit for preset `(0, 0, 0)`, or 1 + 48 = 49 bits in retail default `DAT_00636a08 == 1`).
  */
 export function readTranslationalVelocity(r: BitReader): Vec3 {
   if (r.readBit() === 1) {
     return { x: 0, y: 0, z: 0 };
   }
-  const readAxis = () => (r.readBits(31) / VELOCITY_31_MAX_Q) * 200.0 - 100.0;
+  const readAxis = () => (r.readBits(16) / VELOCITY_16_MAX_Q) * 200.0 - 100.0;
   return { x: readAxis(), y: readAxis(), z: readAxis() };
 }
 
 /**
- * Encodes `angular_velocity` (matches `haloce.exe` `FUN_004ef1a0` with config `0x00630ec8`, `[-8.0, +8.0]`):
+ * Encodes `angular_velocity` (matches `haloce.exe` `FUN_004ef1a0` / `FUN_004edda0` with config `0x00630ec8`, `[-8.0, +8.0]`):
  * - 1-bit preset flag = `1` when `(0, 0, 0)` (1 bit total).
- * - 1-bit preset flag = `0` followed by 3 × 31-bit quantized `[-8.0, +8.0]` (94 bits total in PC mode `DAT_00636a08 == 0`).
+ * - 1-bit preset flag = `0` followed by 3 × 16-bit unsigned quantized `[-8.0, +8.0]` (49 bits total in retail default `DAT_00636a08 == 1`).
  */
 export function writeAngularVelocity(w: BitWriter, v: Vec3): void {
   if (v.x === 0 && v.y === 0 && v.z === 0) {
@@ -149,8 +149,8 @@ export function writeAngularVelocity(w: BitWriter, v: Vec3): void {
   const writeAxis = (val: number) => {
     const safe = Number.isFinite(val) ? val : 0;
     const c = clamp(safe, -8.0, 8.0);
-    const q = clamp(Math.round(((c + 8.0) / 16.0) * VELOCITY_31_MAX_Q), 0, VELOCITY_31_MAX_Q);
-    w.writeBits(q, 31);
+    const q = clamp(Math.round(((c + 8.0) / 16.0) * VELOCITY_16_MAX_Q), 0, VELOCITY_16_MAX_Q);
+    w.writeBits(q, 16);
   };
   writeAxis(v.x);
   writeAxis(v.y);
@@ -158,13 +158,13 @@ export function writeAngularVelocity(w: BitWriter, v: Vec3): void {
 }
 
 /**
- * Decodes `angular_velocity` (1 bit for preset `(0, 0, 0)`, or 1 + 93 = 94 bits in PC mode).
+ * Decodes `angular_velocity` (1 bit for preset `(0, 0, 0)`, or 1 + 48 = 49 bits in retail default `DAT_00636a08 == 1`).
  */
 export function readAngularVelocity(r: BitReader): Vec3 {
   if (r.readBit() === 1) {
     return { x: 0, y: 0, z: 0 };
   }
-  const readAxis = () => (r.readBits(31) / VELOCITY_31_MAX_Q) * 16.0 - 8.0;
+  const readAxis = () => (r.readBits(16) / VELOCITY_16_MAX_Q) * 16.0 - 8.0;
   return { x: readAxis(), y: readAxis(), z: readAxis() };
 }
 

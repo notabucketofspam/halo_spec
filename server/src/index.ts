@@ -842,22 +842,14 @@ function flushWorldEvents(): void {
         }),
       );
     } else if (ev.type === "vehicle_exited") {
+      // Matches haloceded.exe FUN_0051e5d0 -> FUN_0051e300: send ONLY 0x09
+      // with the biped network objectIndex and isExiting=true (immediate exit
+      // via FUN_0056fd40). Do NOT send 0x08 (FUN_00472020 is spawn/late-join only).
       const exited = world.getPlayer(ev.playerIndex);
-      const weaponBind = exited ? buildWeaponBindFields(exited) : undefined;
       broadcastReliable(
         encodeUnitVehicleEnterExit09({
           objectIndex: ev.playerObjectIndex,
           isExiting: true,
-        }),
-      );
-      broadcastReliable(
-        encodePlayerUnitBind08({
-          playerIndex: netPlayerIndex,
-          bipedObjectIndex: ev.playerObjectIndex,
-          parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
-          field4: 0xffff,
-          weaponObjectIndices: weaponBind?.weaponObjectIndices,
-          activeWeaponIndex: weaponBind?.activeWeaponIndex,
         }),
       );
       if (exited) {

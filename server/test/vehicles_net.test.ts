@@ -156,6 +156,18 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     assert.equal(decExit.isExiting, true);
   });
 
+  it("0x09 (unit vehicle exit wire sequence matching haloceded.exe FUN_0051e300)", () => {
+    const exitPkt = encodeUnitVehicleEnterExit09({ objectIndex: 17, isExiting: true });
+    // 12 (frame) + 7 (msg hdr) + 9 (biped objectIndex) + 1 (immediate_exit=1) = 29 bits -> 4 bytes
+    assert.equal(exitPkt.length, 4);
+    const hdr = parseBitstreamHeader(exitPkt);
+    assert.ok(hdr);
+    assert.equal(hdr.messageType, MSG_UNIT_VEHICLE_ENTER_EXIT);
+    assert.equal(hdr.headerFlag, 0);
+    assert.equal(hdr.reader.readBits(9), 17);
+    assert.equal(hdr.reader.readBoolean(), true);
+  });
+
   it("0x1c (vehicle create, haloce.exe FUN_00575810) round-trips all 15 fields with exact Ghidra bit lengths", () => {
     const pktStationary = encodeVehicleCreate1c({
       definitionIndex: 0xe3d40260,
@@ -191,8 +203,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       velocity: { x: 1.5, y: -0.25, z: 0.1 },
       angularVelocity: { x: 0.2, y: -0.3, z: 0.4 },
     });
-    // 312 + 93 + 93 = 498 bits -> ceil(498/8) = 63 bytes (PC 31-bit velocity)
-    assert.equal(pktMoving.length, 63);
+    // 312 + 48 + 48 = 408 bits -> 51 bytes (retail 16-bit velocity, DAT_00636a08 == 1)
+    assert.equal(pktMoving.length, 51);
 
     const dec = decodeVehicleCreate1c(pktMoving);
     assert.ok(dec);
@@ -276,8 +288,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       position: { x: 96.5, y: -155.0, z: 1.5 },
       velocity: { x: 0, y: 0, z: 0 },
     });
-    // Zero preset saves 93 bits -> 12 bytes (PC 31-bit angularVelocity)
-    assert.equal(pktNonZero.length - pktZero.length, 12);
+    // Zero preset saves 48 bits -> 6 bytes (retail 16-bit angularVelocity, DAT_00636a08 == 1)
+    assert.equal(pktNonZero.length - pktZero.length, 6);
     const dec = decodeVehicleCreate1e(pktZero);
     assert.ok(dec);
     assert.deepEqual(dec.angularVelocity, { x: 0, y: 0, z: 0 });
@@ -301,6 +313,32 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     // 19 (frame+hdr) + 5 + 6 + 9 + 75 + 1 + 1 + 40 + 40 = 196 bits -> ceil(196/8) = 25 bytes
     assert.equal(pktStationary.length, 25);
 
+    const pktVelOnly = encodeLocalPlayerVehicleUpdate24({
+      localSeq: 18,
+      updateId: 49,
+      objectIndex: 2,
+      position: { x: 102.28, y: -144.531, z: 0.591 },
+      velocity: { x: -0.007, y: 0.021, z: 0.0 },
+      angularVelocity: { x: 0, y: 0, z: 0 },
+      forward: { x: 1, y: 0, z: 0 },
+      up: { x: 0, y: 0, z: 1 },
+    });
+    // 196 + 48 = 244 bits -> ceil(244/8) = 31 bytes (retail 16-bit velocity, zero angVel)
+    assert.equal(pktVelOnly.length, 31);
+    const decVelOnly = decodeLocalPlayerVehicleUpdate24(pktVelOnly);
+    assert.ok(decVelOnly);
+    assert.equal(decVelOnly.localSeq, 18);
+    assert.equal(decVelOnly.updateId, 49);
+    assert.equal(decVelOnly.objectIndex, 2);
+    assertClose(decVelOnly.position.x, 102.28, 1e-2);
+    assertClose(decVelOnly.position.y, -144.531, 1e-2);
+    assertClose(decVelOnly.position.z, 0.591, 1e-2);
+    assert.ok(decVelOnly.velocity);
+    assertClose(decVelOnly.velocity.x, -0.007, 0.005);
+    assertClose(decVelOnly.velocity.y, 0.021, 0.005);
+    assertClose(decVelOnly.velocity.z, 0.0, 0.005);
+    assert.deepEqual(decVelOnly.angularVelocity, { x: 0, y: 0, z: 0 });
+
     const pkt = encodeLocalPlayerVehicleUpdate24({
       localSeq: 19,
       updateId: 44,
@@ -311,8 +349,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       forward: { x: 1, y: 0, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
-    // 196 + 93 + 93 = 382 bits -> ceil(382/8) = 48 bytes (PC 31-bit velocity)
-    assert.equal(pkt.length, 48);
+    // 196 + 48 + 48 = 292 bits -> ceil(292/8) = 37 bytes (retail 16-bit velocity)
+    assert.equal(pkt.length, 37);
     const hdr = parseBitstreamHeader(pkt);
     assert.ok(hdr);
     assert.equal(hdr.messageType, MSG_LOCAL_PLAYER_VEHICLE_UPDATE);
@@ -356,8 +394,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       forward: { x: 1, y: 0, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
-    // 235 + 93 + 93 = 421 bits -> ceil(421/8) = 53 bytes
-    assert.equal(pktMov.length, 53);
+    // 235 + 48 + 48 = 331 bits -> ceil(331/8) = 42 bytes (retail 16-bit velocity)
+    assert.equal(pktMov.length, 42);
     const dec = decodeVehicleUpdate05(pktMov);
     assert.ok(dec);
     assert.ok(dec.velocity);

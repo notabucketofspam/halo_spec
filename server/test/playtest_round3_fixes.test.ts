@@ -162,19 +162,19 @@ describe("Playtest Round 3 Fixes", () => {
       forward: { x: 0.8, y: 0.6, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
-    assert.equal(moving24.length, 48, "moving 0x24 (non-zero vel+angVel) should be 48 bytes (382 bits)");
+    assert.equal(moving24.length, 37, "moving 0x24 (non-zero vel+angVel) should be 37 bytes (292 bits)");
     const dec24 = decodeLocalPlayerVehicleUpdate24(moving24);
     assert.ok(dec24);
     assert.equal(dec24.localSeq, 4);
     assert.equal(dec24.updateId, 13);
     assert.equal(dec24.objectIndex, 21);
     assert.ok(Math.abs(dec24.position.x - 96.25) < 0.001);
-    assert.ok(Math.abs((dec24.velocity?.x ?? 0) - 0.35) < 1e-5);
-    assert.ok(Math.abs((dec24.velocity?.y ?? 0) - -0.12) < 1e-5);
-    assert.ok(Math.abs((dec24.velocity?.z ?? 0) - 0.04) < 1e-5);
-    assert.ok(Math.abs((dec24.angularVelocity?.x ?? 0) - 0.02) < 1e-5);
-    assert.ok(Math.abs((dec24.angularVelocity?.y ?? 0) - -0.05) < 1e-5);
-    assert.ok(Math.abs((dec24.angularVelocity?.z ?? 0) - 0.18) < 1e-5);
+    assert.ok(Math.abs((dec24.velocity?.x ?? 0) - 0.35) < 0.003);
+    assert.ok(Math.abs((dec24.velocity?.y ?? 0) - -0.12) < 0.003);
+    assert.ok(Math.abs((dec24.velocity?.z ?? 0) - 0.04) < 0.003);
+    assert.ok(Math.abs((dec24.angularVelocity?.x ?? 0) - 0.02) < 0.001);
+    assert.ok(Math.abs((dec24.angularVelocity?.y ?? 0) - -0.05) < 0.001);
+    assert.ok(Math.abs((dec24.angularVelocity?.z ?? 0) - 0.18) < 0.001);
 
     const moving05 = encodeVehicleUpdate05({
       objectIndex: 21,
@@ -190,12 +190,12 @@ describe("Playtest Round 3 Fixes", () => {
     assert.ok(dec05);
     assert.equal(dec05.objectIndex, 21);
     assert.equal(dec05.time, 1234);
-    assert.ok(Math.abs((dec05.velocity?.x ?? 0) - -1.25) < 1e-5);
-    assert.ok(Math.abs((dec05.velocity?.y ?? 0) - 2.5) < 1e-5);
-    assert.ok(Math.abs((dec05.velocity?.z ?? 0) - -0.5) < 1e-5);
-    assert.ok(Math.abs((dec05.angularVelocity?.x ?? 0) - -0.1) < 1e-5);
-    assert.ok(Math.abs((dec05.angularVelocity?.y ?? 0) - 0.2) < 1e-5);
-    assert.ok(Math.abs((dec05.angularVelocity?.z ?? 0) - -0.3) < 1e-5);
+    assert.ok(Math.abs((dec05.velocity?.x ?? 0) - -1.25) < 0.003);
+    assert.ok(Math.abs((dec05.velocity?.y ?? 0) - 2.5) < 0.003);
+    assert.ok(Math.abs((dec05.velocity?.z ?? 0) - -0.5) < 0.003);
+    assert.ok(Math.abs((dec05.angularVelocity?.x ?? 0) - -0.1) < 0.001);
+    assert.ok(Math.abs((dec05.angularVelocity?.y ?? 0) - 0.2) < 0.001);
+    assert.ok(Math.abs((dec05.angularVelocity?.z ?? 0) - -0.3) < 0.001);
   });
 
   it("GT2 dead-peer inactivity timeout transitions to closed and triggers cleanup", () => {
