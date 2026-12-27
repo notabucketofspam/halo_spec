@@ -97,8 +97,8 @@ describe("Pickup & Gametype Bitstream Codecs (0x06, 0x10-0x13, 0x15, 0x18)", () 
   it("0x06 (HUD item/pickup notification) round-trips 3 fields", () => {
     const pkt = encodeHudItemPickup06({
       definitionIndex: 0xe61b04a7,
-      countSmall: 2,
-      paramMedium: 0x1234,
+      pickupType: 0,
+      count: 2,
     });
     const hdr = parseBitstreamHeader(pkt);
     assert.ok(hdr);
@@ -107,8 +107,8 @@ describe("Pickup & Gametype Bitstream Codecs (0x06, 0x10-0x13, 0x15, 0x18)", () 
     const dec = decodeHudItemPickup06(pkt);
     assert.ok(dec);
     assert.equal(dec.definitionIndex, 0xe61b04a7);
-    assert.equal(dec.countSmall, 2);
-    assert.equal(dec.paramMedium, 0x1234);
+    assert.equal(dec.pickupType, 0);
+    assert.equal(dec.count, 2);
   });
 
   it("0x10 (Slayer scoreboard) round-trips 2 x 16 u32 arrays", () => {

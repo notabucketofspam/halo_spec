@@ -527,6 +527,8 @@ export interface ItemPickedUpEvent {
   itemObjectId: number;
   itemClass: "eqip" | "weap";
   definitionIndex: number;
+  kind?: EquipmentKind;
+  count?: number;
   isSwap: boolean;
   replacedWeaponObjectId?: number;
 }
@@ -3504,11 +3506,12 @@ export class WorldState {
     const chosen = this.selectWeightedSpawnPoint(p.playerIndex, p.team);
 
     const oldObjectIndex = p.objectIndex;
+    const oldWeapons = p.weapons;
+    const newObjectIndex = this.allocateObjectIndex();
     this.freeObjectIndex(oldObjectIndex);
-    for (const w of p.weapons) {
+    for (const w of oldWeapons) {
       this.freeObjectIndex(w.objectIndex);
     }
-    const newObjectIndex = this.allocateObjectIndex();
     p.objectIndex = newObjectIndex;
     p.position = { x: chosen.x, y: chosen.y, z: chosen.z };
     p.prevPosition = { x: chosen.x, y: chosen.y, z: chosen.z };
@@ -4461,6 +4464,8 @@ export class WorldState {
           itemObjectId: sp.objectIndex,
           itemClass: "eqip",
           definitionIndex: sp.activePermutation.itemDatum,
+          kind: sp.activePermutation.kind as EquipmentKind,
+          count: 1,
           isSwap: false,
         });
         if (vitalityModified) {
@@ -4489,43 +4494,68 @@ export class WorldState {
       if (dx * dx + dy * dy + dz * dz > r2) continue;
       if (!sp.activeWeaponDef) continue;
 
-      const slot = Math.min(Math.max(p.weaponIndex, 0), p.weapons.length - 1);
-      const prevWeapon = p.weapons[slot];
-      const newObjIdx = this.allocateObjectIndex();
-      p.weapons[slot] = {
-        objectIndex: newObjIdx,
+      // Bind the EXISTING ground weapon's objectIndex into the player's inventory
+      // instead of allocating a duplicate 0x20 weapon object.
+      const groundObjIdx = sp.objectIndex;
+      const newWeaponState: WeaponRuntimeState = {
+        objectIndex: groundObjIdx,
         definitionIndex: sp.activeWeaponDef.datum,
         def: sp.activeWeaponDef,
         roundsLoaded: sp.activeWeaponAmmoLoaded,
         roundsReserve: sp.activeWeaponAmmoReserve,
         heat: 0,
-        age: 0,
+        age: sp.activeWeaponDef.isBattery ? 1 : 0,
         reloadTimer: 0,
         fireCooldown: 0,
       };
-      if (prevWeapon) {
-        sp.activeWeaponDef = prevWeapon.def;
-        sp.activeWeaponAmmoLoaded = prevWeapon.roundsLoaded;
-        sp.activeWeaponAmmoReserve = prevWeapon.roundsReserve;
+      if (p.weapons.length < 2) {
+        p.weapons.push(newWeaponState);
+        p.weaponIndex = p.weapons.length - 1;
         this.pendingEvents.push({
-          type: "weapon_swapped",
+          type: "item_picked_up",
           playerIndex: p.playerIndex,
-          objectIndex: p.objectIndex,
-          activeSlot: slot,
-          weaponObjectId: newObjIdx,
-          replacedWeaponObjectId: prevWeapon.objectIndex,
+          playerObjectIndex: p.objectIndex,
+          itemObjectId: groundObjIdx,
+          itemClass: "weap",
+          definitionIndex: sp.activePermutation.itemDatum,
+          isSwap: false,
+        });
+      } else {
+        const slot = Math.min(Math.max(p.weaponIndex, 0), p.weapons.length - 1);
+        const prevWeapon = p.weapons[slot];
+        p.weapons[slot] = newWeaponState;
+        if (prevWeapon) {
+          this.trackDroppedWeapon({
+            objectIndex: prevWeapon.objectIndex,
+            definitionIndex: prevWeapon.definitionIndex,
+            position: { x: p.position.x, y: p.position.y, z: p.position.z },
+            held: false,
+            isNetgameManaged: false,
+            isObjective: false,
+          });
+          this.pendingEvents.push({
+            type: "weapon_swapped",
+            playerIndex: p.playerIndex,
+            objectIndex: p.objectIndex,
+            activeSlot: slot,
+            weaponObjectId: groundObjIdx,
+            replacedWeaponObjectId: prevWeapon.objectIndex,
+          });
+        }
+        this.pendingEvents.push({
+          type: "item_picked_up",
+          playerIndex: p.playerIndex,
+          playerObjectIndex: p.objectIndex,
+          itemObjectId: groundObjIdx,
+          itemClass: "weap",
+          definitionIndex: sp.activePermutation.itemDatum,
+          isSwap: !!prevWeapon,
+          replacedWeaponObjectId: prevWeapon?.objectIndex,
         });
       }
-      this.pendingEvents.push({
-        type: "item_picked_up",
-        playerIndex: p.playerIndex,
-        playerObjectIndex: p.objectIndex,
-        itemObjectId: sp.objectIndex,
-        itemClass: "weap",
-        definitionIndex: sp.activePermutation.itemDatum,
-        isSwap: !!prevWeapon,
-        replacedWeaponObjectId: prevWeapon?.objectIndex,
-      });
+      // Allocate a fresh objectIndex for the spawner when it respawns so it
+      // never collides with the weapon now held by the player.
+      sp.objectIndex = this.allocateObjectIndex();
       sp.active = false;
       sp.respawnTicks = sp.spawn.effectiveSpawnTimeSeconds * 30;
       return true;

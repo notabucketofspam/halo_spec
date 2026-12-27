@@ -11,15 +11,21 @@ import {
 } from "../src/crypto/gt2_auth.js";
 import { teaDecryptPacket, teaEncryptPacket } from "../src/crypto/tea.js";
 import {
+  DEFAULT_COMBAT_CONFIG,
+} from "../src/game/bsp.js";
+import {
   MSG_UNIT_UPDATE,
   MSG_VEHICLE_CREATE,
   NETWORK_OBJECT_INDEX_NONE,
+  decodeHudItemPickup06,
   decodeUnitUpdate04,
   decodeVehicleCreate1e,
+  encodeHudItemPickup06,
   encodeUnitUpdate04,
   encodeVehicleCreate1e,
 } from "../src/game/messages.js";
 import {
+  RESPAWN_MIN_TICKS,
   UNIVERSAL_FLAG_INFINITE_GRENADES,
   WorldState,
 } from "../src/game/world.js";
@@ -242,5 +248,162 @@ describe("Initial spawn uses FUN_00471c70 weighted scnr+0x354 selection", () => 
     const dbgWorld = new WorldState(null, { spawnPoints: spawns, debugSpawn: true });
     assert.equal(dbgWorld.spawnPlayer(0, "D0", 0).position.x, 0);
     assert.equal(dbgWorld.spawnPlayer(1, "D1", 1).position.x, 10);
+  });
+});
+
+describe("Live playtest fixes: ground weapon E-pickup, 0x06/0x04 grenade sync, death->respawn", () => {
+  it("E-pickup binds existing ground weapon objectIndex without duplicating and allocates fresh ID on spawner respawn", () => {
+    const rocketDef = DEFAULT_COMBAT_CONFIG.weapons["weapons\\rocket launcher\\rocket launcher"];
+    assert.ok(rocketDef);
+    const world = new WorldState(null, {
+      equipment: {
+        maxFragGrenades: 4,
+        maxPlasmaGrenades: 4,
+        gametypeFlags: [],
+        spawns: [
+          {
+            index: 0,
+            position: { x: 10, y: 0, z: 0 },
+            facing: 0,
+            type0: 0,
+            type1: 0,
+            type2: 0,
+            type3: 0,
+            spawnTimeSeconds: 1,
+            effectiveSpawnTimeSeconds: 1,
+            collection: {
+              datum: 0xdead0001,
+              name: "itmc\\rocket",
+              permutations: [
+                {
+                  weight: 1,
+                  itemClass: "weap",
+                  itemDatum: rocketDef.datum,
+                  itemName: rocketDef.name,
+                  kind: "weapon",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    const sp = world.equipmentSpawners[0];
+    assert.ok(sp);
+    const originalGroundObjIdx = sp.objectIndex;
+
+    const p = world.spawnPlayer(0, "Chief", 0);
+    p.position = { x: 10, y: 0, z: 0 };
+    p.weaponIndex = 0;
+    const replacedObjIdx = p.weapons[0].objectIndex;
+
+    const ok = world.trySwapGroundWeapon(p);
+    assert.equal(ok, true);
+    assert.equal(p.weapons[0].objectIndex, originalGroundObjIdx);
+    assert.equal(sp.active, false);
+    assert.notEqual(sp.objectIndex, originalGroundObjIdx);
+
+    const events = world.drainEvents();
+    const swapEv = events.find((e) => e.type === "weapon_swapped");
+    assert.ok(swapEv && swapEv.type === "weapon_swapped");
+    assert.equal(swapEv.weaponObjectId, originalGroundObjIdx);
+    assert.equal(swapEv.replacedWeaponObjectId, replacedObjIdx);
+
+    const pickupEv = events.find((e) => e.type === "item_picked_up");
+    assert.ok(pickupEv && pickupEv.type === "item_picked_up");
+    assert.equal(pickupEv.itemObjectId, originalGroundObjIdx);
+    assert.equal(pickupEv.isSwap, true);
+
+    // Spawner respawn emits item_spawned with a new distinct objectIndex
+    for (let i = 0; i < 30; i++) world.stepEquipmentSpawners();
+    assert.equal(sp.active, true);
+    const respawnEv = world.drainEvents().find((e) => e.type === "item_spawned");
+    assert.ok(respawnEv && respawnEv.type === "item_spawned");
+    assert.notEqual(respawnEv.itemObjectId, originalGroundObjIdx);
+  });
+
+  it("0x06 encodes pickup count in integer_medium (field 2) and grenade pickup emits kind for 0x04 sync", () => {
+    const world = new WorldState(null, {
+      equipment: {
+        maxFragGrenades: 4,
+        maxPlasmaGrenades: 4,
+        gametypeFlags: [],
+        spawns: [
+          {
+            index: 0,
+            position: { x: 5, y: 0, z: 0 },
+            facing: 0,
+            type0: 0,
+            type1: 0,
+            type2: 0,
+            type3: 0,
+            spawnTimeSeconds: 30,
+            effectiveSpawnTimeSeconds: 30,
+            collection: {
+              datum: 0xdead0002,
+              name: "itmc\\frag",
+              permutations: [
+                {
+                  weight: 1,
+                  itemClass: "eqip",
+                  itemDatum: 0xe61b04a7,
+                  itemName: "weapons\\frag grenade\\frag grenade",
+                  kind: "frag_grenade",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    const p = world.spawnPlayer(0, "Chief", 0);
+    p.position = { x: 5, y: 0, z: 0 };
+    p.floorZ = 0;
+    assert.equal(p.grenadeCounts.frag, 2);
+    world.stepPlayer(0);
+    assert.equal(p.grenadeCounts.frag, 3);
+
+    const pickupEv = world.drainEvents().find((e) => e.type === "item_picked_up");
+    assert.ok(pickupEv && pickupEv.type === "item_picked_up");
+    assert.equal(pickupEv.itemClass, "eqip");
+    assert.equal(pickupEv.kind, "frag_grenade");
+    assert.equal(pickupEv.count, 1);
+
+    const pkt06 = encodeHudItemPickup06({
+      definitionIndex: pickupEv.definitionIndex,
+      pickupType: 0,
+      count: pickupEv.count ?? 1,
+    });
+    const dec06 = decodeHudItemPickup06(pkt06);
+    assert.ok(dec06);
+    assert.equal(dec06.pickupType, 0);
+    assert.equal(dec06.count, 1);
+  });
+
+  it("death -> 90-tick timer -> respawn allocates distinct newObjectIndex and restores weapons", () => {
+    const world = new WorldState(null);
+    const p = world.spawnPlayer(0, "Chief", 0);
+    world.spawnPlayer(1, "Attacker", 1);
+    const oldObj = p.objectIndex;
+    world.applyDamage(p, 9999, { cause: "bullet", attackerIndex: 1 });
+    assert.equal(p.dead, true);
+    assert.equal(p.respawnTimer, RESPAWN_MIN_TICKS);
+
+    for (let i = 0; i < RESPAWN_MIN_TICKS - 1; i++) {
+      world.stepRespawns();
+      assert.equal(p.dead, true);
+    }
+    world.stepRespawns();
+    assert.equal(p.dead, false);
+    assert.notEqual(p.objectIndex, oldObj);
+    assert.ok(p.weapons.length >= 2);
+    const ar = p.weapons.find((w) => w.def.name.includes("assault rifle"));
+    assert.ok(ar);
+    assert.equal(ar.roundsLoaded, 60);
+
+    const resp = world.drainEvents().find((e) => e.type === "respawned");
+    assert.ok(resp && resp.type === "respawned");
+    assert.equal(resp.oldObjectIndex, oldObj);
+    assert.equal(resp.newObjectIndex, p.objectIndex);
   });
 });

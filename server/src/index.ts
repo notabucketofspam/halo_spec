@@ -473,24 +473,67 @@ function flushWorldEvents(): void {
           pickerPeer?.sendReliablePayload(
             encodeHudItemPickup06({
               definitionIndex: ev.definitionIndex,
-              countSmall: 1,
-              paramMedium: 0,
+              pickupType: 0,
+              count: ev.count ?? 1,
             }),
           );
         }
-      } else {
-        if (!ev.isSwap) {
+        // Sync updated grenade counts to the client HUD via 0x04 (H_UNIT).
+        if (ev.kind === "frag_grenade" || ev.kind === "plasma_grenade") {
+          const picker = world.getPlayer(ev.playerIndex);
+          if (picker) {
+            const healthQ = Math.max(0, Math.min(7, Math.round(picker.bodyVitality * 7)));
+            const shieldQ = Math.max(0, Math.min(63, Math.round(picker.shieldVitality * 0x15)));
+            const pkt04 = encodeUnitUpdate04({
+              objectIndex: picker.objectIndex & 0x1ff,
+              grenades: picker.grenadeCounts,
+              healthQuantized: healthQ,
+              shieldQuantized: shieldQ,
+            });
+            if (cli.verbose) {
+              console.log(
+                `[tx] 0x04 unitUpdate (pickup) obj=${picker.objectIndex & 0x1ff} frag=${picker.grenadeCounts.frag} plasma=${picker.grenadeCounts.plasma} len=${pkt04.length}`,
+              );
+            }
+            broadcastReliable(pkt04);
+          }
+        }
+      } else if (!ev.isSwap) {
+        // Non-swap ground weapon pickup: do NOT delete the ground weapon object;
+        // tell haloce.exe to pick up the existing objectIndex (0x0a actionType=7),
+        // then bind updated weapon slots (0x08) and active weapon (0x1b).
+        const picker = world.getPlayer(ev.playerIndex);
+        const pkt0a = encodePlayerActionEvent0a({
+          playerIndex: netPlayerIndex,
+          subParam: 1,
+          actionType: ACTION_EVENT_PICKUP,
+          targetObjectIndex: ev.itemObjectId,
+          secondaryObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+        });
+        if (cli.verbose) {
+          console.log(
+            `[tx] 0x0a actionEvent type=pickup p=${netPlayerIndex} target=${ev.itemObjectId} len=${pkt0a.length}`,
+          );
+        }
+        broadcastReliable(pkt0a);
+        if (picker) {
+          const weaponBind = buildWeaponBindFields(picker);
           broadcastReliable(
-            encodePlayerActionEvent0a({
+            encodePlayerUnitBind08({
               playerIndex: netPlayerIndex,
-              subParam: 1,
-              actionType: ACTION_EVENT_PICKUP,
-              targetObjectIndex: ev.itemObjectId,
-              secondaryObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+              bipedObjectIndex: picker.objectIndex,
+              weaponObjectIndices: weaponBind.weaponObjectIndices,
+              activeWeaponIndex: weaponBind.activeWeaponIndex,
+            }),
+          );
+          broadcastReliable(
+            encodeUnitActiveWeapon1b({
+              unitObjectIndex: picker.objectIndex,
+              weaponObjectIndex: ev.itemObjectId,
+              flag: true,
             }),
           );
         }
-        broadcastReliable(encodeObjectDelete00(ev.itemObjectId));
       }
     } else if (ev.type === "speed_multiplier_changed") {
       const p = world.getPlayer(ev.playerIndex);
@@ -547,22 +590,10 @@ function flushWorldEvents(): void {
         }),
       );
     } else if (ev.type === "weapon_swapped") {
+      // Do NOT emit a duplicate 0x20 Weapon Create: ground weapons already exist
+      // on the client at ev.weaponObjectId. Send 0x0a swap, 0x08 updated slots,
+      // and 0x1b active weapon so haloce.exe equips the picked-up weapon in-hand.
       const swapper = world.getPlayer(ev.playerIndex);
-      const newWeapon = swapper?.weapons.find((w) => w.objectIndex === ev.weaponObjectId);
-      if (swapper && newWeapon) {
-        broadcastReliable(
-          encodeWeaponCreate20({
-            definitionIndex: newWeapon.definitionIndex,
-            objectIndex: newWeapon.objectIndex,
-            playerIndex: netPlayerIndex,
-            parentObjectIndex: swapper.objectIndex,
-            position: swapper.position,
-            velocity: { x: 0, y: 0, z: 0 },
-            roundsLoaded: newWeapon.roundsLoaded,
-            roundsReserve: newWeapon.roundsReserve,
-          }),
-        );
-      }
       const pkt0a = encodePlayerActionEvent0a({
         playerIndex: netPlayerIndex,
         subParam: 1,
@@ -576,6 +607,17 @@ function flushWorldEvents(): void {
         );
       }
       broadcastReliable(pkt0a);
+      if (swapper) {
+        const weaponBind = buildWeaponBindFields(swapper);
+        broadcastReliable(
+          encodePlayerUnitBind08({
+            playerIndex: netPlayerIndex,
+            bipedObjectIndex: swapper.objectIndex,
+            weaponObjectIndices: weaponBind.weaponObjectIndices,
+            activeWeaponIndex: weaponBind.activeWeaponIndex,
+          }),
+        );
+      }
       broadcastReliable(
         encodeUnitActiveWeapon1b({
           unitObjectIndex: ev.objectIndex,
@@ -637,6 +679,12 @@ function flushWorldEvents(): void {
         broadcastReliable(pkt04);
       }
     } else if (ev.type === "died") {
+      if (cli.verbose) {
+        const deadPlayer = world.getPlayer(ev.playerIndex);
+        console.log(
+          `[death] p=${netPlayerIndex} obj=${ev.objectIndex} cause=${ev.cause} respawnTimer=${deadPlayer?.respawnTimer ?? "?"}`,
+        );
+      }
       broadcastReliable(
         encodeUnitStateUpdate0c({
           objectIndex: ev.objectIndex,
@@ -751,6 +799,11 @@ function flushWorldEvents(): void {
       );
     } else if (ev.type === "respawned") {
       const respawned = world.getPlayer(ev.playerIndex);
+      if (cli.verbose) {
+        console.log(
+          `[respawn] p=${netPlayerIndex} oldObj=${ev.oldObjectIndex} newObj=${ev.newObjectIndex} pos=(${ev.spawnPoint.x.toFixed(3)},${ev.spawnPoint.y.toFixed(3)},${ev.spawnPoint.z.toFixed(3)})`,
+        );
+      }
       broadcastReliable(encodeObjectDelete00(ev.oldObjectIndex));
       broadcastReliable(
         encodeUnitCreate1d({
@@ -784,10 +837,10 @@ function flushWorldEvents(): void {
         const respawnSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
         if (respawnSlot) {
           const respawnPeer = peers.get(respawnSlot.peerId);
+          respawned.localSeq = (respawned.localSeq + 1) & 0x1f;
           respawnPeer?.sendUnreliablePayload(
             encodeLocalPlayerPos23(respawned.localSeq, respawned.updateId, respawned.position),
           );
-          respawned.localSeq = (respawned.localSeq + 1) & 0x1f;
         }
       }
     }

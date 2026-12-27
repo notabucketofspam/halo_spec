@@ -167,7 +167,7 @@ describe("Combat Bitstream Codecs (0x03, 0x0a, 0x1b, 0x1f, 0x20)", () => {
     assert.ok(Math.abs(decoded.velocity!.x - 0.33) < 0.01);
   });
 
-  it("0x20 (weapon create) round-trips all 16 fields", () => {
+  it("0x20 (weapon create) round-trips all 16 fields with Ghidra-verified ammo offsets", () => {
     const pkt = encodeWeaponCreate20({
       definitionIndex: 0xe34d01d9,
       objectIndex: 55,
@@ -180,11 +180,11 @@ describe("Combat Bitstream Codecs (0x03, 0x0a, 0x1b, 0x1f, 0x20)", () => {
       field8: 0x0a,
       position: { x: 98.5, y: -157.5, z: 1.75 },
       velocity: { x: 0, y: 0, z: 0 },
-      roundsLoaded: 12,
-      roundsReserve: 48,
+      roundsReserve: 180,
+      secondaryRoundsReserve: 0x0011,
       field13: 21,
-      field14: 0x0011,
-      field15: 0x0022,
+      roundsLoaded: 60,
+      secondaryRoundsLoaded: 0x0022,
     });
     const hdr = parseBitstreamHeader(pkt);
     assert.ok(hdr);
@@ -204,11 +204,36 @@ describe("Combat Bitstream Codecs (0x03, 0x0a, 0x1b, 0x1f, 0x20)", () => {
     assert.ok(Math.abs(decoded.position.y - -157.5) < 1e-5);
     assert.ok(Math.abs(decoded.position.z - 1.75) < 1e-5);
     assert.deepEqual(decoded.velocity, { x: 0, y: 0, z: 0 });
-    assert.equal(decoded.roundsLoaded, 12);
-    assert.equal(decoded.roundsReserve, 48);
+    assert.equal(decoded.roundsReserve, 180);
+    assert.equal(decoded.secondaryRoundsReserve, 0x0011);
     assert.equal(decoded.field13, 21);
-    assert.equal(decoded.field14, 0x0011);
-    assert.equal(decoded.field15, 0x0022);
+    assert.equal(decoded.roundsLoaded, 60);
+    assert.equal(decoded.secondaryRoundsLoaded, 0x0022);
+  });
+
+  it("starting AR spawns with 60 rounds loaded and reserve ammo in 0x20", () => {
+    const world = new WorldState(null);
+    const p = world.spawnPlayer(0, "Chief", 0);
+    const ar = p.weapons.find((w) => w.def.name.includes("assault rifle"));
+    assert.ok(ar);
+    assert.equal(ar.roundsLoaded, 60);
+    assert.ok(ar.roundsReserve > 0);
+    const pkt = encodeWeaponCreate20({
+      definitionIndex: ar.definitionIndex,
+      objectIndex: ar.objectIndex,
+      playerIndex: 1,
+      parentObjectIndex: p.objectIndex,
+      position: p.position,
+      velocity: { x: 0, y: 0, z: 0 },
+      roundsLoaded: ar.roundsLoaded,
+      roundsReserve: ar.roundsReserve,
+    });
+    const decoded = decodeWeaponCreate20(pkt);
+    assert.ok(decoded);
+    assert.equal(decoded.roundsLoaded, 60);
+    assert.equal(decoded.roundsReserve, ar.roundsReserve);
+    assert.equal(decoded.secondaryRoundsLoaded, 0);
+    assert.equal(decoded.secondaryRoundsReserve, 0);
   });
 });
 

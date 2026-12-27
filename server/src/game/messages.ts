@@ -142,8 +142,13 @@ export interface UnitUpdate04 {
 
 /**
  * `0x04` (Headered Unit Vitality / Grenade Count Update, `H_UNIT` 27b + 16b body):
- * `[object_index (9b), u8, u8, bool, bool] + [grenade_counts (6b), health (3b), shield (6b), bool]`.
- * Matches `haloce.exe` descriptor `0x00636498` (`H_UNIT` at `0x00636430`).
+ * `[object_index (9b), u8 (baseline_id), u8 (seq), bool (update_baseline), bool (apply_shield)]`
+ * `+ [grenade_counts (6b), health (3b), shield (6b), bool (shield_recharging)]`.
+ * Matches `haloce.exe` `FUN_0055eab0` (`0x00636498`, `H_UNIT` at `0x00636430`):
+ * - `grenades` is always written to `unit+0x31e`.
+ * - `healthQuantized` is always written to `unit+0xe0`.
+ * - `shieldQuantized` is written to `unit+0xe4` (`val * 3.0`) only when `headerFlag2 == true`.
+ * - `flag` is written to `unit+0x104` (recharge timer active).
  */
 export function encodeUnitUpdate04(u: UnitUpdate04): Buffer {
   return frameBitstreamPacket(MSG_UNIT_UPDATE, 0, (w) => {
@@ -360,20 +365,23 @@ export function decodeSlayerScoreboard10(buf: Uint8Array): SlayerScoreboard10 | 
 }
 
 export interface HudItemPickup06 {
-  definitionIndex: number; // 32b
-  countSmall: number; // 8b (integer_small)
-  paramMedium: number; // 16b (integer_medium)
+  definitionIndex: number; // 32b (+0x00: item/weapon tag datum, `this` in FUN_004b17f0)
+  pickupType: number; // 8b integer_small (+0x04: slot-match category/type `unaff_BL` in FUN_004b1870)
+  count: number; // 16b integer_medium (+0x06: `%d` count added to `piVar4+0x88` in FUN_004b17f0)
 }
 
 /**
  * `0x06` (HUD Item / Pickup Notification, unicast, 56 bits):
- * `[definition_index (32b), integer_small (8b), integer_medium (16b)]`.
+ * `[definition_index (32b), integer_small (8b, pickupType), integer_medium (16b, count)]`.
+ * Verified against `haloce.exe` `FUN_004b15f0` -> `FUN_004b17f0` -> `FUN_004b1870`:
+ * field 1 (`+0x04`) is the slot-matching byte (`0` for standard pickups) and
+ * field 2 (`+0x06`) is the `%d` quantity shown in `"Picked up %d frag grenades"`.
  */
 export function encodeHudItemPickup06(p: HudItemPickup06): Buffer {
   return frameBitstreamPacket(MSG_HUD_ITEM_PICKUP, 0, (w) => {
     w.writeUint32(p.definitionIndex >>> 0);
-    w.writeUint8(p.countSmall & 0xff);
-    w.writeUint16(p.paramMedium & 0xffff);
+    w.writeUint8(p.pickupType & 0xff);
+    w.writeUint16(p.count & 0xffff);
   });
 }
 
@@ -386,8 +394,8 @@ export function decodeHudItemPickup06(buf: Uint8Array): HudItemPickup06 | null {
   const r = hdr.reader;
   return {
     definitionIndex: r.readUint32(),
-    countSmall: r.readUint8(),
-    paramMedium: r.readUint16(),
+    pickupType: r.readUint8(),
+    count: r.readUint16(),
   };
 }
 
@@ -1190,16 +1198,17 @@ export interface WeaponCreate20 {
   field8?: number; // 8b
   position: Vec3; // point3d (96b)
   velocity?: Vec3; // translational_velocity (1b/49b)
-  roundsLoaded?: number; // 16b
-  roundsReserve?: number; // 16b
-  field13?: number; // 6b (age/state)
-  field14?: number; // 16b
-  field15?: number; // 16b
+  roundsReserve?: number; // 16b -> weap+0x2b6 (primary magazines[0].rounds_unloaded / spare)
+  secondaryRoundsReserve?: number; // 16b -> weap+0x2c2 (secondary magazines[1].rounds_unloaded)
+  field13?: number; // 6b -> weap+0x240 (age / battery)
+  roundsLoaded?: number; // 16b -> weap+0x2b8 (primary magazines[0].rounds_loaded / magazine)
+  secondaryRoundsLoaded?: number; // 16b -> weap+0x2c4 (secondary magazines[1].rounds_loaded)
 }
 
 /**
  * `0x20` (Weapon Create, 16 fields):
- * `[definition_index, object_index, u16, player_index, object_index, u32, normal8 × 2, u8, point3d, translational_velocity, u16 × 2, fixed_width_6bits, u16 × 2]`.
+ * `[definition_index, object_index, u16, player_index, object_index, u32, normal8 × 2, u8, point3d, translational_velocity, rounds_unloaded (u16 -> +0x2b6), secondary_unloaded (u16 -> +0x2c2), age (6b -> +0x240), rounds_loaded (u16 -> +0x2b8), secondary_loaded (u16 -> +0x2c4)]`.
+ * Verified against `haloce.exe` `FUN_004c8fd0`.
  */
 export function encodeWeaponCreate20(wp: WeaponCreate20): Buffer {
   const forward: Vec3 = wp.facing ?? { x: 1, y: 0, z: 0 };
@@ -1216,11 +1225,11 @@ export function encodeWeaponCreate20(wp: WeaponCreate20): Buffer {
     w.writeUint8((wp.field8 ?? 0) & 0xff);
     writePoint3d(w, wp.position);
     writeTranslationalVelocity(w, wp.velocity ?? { x: 0, y: 0, z: 0 });
-    w.writeUint16((wp.roundsLoaded ?? 0) & 0xffff);
     w.writeUint16((wp.roundsReserve ?? 0) & 0xffff);
+    w.writeUint16((wp.secondaryRoundsReserve ?? 0) & 0xffff);
     w.writeBits((wp.field13 ?? 0) & 0x3f, 6);
-    w.writeUint16((wp.field14 ?? 0) & 0xffff);
-    w.writeUint16((wp.field15 ?? 0) & 0xffff);
+    w.writeUint16((wp.roundsLoaded ?? 0) & 0xffff);
+    w.writeUint16((wp.secondaryRoundsLoaded ?? 0) & 0xffff);
   });
 }
 
@@ -1242,11 +1251,11 @@ export function decodeWeaponCreate20(buf: Uint8Array): WeaponCreate20 | null {
     field8: r.readUint8(),
     position: readPoint3d(r),
     velocity: readTranslationalVelocity(r),
-    roundsLoaded: r.readUint16(),
     roundsReserve: r.readUint16(),
+    secondaryRoundsReserve: r.readUint16(),
     field13: r.readBits(6),
-    field14: r.readUint16(),
-    field15: r.readUint16(),
+    roundsLoaded: r.readUint16(),
+    secondaryRoundsLoaded: r.readUint16(),
   };
 }
 
