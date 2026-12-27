@@ -3340,6 +3340,25 @@ export class WorldState {
         p.respawnPenaltyGrowth = Math.min(5 * growth, p.respawnPenaltyGrowth + growth);
       }
       p.killingSpree = 0;
+      if (p.vehicleId !== null) {
+        const prevVehicleId = p.vehicleId;
+        const prevSeatIndex = p.seatIndex;
+        const veh = this.vehicles.get(prevVehicleId);
+        if (veh && prevSeatIndex >= 0 && prevSeatIndex < veh.occupants.length) {
+          veh.occupants[prevSeatIndex] = null;
+        }
+        p.vehicleId = null;
+        p.seatIndex = -1;
+        this.pendingEvents.push({
+          type: "vehicle_exited",
+          playerIndex: p.playerIndex,
+          playerObjectIndex: p.objectIndex,
+          vehicleId: prevVehicleId,
+          vehicleObjectIndex: veh?.objectIndex ?? prevVehicleId,
+          seatIndex: prevSeatIndex,
+          exitPosition: { x: p.position.x, y: p.position.y, z: p.position.z },
+        });
+      }
       p.vx = 0;
       p.vy = 0;
       p.vz = 0;
@@ -3722,6 +3741,9 @@ export class WorldState {
             z: Math.fround(veh.position.z + 0.1),
           };
         }
+        p.vx = veh.velocity.x;
+        p.vy = veh.velocity.y;
+        p.vz = veh.velocity.z;
       }
       const exitPosition: Vec3 = { x: p.position.x, y: p.position.y, z: p.position.z };
       p.prevPosition = { x: exitPosition.x, y: exitPosition.y, z: exitPosition.z };

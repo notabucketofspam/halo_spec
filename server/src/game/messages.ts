@@ -788,12 +788,12 @@ export interface RemotePlayerState29 {
   remoteSeq: number; // H_RP (4b)
   updateTickCount: number; // 5b
   controlFlags: number; // 10b
-  aimNormal: Vec3; // fixed_width_normal_8bit (16b)
+  aimNormal: Vec3; // fixed_width_normal_8bit (40b PC)
   digitalThrottle: DigitalThrottle; // 4b
   fixed1Bit?: number; // 1b
   weaponIndex: number; // 3b
   grenadeIndex: number; // 2b
-  position: Vec3; // locality_reference_position (75b abs)
+  position: Vec3; // locality_reference_position (93b abs PC)
 }
 
 /** `0x29` (Remote Player State Update, `H_RP` 18b + 8 body fields). */
@@ -1274,9 +1274,9 @@ export interface VehicleUpdate05 {
   headerFlag?: boolean; // 1b (struct +0x06)
   // Body (6 fields)
   flag?: boolean; // 1b
-  position: Vec3; // locality_reference_position (75b abs)
-  velocity?: Vec3; // translational_velocity (1b/49b)
-  angularVelocity?: Vec3; // angular_velocity (48b)
+  position: Vec3; // locality_reference_position (93b abs PC)
+  velocity?: Vec3; // translational_velocity (1b zero / 94b PC)
+  angularVelocity?: Vec3; // angular_velocity (1b zero / 94b PC)
   forward?: Vec3; // fixed_width_normal_8bit (40b PC)
   up?: Vec3; // fixed_width_normal_8bit (40b PC)
 }
@@ -1326,13 +1326,17 @@ export function decodeVehicleUpdate05(buf: Uint8Array): VehicleUpdate05 | null {
 }
 
 export interface UnitVehicleEnterExit09 {
-  objectIndex: number; // 9b (biped object index)
-  isExiting: boolean; // 1b
+  objectIndex: number; // 9b (1-based biped network object_index)
+  isExiting: boolean; // 1b immediate_exit flag (false = animated exit FUN_0056fb70, true = immediate detach FUN_0056fd40)
 }
 
 /**
- * `0x09` (Unit Vehicle Enter / Exit Boolean Sync, 10 bits):
- * `[object_index (9b), boolean is_exiting (1b)]`.
+ * `0x09` (Unit Vehicle Exit, 10 body bits -> 29 bits / 4 bytes framed;
+ * `haloce.exe` `FUN_0056fb00` / `0x00636278`, `haloceded.exe` `FUN_0051e300`):
+ * `[object_index (9b, biped), boolean immediate_exit (1b)]`.
+ *
+ * NOTE: `0x09` is strictly vehicle EXIT — never send `0x09` on vehicle enter
+ * (`haloceded.exe` `FUN_00473940` sends ONLY `0x0a` `action_type = 8` on enter).
  */
 export function encodeUnitVehicleEnterExit09(u: UnitVehicleEnterExit09): Buffer {
   return frameBitstreamPacket(MSG_UNIT_VEHICLE_ENTER_EXIT, 0, (w) => {
@@ -1487,9 +1491,9 @@ export interface LocalPlayerVehicleUpdate24 {
   localSeq: number; // local_player_update_sequence_number (5b)
   updateId: number; // update_id (6b)
   objectIndex: number; // vehicle object_index (9b)
-  position: Vec3; // locality_reference_position (75b abs)
-  velocity?: Vec3; // translational_velocity (1b/49b)
-  angularVelocity?: Vec3; // angular_velocity (48b)
+  position: Vec3; // locality_reference_position (93b abs PC)
+  velocity?: Vec3; // translational_velocity (1b zero / 94b PC)
+  angularVelocity?: Vec3; // angular_velocity (1b zero / 94b PC)
   forward?: Vec3; // fixed_width_normal_8bit (40b PC)
   up?: Vec3; // fixed_width_normal_8bit (40b PC)
 }

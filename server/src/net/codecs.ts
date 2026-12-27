@@ -43,7 +43,10 @@ export const CONTROL_FLAG_EXCHANGE_WEAPON = 0x4000;
 
 const LOCALITY_MIN = -5000.0;
 const LOCALITY_RANGE = 10000.0;
-const LOCALITY_MAX_Q = 33554431; // (1 << 25) - 1
+// Standard PC mode (`DAT_00636a08 == 0`, negotiated by Channel 0 `0x04` `payload[8] = 0`):
+// `[0x00635994] = 31` bits per axis (`max_q = 0x7fffffff = 2147483647`).
+const LOCALITY_ABS_BITS = 31;
+const LOCALITY_MAX_Q = 0x7fffffff; // (1 << 31) - 1 = 2147483647
 const LOCALITY_DELTA_RADIUS = 8.0;
 const LOCALITY_DELTA_MAX_Q = 511; // (1 << 9) - 1
 
@@ -100,12 +103,14 @@ export function readNormal8(r: BitReader): Vec3 {
   };
 }
 
-const VELOCITY_16_MAX_Q = 0xffff; // (1 << 16) - 1 = 65535 (retail default DAT_00636a08 == 1)
+const VELOCITY_BITS = 31;
+const VELOCITY_31_MAX_Q = 0x7fffffff; // (1 << 31) - 1 = 2147483647 (PC mode DAT_00636a08 == 0)
 
 /**
- * Encodes `translational_velocity` (matches `haloce.exe` `FUN_004ef1a0` / `FUN_004edda0` with config `0x00630b40`, `[-100.0, +100.0]`):
+ * Encodes `translational_velocity` (matches `haloce.exe` `FUN_004ef1a0` / `FUN_004eec80` with config `0x00630b40`, `[-100.0, +100.0]`):
  * - 1-bit preset flag = `1` when `(0, 0, 0)` (1 bit total).
- * - 1-bit preset flag = `0` followed by 3 × 16-bit unsigned quantized `[-100.0, +100.0]` (49 bits total in retail default `DAT_00636a08 == 1`).
+ * - 1-bit preset flag = `0` followed by 3 × 31-bit unsigned quantized `[-100.0, +100.0]`
+ *   (94 bits total in PC mode `DAT_00636a08 == 0`, `[0x00630b40 + 0x10] = 0x1f`).
  */
 export function writeTranslationalVelocity(w: BitWriter, v: Vec3): void {
   if (v.x === 0 && v.y === 0 && v.z === 0) {
@@ -116,8 +121,8 @@ export function writeTranslationalVelocity(w: BitWriter, v: Vec3): void {
   const writeAxis = (val: number) => {
     const safe = Number.isFinite(val) ? val : 0;
     const c = clamp(safe, -100.0, 100.0);
-    const q = clamp(Math.round(((c + 100.0) / 200.0) * VELOCITY_16_MAX_Q), 0, VELOCITY_16_MAX_Q);
-    w.writeBits(q, 16);
+    const q = clamp(Math.round(((c + 100.0) / 200.0) * VELOCITY_31_MAX_Q), 0, VELOCITY_31_MAX_Q);
+    w.writeBits(q, VELOCITY_BITS);
   };
   writeAxis(v.x);
   writeAxis(v.y);
@@ -125,20 +130,21 @@ export function writeTranslationalVelocity(w: BitWriter, v: Vec3): void {
 }
 
 /**
- * Decodes `translational_velocity` (1 bit for preset `(0, 0, 0)`, or 1 + 48 = 49 bits in retail default `DAT_00636a08 == 1`).
+ * Decodes `translational_velocity` (1 bit for preset `(0, 0, 0)`, or 1 + 93 = 94 bits in PC mode `DAT_00636a08 == 0`).
  */
 export function readTranslationalVelocity(r: BitReader): Vec3 {
   if (r.readBit() === 1) {
     return { x: 0, y: 0, z: 0 };
   }
-  const readAxis = () => (r.readBits(16) / VELOCITY_16_MAX_Q) * 200.0 - 100.0;
+  const readAxis = () => (r.readBits(VELOCITY_BITS) / VELOCITY_31_MAX_Q) * 200.0 - 100.0;
   return { x: readAxis(), y: readAxis(), z: readAxis() };
 }
 
 /**
- * Encodes `angular_velocity` (matches `haloce.exe` `FUN_004ef1a0` / `FUN_004edda0` with config `0x00630ec8`, `[-8.0, +8.0]`):
+ * Encodes `angular_velocity` (matches `haloce.exe` `FUN_004ef1a0` / `FUN_004eec80` with config `0x00630ec8`, `[-8.0, +8.0]`):
  * - 1-bit preset flag = `1` when `(0, 0, 0)` (1 bit total).
- * - 1-bit preset flag = `0` followed by 3 × 16-bit unsigned quantized `[-8.0, +8.0]` (49 bits total in retail default `DAT_00636a08 == 1`).
+ * - 1-bit preset flag = `0` followed by 3 × 31-bit unsigned quantized `[-8.0, +8.0]`
+ *   (94 bits total in PC mode `DAT_00636a08 == 0`, `[0x00630ec8 + 0x10] = 0x1f`).
  */
 export function writeAngularVelocity(w: BitWriter, v: Vec3): void {
   if (v.x === 0 && v.y === 0 && v.z === 0) {
@@ -149,8 +155,8 @@ export function writeAngularVelocity(w: BitWriter, v: Vec3): void {
   const writeAxis = (val: number) => {
     const safe = Number.isFinite(val) ? val : 0;
     const c = clamp(safe, -8.0, 8.0);
-    const q = clamp(Math.round(((c + 8.0) / 16.0) * VELOCITY_16_MAX_Q), 0, VELOCITY_16_MAX_Q);
-    w.writeBits(q, 16);
+    const q = clamp(Math.round(((c + 8.0) / 16.0) * VELOCITY_31_MAX_Q), 0, VELOCITY_31_MAX_Q);
+    w.writeBits(q, VELOCITY_BITS);
   };
   writeAxis(v.x);
   writeAxis(v.y);
@@ -158,13 +164,13 @@ export function writeAngularVelocity(w: BitWriter, v: Vec3): void {
 }
 
 /**
- * Decodes `angular_velocity` (1 bit for preset `(0, 0, 0)`, or 1 + 48 = 49 bits in retail default `DAT_00636a08 == 1`).
+ * Decodes `angular_velocity` (1 bit for preset `(0, 0, 0)`, or 1 + 93 = 94 bits in PC mode `DAT_00636a08 == 0`).
  */
 export function readAngularVelocity(r: BitReader): Vec3 {
   if (r.readBit() === 1) {
     return { x: 0, y: 0, z: 0 };
   }
-  const readAxis = () => (r.readBits(16) / VELOCITY_16_MAX_Q) * 16.0 - 8.0;
+  const readAxis = () => (r.readBits(VELOCITY_BITS) / VELOCITY_31_MAX_Q) * 16.0 - 8.0;
   return { x: readAxis(), y: readAxis(), z: readAxis() };
 }
 
@@ -177,7 +183,7 @@ function writeLocalityAbsoluteAxes(w: BitWriter, pos: Vec3): void {
       0,
       LOCALITY_MAX_Q,
     );
-    w.writeBits(q, 25);
+    w.writeBits(q, LOCALITY_ABS_BITS);
   };
   writeAxis(pos.x);
   writeAxis(pos.y);
@@ -186,14 +192,15 @@ function writeLocalityAbsoluteAxes(w: BitWriter, pos: Vec3): void {
 
 function readLocalityAbsoluteAxes(r: BitReader): Vec3 {
   const readAxis = () =>
-    (r.readBits(25) / LOCALITY_MAX_Q) * LOCALITY_RANGE + LOCALITY_MIN;
+    (r.readBits(LOCALITY_ABS_BITS) / LOCALITY_MAX_Q) * LOCALITY_RANGE + LOCALITY_MIN;
   return { x: readAxis(), y: readAxis(), z: readAxis() };
 }
 
 /**
- * Encodes `locality_reference_position`.
- * - When `baseline == null`: 75 bits (3 × 25-bit absolute in [-5000, +5000], no flag bit).
- * - When `baseline != null`: 1-bit `is_absolute` flag + either 75-bit absolute
+ * Encodes `locality_reference_position` (`haloce.exe` `FUN_004ee4f0` / `0x004ee7e0` -> `0x004ee8d0`).
+ * - When `baseline == null`: 93 bits in PC mode (`DAT_00636a08 == 0`, `[0x00635994] = 31`:
+ *   3 × 31-bit absolute in `[-5000, +5000]`, no flag bit).
+ * - When `baseline != null`: 1-bit `is_absolute` flag + either 93-bit absolute
  *   or 30-bit delta (3 × [1-bit sign (1=neg) + 9-bit magnitude], radius 8.0).
  */
 export function writeLocalityPosition(

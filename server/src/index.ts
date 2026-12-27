@@ -815,43 +815,40 @@ function flushWorldEvents(): void {
         }
       }
     } else if (ev.type === "vehicle_entered") {
-      const entered = world.getPlayer(ev.playerIndex);
-      const weaponBind = entered ? buildWeaponBindFields(entered) : undefined;
-      broadcastReliable(
-        encodePlayerActionEvent0a({
-          playerIndex: netPlayerIndex,
-          actionType: ACTION_EVENT_ENTER_VEHICLE_A,
-          targetObjectIndex: ev.vehicleObjectIndex,
-          seatOrParam: ev.seatIndex,
-        }),
-      );
-      broadcastReliable(
-        encodeUnitVehicleEnterExit09({
-          objectIndex: ev.playerObjectIndex,
-          isExiting: false,
-        }),
-      );
-      broadcastReliable(
-        encodePlayerUnitBind08({
-          playerIndex: netPlayerIndex,
-          bipedObjectIndex: ev.playerObjectIndex,
-          parentObjectIndex: ev.vehicleObjectIndex,
-          field4: ev.seatIndex,
-          weaponObjectIndices: weaponBind?.weaponObjectIndices,
-          activeWeaponIndex: weaponBind?.activeWeaponIndex,
-        }),
-      );
+      // Matches haloceded.exe FUN_00473940 -> FUN_00473590: send ONLY 0x0a
+      // (actionType = 8, subParam = 0, target = vehicleObjectIndex, seat = seatIndex).
+      // NEVER send 0x09 (which is strictly vehicle exit FUN_0056fb00) or 0x08
+      // (FUN_0047a7b0 wipes unit+0x2f2 = 0xffff without detaching drawn weapons,
+      // corrupting biped->first_child into a self-loop on subsequent 0x09 exit).
+      const pkt0a = encodePlayerActionEvent0a({
+        playerIndex: netPlayerIndex,
+        subParam: 0,
+        actionType: ACTION_EVENT_ENTER_VEHICLE_A,
+        targetObjectIndex: ev.vehicleObjectIndex,
+        seatOrParam: ev.seatIndex,
+        secondaryObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+      });
+      if (cli.verbose) {
+        console.log(
+          `[tx] 0x0a vehicleEnter p=${netPlayerIndex} biped=${ev.playerObjectIndex} veh=${ev.vehicleObjectIndex} seat=${ev.seatIndex} len=${pkt0a.length} hex=${pkt0a.toString("hex")} (0x08/0x09 suppressed per haloceded.exe)`,
+        );
+      }
+      broadcastReliable(pkt0a);
     } else if (ev.type === "vehicle_exited") {
       // Matches haloceded.exe FUN_0051e5d0 -> FUN_0051e300: send ONLY 0x09
       // with the biped network objectIndex and isExiting=true (immediate exit
       // via FUN_0056fd40). Do NOT send 0x08 (FUN_00472020 is spawn/late-join only).
       const exited = world.getPlayer(ev.playerIndex);
-      broadcastReliable(
-        encodeUnitVehicleEnterExit09({
-          objectIndex: ev.playerObjectIndex,
-          isExiting: true,
-        }),
-      );
+      const pkt09 = encodeUnitVehicleEnterExit09({
+        objectIndex: ev.playerObjectIndex,
+        isExiting: true,
+      });
+      if (cli.verbose) {
+        console.log(
+          `[tx] 0x09 vehicleExit p=${netPlayerIndex} biped=${ev.playerObjectIndex} veh=${ev.vehicleObjectIndex} seat=${ev.seatIndex} len=${pkt09.length} hex=${pkt09.toString("hex")} (0x08 suppressed per haloceded.exe)`,
+        );
+      }
+      broadcastReliable(pkt09);
       if (exited) {
         exited.prevPosition = {
           x: ev.exitPosition.x,
@@ -861,14 +858,18 @@ function flushWorldEvents(): void {
         exited.prevUpdateId = exited.updateId;
       }
     } else if (ev.type === "vehicle_flipped") {
-      broadcastReliable(
-        encodePlayerActionEvent0a({
-          playerIndex: netPlayerIndex,
-          actionType: ACTION_EVENT_FLIP_VEHICLE,
-          targetObjectIndex: ev.vehicleObjectIndex,
-          seatOrParam: ev.flipDir,
-        }),
-      );
+      const pkt0a = encodePlayerActionEvent0a({
+        playerIndex: netPlayerIndex,
+        actionType: ACTION_EVENT_FLIP_VEHICLE,
+        targetObjectIndex: ev.vehicleObjectIndex,
+        seatOrParam: ev.flipDir,
+      });
+      if (cli.verbose) {
+        console.log(
+          `[tx] 0x0a vehicleFlip p=${netPlayerIndex} veh=${ev.vehicleObjectIndex} dir=${ev.flipDir} len=${pkt0a.length} hex=${pkt0a.toString("hex")}`,
+        );
+      }
+      broadcastReliable(pkt0a);
     } else if (ev.type === "respawned") {
       const respawned = world.getPlayer(ev.playerIndex);
       if (cli.verbose) {
@@ -896,14 +897,18 @@ function flushWorldEvents(): void {
         sendPlayerWeaponCreates((pkt) => broadcastReliable(pkt), respawned);
       }
       const weaponBind = respawned ? buildWeaponBindFields(respawned) : undefined;
-      broadcastReliable(
-        encodePlayerUnitBind08({
-          playerIndex: netPlayerIndex,
-          bipedObjectIndex: ev.newObjectIndex,
-          weaponObjectIndices: weaponBind?.weaponObjectIndices,
-          activeWeaponIndex: weaponBind?.activeWeaponIndex,
-        }),
-      );
+      const pkt08 = encodePlayerUnitBind08({
+        playerIndex: netPlayerIndex,
+        bipedObjectIndex: ev.newObjectIndex,
+        weaponObjectIndices: weaponBind?.weaponObjectIndices,
+        activeWeaponIndex: weaponBind?.activeWeaponIndex,
+      });
+      if (cli.verbose) {
+        console.log(
+          `[tx] 0x08 playerUnitBind (respawn) p=${netPlayerIndex} biped=${ev.newObjectIndex} len=${pkt08.length} hex=${pkt08.toString("hex")}`,
+        );
+      }
+      broadcastReliable(pkt08);
       if (respawned) {
         sendPlayerActiveWeapon1b((pkt) => broadcastReliable(pkt), respawned);
         const respawnSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
@@ -1025,19 +1030,30 @@ function sendPlayerSpawnBundle(
   if (maxSteps >= 6) {
     // Create starting weapons (0x20) BEFORE binding them via 0x08 (FUN_0047a7b0),
     // then activate the primary weapon via 0x1b (FUN_005714b0).
+    // For late-join snapshots of players already seated in a vehicle, pass
+    // parentObjectIndex and seatIndex (matching haloceded.exe FUN_004ca2f0 -> FUN_00472020).
     sendPlayerWeaponCreates(send, p);
     const weaponBind = buildWeaponBindFields(p);
-    sendSnapshotPacket(
-      send,
-      0x08,
-      encodePlayerUnitBind08({
-        playerIndex: netPlayerIndex,
-        bipedObjectIndex: p.objectIndex,
-        weaponObjectIndices: weaponBind.weaponObjectIndices,
-        activeWeaponIndex: weaponBind.activeWeaponIndex,
-      }),
-    );
-    sendPlayerActiveWeapon1b(send, p);
+    const seatedVeh = p.vehicleId !== null ? world.getVehicle(p.vehicleId) : undefined;
+    const parentObjIdx = seatedVeh ? seatedVeh.objectIndex : NETWORK_OBJECT_INDEX_NONE;
+    const seatIdx = seatedVeh && p.seatIndex >= 0 ? p.seatIndex : 0xffff;
+    const pkt08 = encodePlayerUnitBind08({
+      playerIndex: netPlayerIndex,
+      bipedObjectIndex: p.objectIndex,
+      parentObjectIndex: parentObjIdx,
+      field4: seatIdx,
+      weaponObjectIndices: weaponBind.weaponObjectIndices,
+      activeWeaponIndex: weaponBind.activeWeaponIndex,
+    });
+    if (cli.verbose) {
+      console.log(
+        `[tx] 0x08 playerUnitBind (snapshot) p=${netPlayerIndex} biped=${p.objectIndex} parent=${parentObjIdx} seat=${seatIdx} len=${pkt08.length} hex=${pkt08.toString("hex")}`,
+      );
+    }
+    sendSnapshotPacket(send, 0x08, pkt08);
+    if (!seatedVeh) {
+      sendPlayerActiveWeapon1b(send, p);
+    }
   }
 }
 

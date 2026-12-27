@@ -33,7 +33,7 @@ test("0x24 encode/decode exact PC bit-width round-trip", () => {
   assert.ok(Math.abs(dec.position.z - 2.0) < 0.01);
   assert.deepEqual(dec.velocity, { x: 0, y: 0, z: 0 });
   assert.deepEqual(dec.angularVelocity, { x: 0, y: 0, z: 0 });
-  assert.ok(pkt.length <= 26, `expected compact 0x24 frame, got len=${pkt.length}`);
+  assert.equal(pkt.length, 27, `expected 27B (214b) stationary 0x24 frame, got len=${pkt.length}`);
 });
 
 test("writeNormal8/readNormal8 preserves arbitrary yaw and pitch without cardinal snapping", () => {

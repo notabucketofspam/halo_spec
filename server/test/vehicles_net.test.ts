@@ -2,14 +2,18 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { VehicleDef } from "../src/game/bsp.js";
 import {
+  ACTION_EVENT_ENTER_VEHICLE_A,
   MSG_LOCAL_PLAYER_VEHICLE_UPDATE,
+  MSG_PLAYER_ACTION_EVENT,
   MSG_REMOTE_PLAYER_VEHICLE_POS,
   MSG_REMOTE_PLAYER_VEHICLE_STATE,
   MSG_UNIT_VEHICLE_ENTER_EXIT,
   MSG_VEHICLE_CREATE,
   MSG_VEHICLE_CREATE_1C,
   MSG_VEHICLE_UPDATE,
+  NETWORK_OBJECT_INDEX_NONE,
   decodeLocalPlayerVehicleUpdate24,
+  decodePlayerActionEvent0a,
   decodeRemotePlayerVehiclePos28,
   decodeRemotePlayerVehicleState2a,
   decodeUnitVehicleEnterExit09,
@@ -17,6 +21,7 @@ import {
   decodeVehicleCreate1e,
   decodeVehicleUpdate05,
   encodeLocalPlayerVehicleUpdate24,
+  encodePlayerActionEvent0a,
   encodeRemotePlayerVehiclePos28,
   encodeRemotePlayerVehicleState2a,
   encodeUnitVehicleEnterExit09,
@@ -156,9 +161,33 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     assert.equal(decExit.isExiting, true);
   });
 
-  it("0x09 (unit vehicle exit wire sequence matching haloceded.exe FUN_0051e300)", () => {
+  it("0x0a vehicle enter (FUN_00473940) and 0x09 vehicle exit (FUN_0051e300) match haloceded.exe wire layout", () => {
+    const enter0a = encodePlayerActionEvent0a({
+      playerIndex: 1,
+      subParam: 0,
+      actionType: ACTION_EVENT_ENTER_VEHICLE_A,
+      targetObjectIndex: 19,
+      seatOrParam: 0,
+      secondaryObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+    });
+    // 12 (frame) + 7 (msg hdr) + 87 (body: 5+32+9+16+16+9) = 106 bits -> 14 bytes (6 padding bits <= 7)
+    assert.equal(enter0a.length, 14);
+    const hdr0a = parseBitstreamHeader(enter0a);
+    assert.ok(hdr0a);
+    assert.equal(hdr0a.messageType, MSG_PLAYER_ACTION_EVENT);
+    assert.equal(hdr0a.headerFlag, 0);
+    const dec0a = decodePlayerActionEvent0a(enter0a);
+    assert.deepEqual(dec0a, {
+      playerIndex: 1,
+      subParam: 0,
+      targetObjectIndex: 19,
+      actionType: ACTION_EVENT_ENTER_VEHICLE_A,
+      seatOrParam: 0,
+      secondaryObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+    });
+
     const exitPkt = encodeUnitVehicleEnterExit09({ objectIndex: 17, isExiting: true });
-    // 12 (frame) + 7 (msg hdr) + 9 (biped objectIndex) + 1 (immediate_exit=1) = 29 bits -> 4 bytes
+    // 12 (frame) + 7 (msg hdr) + 9 (biped objectIndex) + 1 (immediate_exit=1) = 29 bits -> 4 bytes (3 padding bits <= 7)
     assert.equal(exitPkt.length, 4);
     const hdr = parseBitstreamHeader(exitPkt);
     assert.ok(hdr);
@@ -166,6 +195,7 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     assert.equal(hdr.headerFlag, 0);
     assert.equal(hdr.reader.readBits(9), 17);
     assert.equal(hdr.reader.readBoolean(), true);
+    assert.ok(hdr.reader.bitsRemaining <= 7);
   });
 
   it("0x1c (vehicle create, haloce.exe FUN_00575810) round-trips all 15 fields with exact Ghidra bit lengths", () => {
@@ -203,8 +233,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       velocity: { x: 1.5, y: -0.25, z: 0.1 },
       angularVelocity: { x: 0.2, y: -0.3, z: 0.4 },
     });
-    // 312 + 48 + 48 = 408 bits -> 51 bytes (retail 16-bit velocity, DAT_00636a08 == 1)
-    assert.equal(pktMoving.length, 51);
+    // 312 + 93 + 93 = 498 bits -> 63 bytes (PC mode 31-bit velocity, DAT_00636a08 == 0)
+    assert.equal(pktMoving.length, 63);
 
     const dec = decodeVehicleCreate1c(pktMoving);
     assert.ok(dec);
@@ -288,8 +318,10 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       position: { x: 96.5, y: -155.0, z: 1.5 },
       velocity: { x: 0, y: 0, z: 0 },
     });
-    // Zero preset saves 48 bits -> 6 bytes (retail 16-bit angularVelocity, DAT_00636a08 == 1)
-    assert.equal(pktNonZero.length - pktZero.length, 6);
+    // Zero preset saves 93 bits: 273 bits (35 bytes) vs 366 bits (46 bytes) -> 11 bytes (PC mode DAT_00636a08 == 0)
+    assert.equal(pktZero.length, 35);
+    assert.equal(pktNonZero.length, 46);
+    assert.equal(pktNonZero.length - pktZero.length, 11);
     const dec = decodeVehicleCreate1e(pktZero);
     assert.ok(dec);
     assert.deepEqual(dec.angularVelocity, { x: 0, y: 0, z: 0 });
@@ -310,33 +342,36 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       forward: { x: 1, y: 0, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
-    // 19 (frame+hdr) + 5 + 6 + 9 + 75 + 1 + 1 + 40 + 40 = 196 bits -> ceil(196/8) = 25 bytes
-    assert.equal(pktStationary.length, 25);
+    // 19 (frame+hdr) + 5 + 6 + 9 + 93 + 1 + 1 + 40 + 40 = 214 bits -> ceil(214/8) = 27 bytes (2 padding bits <= 7)
+    assert.equal(pktStationary.length, 27);
 
     const pktVelOnly = encodeLocalPlayerVehicleUpdate24({
       localSeq: 18,
       updateId: 49,
-      objectIndex: 2,
+      objectIndex: 15,
       position: { x: 102.28, y: -144.531, z: 0.591 },
-      velocity: { x: -0.007, y: 0.021, z: 0.0 },
+      velocity: { x: 0.009, y: 0.02, z: 0.0 },
       angularVelocity: { x: 0, y: 0, z: 0 },
       forward: { x: 1, y: 0, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
-    // 196 + 48 = 244 bits -> ceil(244/8) = 31 bytes (retail 16-bit velocity, zero angVel)
-    assert.equal(pktVelOnly.length, 31);
+    // 214 + 93 = 307 bits -> ceil(307/8) = 39 bytes (5 padding bits <= 7 in FUN_004de5d0)
+    assert.equal(pktVelOnly.length, 39);
+    const hdrVelOnly = parseBitstreamHeader(pktVelOnly);
+    assert.ok(hdrVelOnly);
+    assert.equal(hdrVelOnly.frameLength, 39);
     const decVelOnly = decodeLocalPlayerVehicleUpdate24(pktVelOnly);
     assert.ok(decVelOnly);
     assert.equal(decVelOnly.localSeq, 18);
     assert.equal(decVelOnly.updateId, 49);
-    assert.equal(decVelOnly.objectIndex, 2);
-    assertClose(decVelOnly.position.x, 102.28, 1e-2);
-    assertClose(decVelOnly.position.y, -144.531, 1e-2);
-    assertClose(decVelOnly.position.z, 0.591, 1e-2);
+    assert.equal(decVelOnly.objectIndex, 15);
+    assertClose(decVelOnly.position.x, 102.28, 1e-4);
+    assertClose(decVelOnly.position.y, -144.531, 1e-4);
+    assertClose(decVelOnly.position.z, 0.591, 1e-4);
     assert.ok(decVelOnly.velocity);
-    assertClose(decVelOnly.velocity.x, -0.007, 0.005);
-    assertClose(decVelOnly.velocity.y, 0.021, 0.005);
-    assertClose(decVelOnly.velocity.z, 0.0, 0.005);
+    assertClose(decVelOnly.velocity.x, 0.009, 1e-5);
+    assertClose(decVelOnly.velocity.y, 0.02, 1e-5);
+    assertClose(decVelOnly.velocity.z, 0.0, 1e-5);
     assert.deepEqual(decVelOnly.angularVelocity, { x: 0, y: 0, z: 0 });
 
     const pkt = encodeLocalPlayerVehicleUpdate24({
@@ -349,8 +384,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       forward: { x: 1, y: 0, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
-    // 196 + 48 + 48 = 292 bits -> ceil(292/8) = 37 bytes (retail 16-bit velocity)
-    assert.equal(pkt.length, 37);
+    // 214 + 93 + 93 = 400 bits -> ceil(400/8) = 50 bytes (0 padding bits <= 7)
+    assert.equal(pkt.length, 50);
     const hdr = parseBitstreamHeader(pkt);
     assert.ok(hdr);
     assert.equal(hdr.messageType, MSG_LOCAL_PLAYER_VEHICLE_UPDATE);
@@ -381,8 +416,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       forward: { x: 1, y: 0, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
-    // 19 (frame+hdr) + 58 (H_VEH) + 1 + 75 + 1 + 1 + 40 + 40 = 235 bits -> ceil(235/8) = 30 bytes
-    assert.equal(pktStat.length, 30);
+    // 19 (frame+hdr) + 58 (H_VEH) + 1 + 93 + 1 + 1 + 40 + 40 = 253 bits -> ceil(253/8) = 32 bytes
+    assert.equal(pktStat.length, 32);
 
     const pktMov = encodeVehicleUpdate05({
       objectIndex: 19,
@@ -394,8 +429,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       forward: { x: 1, y: 0, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
-    // 235 + 48 + 48 = 331 bits -> ceil(331/8) = 42 bytes (retail 16-bit velocity)
-    assert.equal(pktMov.length, 42);
+    // 253 + 93 + 93 = 439 bits -> ceil(439/8) = 55 bytes (PC mode 31-bit velocity)
+    assert.equal(pktMov.length, 55);
     const dec = decodeVehicleUpdate05(pktMov);
     assert.ok(dec);
     assert.ok(dec.velocity);
@@ -601,5 +636,31 @@ describe("WorldState Vehicle Lifecycle Events, Splatter Attribution & Sync Caden
     assert.equal(died.cause, "splatter");
     assert.equal(driver.kills, 1);
     assert.equal(victim.deaths, 1);
+  });
+
+  it("detaches occupant and emits vehicle_exited before died when a seated player dies (FUN_00519430)", () => {
+    const world = new WorldState(null);
+    const veh = world.spawnVehicle({
+      typeIndex: 0,
+      flags: 0,
+      position: { x: 15, y: 25, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      def: makeVehicleDef(),
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    driver.position = { x: 15, y: 25, z: 0 };
+    world.handleVehicleAction(driver);
+    world.drainEvents();
+    assert.equal(veh.occupants[0], driver.playerIndex);
+
+    world.applyDamage(driver, 9999, { cause: "rocket", instantKill: true });
+    const events = world.drainEvents();
+    const exitIdx = events.findIndex((e) => e.type === "vehicle_exited");
+    const diedIdx = events.findIndex((e) => e.type === "died");
+    assert.ok(exitIdx >= 0, "expected vehicle_exited event on seated death");
+    assert.ok(diedIdx > exitIdx, "vehicle_exited must precede died");
+    assert.equal(veh.occupants[0], null);
+    assert.equal(driver.vehicleId, null);
+    assert.equal(driver.seatIndex, -1);
   });
 });

@@ -150,7 +150,7 @@ describe("Playtest Round 3 Fixes", () => {
       forward: { x: 1, y: 0, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
-    assert.equal(stationary24.length, 25, "stationary 0x24 should be 25 bytes (196 bits)");
+    assert.equal(stationary24.length, 27, "stationary 0x24 should be 27 bytes (214 bits in DAT_00636a08 == 0 PC mode)");
 
     const moving24 = encodeLocalPlayerVehicleUpdate24({
       localSeq: 4,
@@ -162,7 +162,7 @@ describe("Playtest Round 3 Fixes", () => {
       forward: { x: 0.8, y: 0.6, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
-    assert.equal(moving24.length, 37, "moving 0x24 (non-zero vel+angVel) should be 37 bytes (292 bits)");
+    assert.equal(moving24.length, 50, "moving 0x24 (non-zero vel+angVel) should be 50 bytes (400 bits in DAT_00636a08 == 0 PC mode)");
     const dec24 = decodeLocalPlayerVehicleUpdate24(moving24);
     assert.ok(dec24);
     assert.equal(dec24.localSeq, 4);

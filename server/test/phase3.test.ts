@@ -122,24 +122,24 @@ describe("Phase 3: Bitstream Field Codecs", () => {
     const src = { x: 12.5, y: -45.25, z: 0.0 };
     const w = new BitWriter();
     writeTranslationalVelocity(w, src);
-    assert.equal(w.bitLength, 49);
+    assert.equal(w.bitLength, 94);
 
     const r = new BitReader(w.toBuffer());
     const dst = readTranslationalVelocity(r);
-    assert.ok(Math.abs(dst.x - src.x) < 0.01);
-    assert.ok(Math.abs(dst.y - src.y) < 0.01);
-    assert.ok(Math.abs(dst.z - src.z) < 0.01);
+    assert.ok(Math.abs(dst.x - src.x) < 1e-5);
+    assert.ok(Math.abs(dst.y - src.y) < 1e-5);
+    assert.ok(Math.abs(dst.z - src.z) < 1e-5);
   });
 
-  it("round-trips locality_reference_position (75b absolute and 1+30b delta)", () => {
+  it("round-trips locality_reference_position (93b PC absolute and 1+30b delta)", () => {
     const base = { x: 65.0, y: -120.0, z: 2.0 };
     const wAbs = new BitWriter();
     writeLocalityPosition(wAbs, base, null);
-    assert.equal(wAbs.bitLength, 75);
+    assert.equal(wAbs.bitLength, 93);
     const decodedAbs = readLocalityPosition(new BitReader(wAbs.toBuffer()), null);
-    assert.ok(Math.abs(decodedAbs.x - base.x) < 0.001);
-    assert.ok(Math.abs(decodedAbs.y - base.y) < 0.001);
-    assert.ok(Math.abs(decodedAbs.z - base.z) < 0.001);
+    assert.ok(Math.abs(decodedAbs.x - base.x) < 1e-5);
+    assert.ok(Math.abs(decodedAbs.y - base.y) < 1e-5);
+    assert.ok(Math.abs(decodedAbs.z - base.z) < 1e-5);
 
     const near = { x: 67.5, y: -123.25, z: 2.5 };
     const wDelta = new BitWriter();
