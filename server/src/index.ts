@@ -814,6 +814,8 @@ function flushWorldEvents(): void {
         }
       }
     } else if (ev.type === "vehicle_entered") {
+      const entered = world.getPlayer(ev.playerIndex);
+      const weaponBind = entered ? buildWeaponBindFields(entered) : undefined;
       broadcastReliable(
         encodePlayerActionEvent0a({
           playerIndex: netPlayerIndex,
@@ -834,9 +836,13 @@ function flushWorldEvents(): void {
           bipedObjectIndex: ev.playerObjectIndex,
           parentObjectIndex: ev.vehicleObjectIndex,
           field4: ev.seatIndex,
+          weaponObjectIndices: weaponBind?.weaponObjectIndices,
+          activeWeaponIndex: weaponBind?.activeWeaponIndex,
         }),
       );
     } else if (ev.type === "vehicle_exited") {
+      const exited = world.getPlayer(ev.playerIndex);
+      const weaponBind = exited ? buildWeaponBindFields(exited) : undefined;
       broadcastReliable(
         encodeUnitVehicleEnterExit09({
           objectIndex: ev.playerObjectIndex,
@@ -849,9 +855,10 @@ function flushWorldEvents(): void {
           bipedObjectIndex: ev.playerObjectIndex,
           parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
           field4: 0xffff,
+          weaponObjectIndices: weaponBind?.weaponObjectIndices,
+          activeWeaponIndex: weaponBind?.activeWeaponIndex,
         }),
       );
-      const exited = world.getPlayer(ev.playerIndex);
       if (exited) {
         exited.prevPosition = {
           x: ev.exitPosition.x,
@@ -1626,7 +1633,11 @@ const simTimer = setInterval(() => {
               forward: veh.forward,
               up: veh.up,
             });
-            logUnreliableTx(0x24, driverPeer.id, pkt24, veh.objectIndex);
+            if (cli.verbose) {
+              console.log(
+                `[tx] ${driverPeer.id} 0x24 obj=${veh.objectIndex} len=${pkt24.length} vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)}) hex=${pkt24.toString("hex")}`,
+              );
+            }
             driverPeer.sendUnreliablePayload(pkt24);
             driver.localSeq = (driver.localSeq + 1) & 0x1f;
           }
@@ -1706,7 +1717,11 @@ const simTimer = setInterval(() => {
         if (!observerPeer || !isPeerSnapshotSynced(observer, observerPeer)) {
           continue;
         }
-        logUnreliableTx(0x05, observerPeer.id, pkt05, veh.objectIndex);
+        if (cli.verbose) {
+          console.log(
+            `[tx] ${observerPeer.id} 0x05 obj=${veh.objectIndex} len=${pkt05.length} vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)}) hex=${pkt05.toString("hex")}`,
+          );
+        }
         observerPeer.sendUnreliablePayload(pkt05);
       }
     }

@@ -191,8 +191,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       velocity: { x: 1.5, y: -0.25, z: 0.1 },
       angularVelocity: { x: 0.2, y: -0.3, z: 0.4 },
     });
-    // 312 + 48 + 48 = 408 bits = 51 bytes
-    assert.equal(pktMoving.length, 51);
+    // 312 + 93 + 93 = 498 bits -> ceil(498/8) = 63 bytes (PC 31-bit velocity)
+    assert.equal(pktMoving.length, 63);
 
     const dec = decodeVehicleCreate1c(pktMoving);
     assert.ok(dec);
@@ -276,8 +276,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       position: { x: 96.5, y: -155.0, z: 1.5 },
       velocity: { x: 0, y: 0, z: 0 },
     });
-    // Zero preset saves 48 bits (6 bytes)
-    assert.equal(pktNonZero.length - pktZero.length, 6);
+    // Zero preset saves 93 bits -> 12 bytes (PC 31-bit angularVelocity)
+    assert.equal(pktNonZero.length - pktZero.length, 12);
     const dec = decodeVehicleCreate1e(pktZero);
     assert.ok(dec);
     assert.deepEqual(dec.angularVelocity, { x: 0, y: 0, z: 0 });
@@ -311,8 +311,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       forward: { x: 1, y: 0, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
-    // 196 + 48 + 48 = 292 bits -> ceil(292/8) = 37 bytes
-    assert.equal(pkt.length, 37);
+    // 196 + 93 + 93 = 382 bits -> ceil(382/8) = 48 bytes (PC 31-bit velocity)
+    assert.equal(pkt.length, 48);
     const hdr = parseBitstreamHeader(pkt);
     assert.ok(hdr);
     assert.equal(hdr.messageType, MSG_LOCAL_PLAYER_VEHICLE_UPDATE);
@@ -330,6 +330,58 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     assertClose(dec.velocity.y, -0.15);
     assert.ok(dec.angularVelocity);
     assertClose(dec.angularVelocity.z, 0.75);
+  });
+
+  it("0x05 (headered H_VEH vehicle update) stationary and moving exact bit lengths", () => {
+    const pktStat = encodeVehicleUpdate05({
+      objectIndex: 19,
+      time: 100,
+      flag: false,
+      position: { x: 95.596, y: -162.313, z: 1.784 },
+      velocity: { x: 0, y: 0, z: 0 },
+      angularVelocity: { x: 0, y: 0, z: 0 },
+      forward: { x: 1, y: 0, z: 0 },
+      up: { x: 0, y: 0, z: 1 },
+    });
+    // 19 (frame+hdr) + 58 (H_VEH) + 1 + 75 + 1 + 1 + 40 + 40 = 235 bits -> ceil(235/8) = 30 bytes
+    assert.equal(pktStat.length, 30);
+
+    const pktMov = encodeVehicleUpdate05({
+      objectIndex: 19,
+      time: 104,
+      flag: false,
+      position: { x: 96.0, y: -162.0, z: 1.784 },
+      velocity: { x: 0.4, y: -0.2, z: 0.05 },
+      angularVelocity: { x: 0.0, y: 0.0, z: 0.5 },
+      forward: { x: 1, y: 0, z: 0 },
+      up: { x: 0, y: 0, z: 1 },
+    });
+    // 235 + 93 + 93 = 421 bits -> ceil(421/8) = 53 bytes
+    assert.equal(pktMov.length, 53);
+    const dec = decodeVehicleUpdate05(pktMov);
+    assert.ok(dec);
+    assert.ok(dec.velocity);
+    assertClose(dec.velocity.x, 0.4);
+    assert.ok(dec.angularVelocity);
+    assertClose(dec.angularVelocity.z, 0.5);
+  });
+
+  it("0x1e thrown grenade encodes proj datum and non-zero throw velocity", () => {
+    const pkt = encodeVehicleCreate1e({
+      definitionIndex: 0xe7aa0636,
+      objectIndex: 120,
+      playerIndex: 1,
+      parentObjectIndex: 0,
+      position: { x: 98.0, y: -157.0, z: 2.3 },
+      velocity: { x: 0.33, y: 0.0, z: 0.1 },
+    });
+    const dec = decodeVehicleCreate1e(pkt);
+    assert.ok(dec);
+    assert.equal(dec.definitionIndex, 0xe7aa0636);
+    assert.equal(dec.objectIndex, 120);
+    assert.ok(dec.velocity);
+    assertClose(dec.velocity.x, 0.33);
+    assertClose(dec.velocity.z, 0.1);
   });
 
   it("0x28 (headered H_RPOS remote player vehicle physics update) round-trips", () => {
