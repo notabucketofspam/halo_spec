@@ -112,7 +112,8 @@ export function writeTranslationalVelocity(w: BitWriter, v: Vec3): void {
   }
   w.writeBit(0);
   const writeAxis = (val: number) => {
-    const c = clamp(val, -100.0, 100.0);
+    const safe = Number.isFinite(val) ? val : 0;
+    const c = clamp(safe, -100.0, 100.0);
     const q = clamp(Math.round(((c + 100.0) / 200.0) * 65535), 0, 65535);
     w.writeUint16(q);
   };
@@ -144,7 +145,8 @@ export function writeAngularVelocity(w: BitWriter, v: Vec3): void {
   }
   w.writeBit(0);
   const writeAxis = (val: number) => {
-    const c = clamp(val, -8.0, 8.0);
+    const safe = Number.isFinite(val) ? val : 0;
+    const c = clamp(safe, -8.0, 8.0);
     const q = clamp(Math.round(((c + 8.0) / 16.0) * 65535), 0, 65535);
     w.writeUint16(q);
   };
@@ -166,7 +168,8 @@ export function readAngularVelocity(r: BitReader): Vec3 {
 
 function writeLocalityAbsoluteAxes(w: BitWriter, pos: Vec3): void {
   const writeAxis = (val: number) => {
-    const c = clamp(val, LOCALITY_MIN, LOCALITY_MIN + LOCALITY_RANGE);
+    const safe = Number.isFinite(val) ? val : 0;
+    const c = clamp(safe, LOCALITY_MIN, LOCALITY_MIN + LOCALITY_RANGE);
     const q = clamp(
       Math.round(((c - LOCALITY_MIN) / LOCALITY_RANGE) * LOCALITY_MAX_Q),
       0,
@@ -370,9 +373,9 @@ export const DEFAULT_CHANGE_COLORS: readonly number[] = [
  * Encodes `point3d` / `vector3d` (96 bits: 3 × IEEE-754 float32).
  */
 export function writePoint3d(w: BitWriter, p: Vec3): void {
-  w.writeFloat32(p.x);
-  w.writeFloat32(p.y);
-  w.writeFloat32(p.z);
+  w.writeFloat32(Number.isFinite(p.x) ? p.x : 0);
+  w.writeFloat32(Number.isFinite(p.y) ? p.y : 0);
+  w.writeFloat32(Number.isFinite(p.z) ? p.z : 0);
 }
 
 /**

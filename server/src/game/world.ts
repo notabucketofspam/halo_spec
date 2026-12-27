@@ -401,6 +401,8 @@ export interface ActiveProjectile {
   stuckToPlayerIndex: number | null;
   stuckToVehicleId?: number | null;
   stuckOffset: Vec3;
+  usesObjectIndex?: boolean;
+  dead?: boolean;
 }
 
 export interface PlayerDamagedEvent {
@@ -780,6 +782,7 @@ export interface WorldStateOptions {
   oddballSpeedMode?: OddballSpeedMode;
   respawnDelayTicks?: number;
   teamPlay?: boolean;
+  debugSpawn?: boolean;
   gameVariant?: Partial<GameVariantConfig>;
   svTkBan?: number;
   svTkGraceTicks?: number;
@@ -808,6 +811,7 @@ export class WorldState {
   private readonly floorSampler: SbspFloorSampler | null;
   private readonly spawnPoints: readonly MapSpawnPoint[];
   private readonly hasMapSpawns: boolean;
+  private readonly debugSpawn: boolean;
   private readonly teleporters: readonly TeleporterFlag[];
   readonly physics: BipedPhysicsConfig;
   readonly combatConfig: MapCombatConfig;
@@ -854,6 +858,7 @@ export class WorldState {
 
   constructor(floorSampler: SbspFloorSampler | null = null, options: WorldStateOptions = {}) {
     this.floorSampler = floorSampler;
+    this.debugSpawn = options.debugSpawn ?? false;
     this.teleporters = options.teleporters ?? floorSampler?.teleporters ?? [];
     this.onPlayerDamagedCb = options.onPlayerDamaged;
     this.onPlayerDiedCb = options.onPlayerDied;
@@ -1117,7 +1122,9 @@ export class WorldState {
     if (existing) {
       return existing;
     }
-    const spawnPt = this.getSpawnPoint(playerIndex);
+    const spawnPt = this.debugSpawn
+      ? this.getSpawnPoint(playerIndex)
+      : this.selectWeightedSpawnPoint(playerIndex, team);
     const spawnPos: Vec3 = { x: spawnPt.x, y: spawnPt.y, z: spawnPt.z };
     const spawnSample = this.floorSampler
       ? this.floorSampler.sampleFloor(
@@ -2303,10 +2310,8 @@ export class WorldState {
     const isPlasma = p.grenadeIndex === 1;
     if (isPlasma) {
       if (!infiniteGrenades && p.grenadeCounts.plasma <= 0) return null;
-      if (!infiniteGrenades) p.grenadeCounts.plasma -= 1;
     } else {
       if (!infiniteGrenades && p.grenadeCounts.frag <= 0) return null;
-      if (!infiniteGrenades) p.grenadeCounts.frag -= 1;
     }
 
     const projName = isPlasma
@@ -2317,23 +2322,45 @@ export class WorldState {
       DEFAULT_COMBAT_CONFIG.projectiles[projName];
     if (!def) return null;
 
+    if (!infiniteGrenades) {
+      if (isPlasma) {
+        p.grenadeCounts.plasma = Math.max(0, p.grenadeCounts.plasma - 1);
+      } else {
+        p.grenadeCounts.frag = Math.max(0, p.grenadeCounts.frag - 1);
+      }
+    }
+
     const eye = this.getPlayerEyePosition(p);
     const dir = this.aimNormal(p);
+    const safeEye: Vec3 = {
+      x: Number.isFinite(eye.x) ? eye.x : 0,
+      y: Number.isFinite(eye.y) ? eye.y : 0,
+      z: Number.isFinite(eye.z) ? eye.z : 0,
+    };
+    const safeDir: Vec3 = {
+      x: Number.isFinite(dir.x) ? dir.x : 1,
+      y: Number.isFinite(dir.y) ? dir.y : 0,
+      z: Number.isFinite(dir.z) ? dir.z : 0,
+    };
+    const pvx = Number.isFinite(p.vx) ? p.vx : 0;
+    const pvy = Number.isFinite(p.vy) ? p.vy : 0;
+    const pvz = Number.isFinite(p.vz) ? p.vz : 0;
     const proj: ActiveProjectile = {
       id: this.allocateObjectIndex(),
       ownerIndex: p.playerIndex,
       def,
-      position: { x: eye.x, y: eye.y, z: eye.z },
+      position: { x: safeEye.x, y: safeEye.y, z: safeEye.z },
       velocity: {
-        x: Math.fround(dir.x * GRENADE_THROW_SPEED + p.vx),
-        y: Math.fround(dir.y * GRENADE_THROW_SPEED + p.vy),
-        z: Math.fround(dir.z * GRENADE_THROW_SPEED + p.vz),
+        x: Math.fround(safeDir.x * GRENADE_THROW_SPEED + pvx),
+        y: Math.fround(safeDir.y * GRENADE_THROW_SPEED + pvy),
+        z: Math.fround(safeDir.z * GRENADE_THROW_SPEED + pvz),
       },
       ageTicks: 0,
       fuseTicks: -1,
       bounced: false,
       stuckToPlayerIndex: null,
       stuckOffset: { x: 0, y: 0, z: 0 },
+      usesObjectIndex: true,
     };
     this.activeProjectiles.push(proj);
     this.pendingEvents.push({
@@ -2499,18 +2526,19 @@ export class WorldState {
       });
     }
 
-    // Grenade chain-detonation: explode any un-detonated grenade within splash radius
+    // Grenade chain-detonation: mark any un-detonated grenade within splash radius as dead
+    // (never splice this.activeProjectiles in-place while stepProjectiles is iterating).
     const chainQueue: ActiveProjectile[] = [];
-    for (let k = this.activeProjectiles.length - 1; k >= 0; k--) {
+    for (let k = 0; k < this.activeProjectiles.length; k++) {
       const other = this.activeProjectiles[k];
-      if (seen.has(other.id)) continue;
+      if (!other || !other.def || other.dead || seen.has(other.id)) continue;
       if ((other.def.flags & 0x02) === 0) continue; // only grenades
       const dx = other.position.x - center.x;
       const dy = other.position.y - center.y;
       const dz = other.position.z - center.z;
       if (Math.hypot(dx, dy, dz) <= rMax) {
         seen.add(other.id);
-        this.activeProjectiles.splice(k, 1);
+        other.dead = true;
         chainQueue.push(other);
       }
     }
@@ -2522,6 +2550,9 @@ export class WorldState {
         position: { x: other.position.x, y: other.position.y, z: other.position.z },
         grenadeType: otherIsPlasma ? "plasma" : "frag",
       });
+      if (other.usesObjectIndex) {
+        this.freeObjectIndex(other.id);
+      }
       this.applySplashDamage(other.position, other, seen);
     }
   }
@@ -2663,8 +2694,12 @@ export class WorldState {
   }
 
   stepProjectiles(): void {
-    for (let i = this.activeProjectiles.length - 1; i >= 0; i--) {
+    const count = this.activeProjectiles.length;
+    for (let i = 0; i < count; i++) {
       const proj = this.activeProjectiles[i];
+      if (!proj || !proj.def || proj.dead) {
+        continue;
+      }
       const isFrag = (proj.def.flags & 0x06) === 0x02;
       const isPlasma = (proj.def.flags & 0x06) === 0x06;
       const isGrenade = isFrag || isPlasma;
@@ -2682,6 +2717,7 @@ export class WorldState {
         proj.ageTicks += 1;
         proj.fuseTicks -= 1;
         if (proj.fuseTicks <= 0) {
+          proj.dead = true;
           this.applySplashDamage(proj.position, proj);
           this.pendingEvents.push({
             type: "projectile_detonated",
@@ -2689,8 +2725,9 @@ export class WorldState {
             position: { x: proj.position.x, y: proj.position.y, z: proj.position.z },
             grenadeType: "plasma",
           });
-          this.freeObjectIndex(proj.id);
-          this.activeProjectiles.splice(i, 1);
+          if (proj.usesObjectIndex) {
+            this.freeObjectIndex(proj.id);
+          }
         }
         continue;
       }
@@ -2707,6 +2744,7 @@ export class WorldState {
         proj.ageTicks += 1;
         proj.fuseTicks -= 1;
         if (proj.fuseTicks <= 0) {
+          proj.dead = true;
           if (victim && !victim.dead) {
             const attachedDmg = proj.def.attachedDamageEffect?.upperMax ?? 120.0;
             this.applyDamage(victim, attachedDmg, {
@@ -2722,8 +2760,9 @@ export class WorldState {
             position: { x: proj.position.x, y: proj.position.y, z: proj.position.z },
             grenadeType: "plasma",
           });
-          this.freeObjectIndex(proj.id);
-          this.activeProjectiles.splice(i, 1);
+          if (proj.usesObjectIndex) {
+            this.freeObjectIndex(proj.id);
+          }
         }
         continue;
       }
@@ -2731,6 +2770,7 @@ export class WorldState {
       if (proj.fuseTicks > 0) {
         proj.fuseTicks -= 1;
         if (proj.fuseTicks === 0) {
+          proj.dead = true;
           this.applySplashDamage(proj.position, proj);
           this.pendingEvents.push({
             type: "projectile_detonated",
@@ -2738,8 +2778,9 @@ export class WorldState {
             position: { x: proj.position.x, y: proj.position.y, z: proj.position.z },
             grenadeType: isPlasma ? "plasma" : "frag",
           });
-          this.freeObjectIndex(proj.id);
-          this.activeProjectiles.splice(i, 1);
+          if (proj.usesObjectIndex) {
+            this.freeObjectIndex(proj.id);
+          }
           continue;
         }
       }
@@ -2916,7 +2957,7 @@ export class WorldState {
             damageDir: { x: proj.velocity.x / speed, y: proj.velocity.y / speed, z: proj.velocity.z / speed },
           });
         }
-        this.activeProjectiles.splice(i, 1);
+        proj.dead = true;
         continue;
       }
 
@@ -2954,6 +2995,7 @@ export class WorldState {
         }
         // Non-grenade world hit: detonate (with splash if rocket)
         if (proj.def.damageEffect && proj.def.damageEffect.radiusMax > 0) {
+          proj.dead = true;
           this.applySplashDamage(worldHit.point, proj);
           this.pendingEvents.push({
             type: "projectile_detonated",
@@ -2962,7 +3004,7 @@ export class WorldState {
             grenadeType: "rocket",
           });
         }
-        this.activeProjectiles.splice(i, 1);
+        proj.dead = true;
         continue;
       }
 
@@ -3032,9 +3074,10 @@ export class WorldState {
         }
 
         if (dmgDef && dmgDef.radiusMax > 0) {
+          proj.dead = true;
           this.applySplashDamage(point, proj);
         }
-        this.activeProjectiles.splice(i, 1);
+        proj.dead = true;
         continue;
       }
 
@@ -3058,9 +3101,17 @@ export class WorldState {
 
       proj.ageTicks += 1;
       if (!isGrenade && proj.ageTicks >= MAX_PROJECTILE_AGE_TICKS) {
-        this.activeProjectiles.splice(i, 1);
+        proj.dead = true;
       }
     }
+    let writeIdx = 0;
+    for (let i = 0; i < this.activeProjectiles.length; i++) {
+      const p = this.activeProjectiles[i];
+      if (p && p.def && !p.dead) {
+        this.activeProjectiles[writeIdx++] = p;
+      }
+    }
+    this.activeProjectiles.length = writeIdx;
   }
 
   /**

@@ -14,6 +14,7 @@ import {
   readAngularVelocity,
   readControlFlags,
   readDigitalThrottle,
+  readGrenadeCounts,
   readLocalityPosition,
   readNormal8,
   readPoint3d,
@@ -34,6 +35,7 @@ import {
 
 export const MSG_OBJECT_DELETE = 0x00;
 export const MSG_OBJECT_WEAPON_UPDATE = 0x03;
+export const MSG_UNIT_UPDATE = 0x04;
 export const MSG_VEHICLE_UPDATE = 0x05;
 export const MSG_HUD_ITEM_PICKUP = 0x06;
 export const MSG_PLAYER_ADD = 0x07;
@@ -122,6 +124,59 @@ export function encodeObjectDelete00(objectIndex: number): Buffer {
   return frameBitstreamPacket(MSG_OBJECT_DELETE, 0, (w) => {
     w.writeBits(objectIndex & 0x1ff, 9);
   });
+}
+
+export interface UnitUpdate04 {
+  // H_UNIT header (0x00636430, 27 bits)
+  objectIndex: number; // 9b
+  headerField1?: number; // 8b (integer_small)
+  headerField2?: number; // 8b (integer_small)
+  headerFlag1?: boolean; // 1b
+  headerFlag2?: boolean; // 1b
+  // Body (0x00636498, 16 bits)
+  grenades: GrenadeCounts; // 6b: (frag << 3) | plasma
+  healthQuantized?: number; // 3b (0x7 = 100%)
+  shieldQuantized?: number; // 6b (0x15 = 100%)
+  flag?: boolean; // 1b
+}
+
+/**
+ * `0x04` (Headered Unit Vitality / Grenade Count Update, `H_UNIT` 27b + 16b body):
+ * `[object_index (9b), u8, u8, bool, bool] + [grenade_counts (6b), health (3b), shield (6b), bool]`.
+ * Matches `haloce.exe` descriptor `0x00636498` (`H_UNIT` at `0x00636430`).
+ */
+export function encodeUnitUpdate04(u: UnitUpdate04): Buffer {
+  return frameBitstreamPacket(MSG_UNIT_UPDATE, 0, (w) => {
+    w.writeBits(u.objectIndex & 0x1ff, 9);
+    w.writeUint8((u.headerField1 ?? 0) & 0xff);
+    w.writeUint8((u.headerField2 ?? 0) & 0xff);
+    w.writeBoolean(u.headerFlag1 ?? false);
+    w.writeBoolean(u.headerFlag2 ?? false);
+    writeGrenadeCounts(w, u.grenades);
+    w.writeBits((u.healthQuantized ?? 0x7) & 0x7, 3);
+    w.writeBits((u.shieldQuantized ?? 0x15) & 0x3f, 6);
+    w.writeBoolean(u.flag ?? false);
+  });
+}
+
+/** Decodes `0x04` (Headered Unit Vitality / Grenade Count Update). */
+export function decodeUnitUpdate04(buf: Uint8Array): UnitUpdate04 | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_UNIT_UPDATE || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  return {
+    objectIndex: r.readBits(9),
+    headerField1: r.readUint8(),
+    headerField2: r.readUint8(),
+    headerFlag1: r.readBoolean(),
+    headerFlag2: r.readBoolean(),
+    grenades: readGrenadeCounts(r),
+    healthQuantized: r.readBits(3),
+    shieldQuantized: r.readBits(6),
+    flag: r.readBoolean(),
+  };
 }
 
 export interface PlayerAdd07 {

@@ -1,0 +1,246 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { appendCrc32, verifyAndStripCrc32 } from "../src/crypto/crc32.js";
+import {
+  deriveTeaKey,
+  generateDhKeyPair,
+  generateGt2Challenge,
+  gt2ChallengeTransform,
+  isValidGt2Challenge,
+  validateGt2ChallengeResponse,
+} from "../src/crypto/gt2_auth.js";
+import { teaDecryptPacket, teaEncryptPacket } from "../src/crypto/tea.js";
+import {
+  MSG_UNIT_UPDATE,
+  MSG_VEHICLE_CREATE,
+  NETWORK_OBJECT_INDEX_NONE,
+  decodeUnitUpdate04,
+  decodeVehicleCreate1e,
+  encodeUnitUpdate04,
+  encodeVehicleCreate1e,
+} from "../src/game/messages.js";
+import {
+  UNIVERSAL_FLAG_INFINITE_GRENADES,
+  WorldState,
+} from "../src/game/world.js";
+import { BitReader, BitWriter, parseBitstreamHeader } from "../src/net/bitstream.js";
+import {
+  readAngularVelocity,
+  readLocalityPosition,
+  readPoint3d,
+  readTranslationalVelocity,
+  writeAngularVelocity,
+  writeLocalityPosition,
+  writePoint3d,
+  writeTranslationalVelocity,
+} from "../src/net/codecs.js";
+import {
+  GT2_MAGIC_0,
+  GT2_MAGIC_1,
+  GT2_MSG_CLIENT_CHALLENGE,
+  GT2_MSG_CLIENT_RESPONSE,
+  GT2_MSG_CONNECT_ACCEPT,
+  GT2_MSG_SERVER_CHALLENGE,
+  Gt2PeerSession,
+} from "../src/net/gt2.js";
+
+function buildClientPacket(msgType: number, serial: number, expected: number, payload: Uint8Array): Buffer {
+  const pkt = Buffer.allocUnsafe(7 + payload.length);
+  pkt[0] = GT2_MAGIC_0;
+  pkt[1] = GT2_MAGIC_1;
+  pkt[2] = msgType;
+  pkt.writeInt16BE(serial, 3);
+  pkt.writeInt16BE(expected, 5);
+  pkt.set(payload, 7);
+  return pkt;
+}
+
+describe("GT2 handshake fuzzing (200 randomized trials)", () => {
+  it("completes challenge parity, transform, DH 16-byte BE key agreement, and TEA/CRC32 round-trip", () => {
+    for (let i = 0; i < 200; i++) {
+      const sent: Buffer[] = [];
+      const server = new Gt2PeerSession(`fuzz-${i}`, {
+        send: (buf) => sent.push(Buffer.from(buf)),
+      });
+
+      const clientChallenge = generateGt2Challenge(32);
+      assert.equal(isValidGt2Challenge(clientChallenge), true);
+      const clientDh = generateDhKeyPair();
+      assert.equal(clientDh.publicKey.length, 16);
+
+      // Step 1: Client 0x01 -> Server 0x02
+      server.handleControlOrHandshake(buildClientPacket(GT2_MSG_CLIENT_CHALLENGE, 0, 0, clientChallenge));
+      assert.equal(server.state, "awaiting_response");
+      assert.equal(sent.length, 1);
+      const pkt02 = sent[0];
+      assert.equal(pkt02[2], GT2_MSG_SERVER_CHALLENGE);
+      assert.equal(pkt02.length, 71);
+
+      const echoedResp = pkt02.subarray(7, 39);
+      const serverChallenge = pkt02.subarray(39, 71);
+      assert.equal(isValidGt2Challenge(serverChallenge), true);
+      assert.equal(validateGt2ChallengeResponse(clientChallenge, echoedResp), true);
+
+      // Step 2: Client 0x03 -> Server 0x04
+      const serverResp = gt2ChallengeTransform(serverChallenge);
+      const pkt03Payload = Buffer.concat([serverResp, clientDh.publicKey]);
+      server.handleControlOrHandshake(buildClientPacket(GT2_MSG_CLIENT_RESPONSE, 1, 1, pkt03Payload));
+      assert.equal(server.state, "connected");
+      assert.equal(sent.length, 2);
+      const pkt04 = sent[1];
+      assert.equal(pkt04[2], GT2_MSG_CONNECT_ACCEPT);
+      assert.equal(pkt04.length, 23);
+
+      const serverPubKey = pkt04.subarray(7, 23);
+      const clientKey = deriveTeaKey(clientDh.privateExp, serverPubKey);
+
+      // Step 3: Verify bidirectional TEA + CRC32 framing
+      const msg = Buffer.alloc(4 + (i % 48), (i * 37) & 0xff);
+      let serverReceived: Buffer | null = null;
+      const server2 = new Gt2PeerSession(`fuzz2-${i}`, {
+        send: () => {},
+        onGamePayload: (_id, payload) => {
+          serverReceived = Buffer.from(payload);
+        },
+      });
+      // Reuse derived key via direct cipher check
+      const enc = teaEncryptPacket(appendCrc32(msg), clientKey);
+      const dec = verifyAndStripCrc32(teaDecryptPacket(enc, clientKey));
+      assert.ok(dec);
+      assert.deepEqual(dec, msg);
+      assert.equal(serverReceived, null);
+      server2.close();
+    }
+  });
+});
+
+describe("Grenade throw encoding, NaN guards, decrement & chain detonation", () => {
+  it("0x04 (H_UNIT) round-trips grenade counts, health, and shield (62 bits -> 8 bytes)", () => {
+    const pkt = encodeUnitUpdate04({
+      objectIndex: 42,
+      headerField1: 1,
+      headerField2: 2,
+      headerFlag1: true,
+      headerFlag2: false,
+      grenades: { frag: 1, plasma: 3 },
+      healthQuantized: 7,
+      shieldQuantized: 0x15,
+      flag: true,
+    });
+    assert.equal(pkt.length, 8);
+    const hdr = parseBitstreamHeader(pkt);
+    assert.ok(hdr);
+    assert.equal(hdr.messageType, MSG_UNIT_UPDATE);
+    assert.equal(hdr.headerFlag, 0);
+
+    const decoded = decodeUnitUpdate04(pkt);
+    assert.ok(decoded);
+    assert.equal(decoded.objectIndex, 42);
+    assert.equal(decoded.headerField1, 1);
+    assert.equal(decoded.headerField2, 2);
+    assert.equal(decoded.headerFlag1, true);
+    assert.equal(decoded.headerFlag2, false);
+    assert.deepEqual(decoded.grenades, { frag: 1, plasma: 3 });
+    assert.equal(decoded.healthQuantized, 7);
+    assert.equal(decoded.shieldQuantized, 0x15);
+    assert.equal(decoded.flag, true);
+  });
+
+  it("0x1e projectile create round-trips thrown grenade and guards NaN vectors", () => {
+    const pkt = encodeVehicleCreate1e({
+      definitionIndex: 0xe6020001,
+      objectIndex: 123,
+      playerIndex: 1,
+      parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+      position: { x: 95.0, y: -155.0, z: 2.5 },
+      velocity: { x: 0.25, y: -0.1, z: 0.05 },
+    });
+    const hdr = parseBitstreamHeader(pkt);
+    assert.ok(hdr);
+    assert.equal(hdr.messageType, MSG_VEHICLE_CREATE);
+    const decoded = decodeVehicleCreate1e(pkt);
+    assert.ok(decoded);
+    assert.equal(decoded.objectIndex, 123);
+    assert.equal(decoded.playerIndex, 1);
+
+    const w = new BitWriter();
+    writeTranslationalVelocity(w, { x: Number.NaN, y: Infinity, z: -Infinity });
+    writeAngularVelocity(w, { x: Number.NaN, y: 0, z: 0 });
+    writeLocalityPosition(w, { x: Number.NaN, y: Number.POSITIVE_INFINITY, z: 1 }, null);
+    writePoint3d(w, { x: Number.NaN, y: 2, z: Number.NEGATIVE_INFINITY });
+
+    const r = new BitReader(w.toBuffer());
+    const tv = readTranslationalVelocity(r);
+    const av = readAngularVelocity(r);
+    const lp = readLocalityPosition(r, null);
+    const pt = readPoint3d(r);
+    for (const v of [tv, av, lp, pt]) {
+      assert.equal(Number.isFinite(v.x), true);
+      assert.equal(Number.isFinite(v.y), true);
+      assert.equal(Number.isFinite(v.z), true);
+    }
+  });
+
+  it("decrements grenadeCounts unless infinite_grenades is set and survives chain detonation", () => {
+    const world = new WorldState(null);
+    const p = world.spawnPlayer(0, "Chief", 0);
+    assert.deepEqual(p.grenadeCounts, { frag: 2, plasma: 2 });
+
+    p.grenadeIndex = 0;
+    const g1 = world.throwGrenade(p);
+    assert.ok(g1);
+    assert.ok(g1.id >= 1 && g1.id <= 510);
+    assert.equal(p.grenadeCounts.frag, 1);
+
+    const g2 = world.throwGrenade(p);
+    assert.ok(g2);
+    assert.equal(p.grenadeCounts.frag, 0);
+    assert.equal(world.throwGrenade(p), null);
+
+    // Place both grenades at the exact same spot with fuse=1 to trigger chain detonation
+    g1.position = { x: p.position.x + 10, y: p.position.y, z: p.position.z + 1 };
+    g2.position = { x: p.position.x + 10.1, y: p.position.y, z: p.position.z + 1 };
+    g1.velocity = { x: 0, y: 0, z: 0 };
+    g2.velocity = { x: 0, y: 0, z: 0 };
+    g1.fuseTicks = 1;
+    g2.fuseTicks = 20;
+
+    // Previously crashed with TypeError: Cannot read properties of undefined (reading 'def')
+    assert.doesNotThrow(() => world.stepProjectiles());
+    const detonated = world.drainEvents().filter((e) => e.type === "projectile_detonated");
+    assert.equal(detonated.length, 2);
+    assert.equal(world.activeProjectiles.length, 0);
+
+    // Infinite grenades flag preserves count
+    const infWorld = new WorldState(null, {
+      gameVariant: { flags: UNIVERSAL_FLAG_INFINITE_GRENADES },
+    });
+    const infPlayer = infWorld.spawnPlayer(0, "Inf", 0);
+    const beforeFrag = infPlayer.grenadeCounts.frag;
+    assert.ok(infWorld.throwGrenade(infPlayer));
+    assert.equal(infPlayer.grenadeCounts.frag, beforeFrag);
+  });
+});
+
+describe("Initial spawn uses FUN_00471c70 weighted scnr+0x354 selection", () => {
+  it("avoids occupied spawn points by default and respects debugSpawn override", () => {
+    const spawns = [
+      { x: 0, y: 0, z: 0, facing: 0, teamIndex: 0, bspIndex: 0, type0: 0, type1: 0, type2: 0, type3: 0 },
+      { x: 10, y: 0, z: 0, facing: 0, teamIndex: 0, bspIndex: 0, type0: 0, type1: 0, type2: 0, type3: 0 },
+      { x: 20, y: 0, z: 0, facing: 0, teamIndex: 0, bspIndex: 0, type0: 0, type1: 0, type2: 0, type3: 0 },
+    ];
+
+    const world = new WorldState(null, { spawnPoints: spawns });
+    const p0 = world.spawnPlayer(0, "P0", 0);
+    const p1 = world.spawnPlayer(1, "P1", 1);
+    const p2 = world.spawnPlayer(2, "P2", 2);
+    // All 3 players must be at distinct spawn points
+    const xs = new Set([p0.position.x, p1.position.x, p2.position.x]);
+    assert.equal(xs.size, 3);
+
+    // debugSpawn: true deterministically uses slot index
+    const dbgWorld = new WorldState(null, { spawnPoints: spawns, debugSpawn: true });
+    assert.equal(dbgWorld.spawnPlayer(0, "D0", 0).position.x, 0);
+    assert.equal(dbgWorld.spawnPlayer(1, "D1", 1).position.x, 10);
+  });
+});

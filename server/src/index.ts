@@ -61,6 +61,7 @@ import {
   encodeUnitActiveWeapon1b,
   encodeUnitCreate1d,
   encodeUnitStateUpdate0c,
+  encodeUnitUpdate04,
   encodeUnitVehicleEnterExit09,
   encodeVehicleCreate1e,
   encodeVehicleUpdate05,
@@ -115,6 +116,7 @@ interface CliArgs {
   gamever: string;
   verbose: boolean;
   snapshotSteps: number;
+  debugSpawn: boolean;
 }
 
 function parseCliArgs(argv: string[]): CliArgs {
@@ -124,6 +126,7 @@ function parseCliArgs(argv: string[]): CliArgs {
   let gamever = DEFAULT_SERVER_INFO.gamever;
   let verbose = false;
   let snapshotSteps = 7;
+  let debugSpawn = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -161,6 +164,8 @@ function parseCliArgs(argv: string[]): CliArgs {
       gamever = arg.slice("--gamever=".length);
     } else if (arg === "--verbose" || arg === "-verbose") {
       verbose = true;
+    } else if (arg === "--debug-spawn") {
+      debugSpawn = true;
     } else if (arg === "--snapshot-steps" && i + 1 < argv.length) {
       const parsed = Number.parseInt(argv[i + 1], 10);
       if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 7) {
@@ -175,7 +180,7 @@ function parseCliArgs(argv: string[]): CliArgs {
     }
   }
 
-  return { port, checksumOverride, password, gamever, verbose, snapshotSteps };
+  return { port, checksumOverride, password, gamever, verbose, snapshotSteps, debugSpawn };
 }
 
 interface ClientSlot {
@@ -227,7 +232,7 @@ if (floorSampler) {
 } else {
   console.log(`[BSP] No floor sampler found for ${serverInfo.mapname}; using flat spawn floorZ`);
 }
-const world = new WorldState(floorSampler);
+const world = new WorldState(floorSampler, { debugSpawn: cli.debugSpawn });
 
 const socket = dgram.createSocket("udp4");
 
@@ -596,20 +601,41 @@ function flushWorldEvents(): void {
       // via message 0x1e (`FUN_004c3ed0` -> `FUN_004c4060`), NOT 0x1f (`eqip`
       // item create, `FUN_004bf210`, which writes item fields at obj+0x244..0x268).
       // Do NOT send 0x0a with actionType=13 (no-op default in `FUN_0047bee0`).
-      const pkt1e = encodeVehicleCreate1e({
-        definitionIndex: ev.definitionIndex,
-        objectIndex: ev.projectileId & 0x1ff,
-        playerIndex: netPlayerIndex,
-        parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
-        position: ev.position,
-        velocity: ev.velocity,
-      });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x1e projectileCreate type=${ev.grenadeType} obj=${ev.projectileId & 0x1ff} def=0x${(ev.definitionIndex >>> 0).toString(16)} p=${netPlayerIndex} len=${pkt1e.length}`,
-        );
+      const projObjIndex = ev.projectileId & 0x1ff;
+      if (projObjIndex >= 1 && projObjIndex <= 510) {
+        const pkt1e = encodeVehicleCreate1e({
+          definitionIndex: ev.definitionIndex,
+          objectIndex: projObjIndex,
+          playerIndex: netPlayerIndex,
+          parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+          position: ev.position,
+          velocity: ev.velocity,
+        });
+        if (cli.verbose) {
+          console.log(
+            `[tx] 0x1e projectileCreate type=${ev.grenadeType} obj=${projObjIndex} def=0x${(ev.definitionIndex >>> 0).toString(16)} p=${netPlayerIndex} len=${pkt1e.length}`,
+          );
+        }
+        broadcastReliable(pkt1e);
       }
-      broadcastReliable(pkt1e);
+      // Sync updated grenade counts to the client HUD via 0x04 (`H_UNIT`).
+      const thrower = world.getPlayer(ev.playerIndex);
+      if (thrower) {
+        const healthQ = Math.max(0, Math.min(7, Math.round(thrower.bodyVitality * 7)));
+        const shieldQ = Math.max(0, Math.min(63, Math.round(thrower.shieldVitality * 0x15)));
+        const pkt04 = encodeUnitUpdate04({
+          objectIndex: thrower.objectIndex & 0x1ff,
+          grenades: thrower.grenadeCounts,
+          healthQuantized: healthQ,
+          shieldQuantized: shieldQ,
+        });
+        if (cli.verbose) {
+          console.log(
+            `[tx] 0x04 unitUpdate obj=${thrower.objectIndex & 0x1ff} frag=${thrower.grenadeCounts.frag} plasma=${thrower.grenadeCounts.plasma} len=${pkt04.length}`,
+          );
+        }
+        broadcastReliable(pkt04);
+      }
     } else if (ev.type === "died") {
       broadcastReliable(
         encodeUnitStateUpdate0c({
@@ -1085,7 +1111,6 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
     if (!slot) {
       return;
     }
-    slot.flags |= SLOT_FLAG_READY;
     serverState = 1;
     const playerName = slot.player?.name ?? `Player${slot.index + 1}`;
     const playerTeam = slot.player?.team ?? 0;
@@ -1184,7 +1209,10 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
     // is populated before 0x15 / 0x1d / 0x08 run.
     const spawned = world.spawnPlayer(slot.index, playerName, playerTeam);
     sendPlayerSpawnBundle(
-      (pkt) => broadcastReliable(pkt),
+      (pkt) => {
+        peer.sendReliablePayload(pkt);
+        broadcastReliable(pkt);
+      },
       spawned,
       cli.snapshotSteps,
       true,
@@ -1204,6 +1232,9 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       );
       actionTickCounts.set(spawned.playerIndex, 2);
     }
+    // Mark peer fully ready ONLY after the entire initial snapshot (0x36/0x1e/0x1f/0x20/0x07/0x15/0x1d/0x08/0x1b/0x26)
+    // has been emitted so simTimer never sends premature unreliable 0x26/0x23/0x05 packets.
+    slot.flags |= SLOT_FLAG_READY;
   }
 }
 
