@@ -10,5 +10,6 @@ The Halo: Combat Evolved (`haloce.exe` / `haloceded.exe`, build 1.0.10 / `bloodg
 
 ## Subdirectory Indexes & RE Appendices
 
+- [docs/network/README.md](network/README.md) — Network specification, references, and (many) appendices.
 - [docs/physics/README.md](physics/README.md) — Physics specification and numbered RE appendices (`01_`–`14_`).
 - [docs/gameplay/README.md](gameplay/README.md) — Gameplay specification index and cross-references.
