@@ -64,6 +64,7 @@ import {
   encodeUnitStateUpdate0c,
   encodeUnitUpdate04,
   encodeUnitVehicleEnterExit09,
+  encodeVehicleCreate1c,
   encodeVehicleCreate1e,
   encodeVehicleUpdate05,
   encodeWeaponCreate20,
@@ -1262,12 +1263,12 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       );
     }
 
-    // 2. Send existing spawned vehicles (0x1e) to the joining client
+    // 2. Send existing spawned vehicles (0x1c, haloce.exe FUN_00575810) to the joining client
     for (const veh of world.getAllVehicles()) {
       sendSnapshotPacket(
         (pkt) => peer.sendReliablePayload(pkt),
-        0x1e,
-        encodeVehicleCreate1e({
+        0x1c,
+        encodeVehicleCreate1c({
           definitionIndex: veh.def.datum,
           objectIndex: veh.objectIndex,
           playerIndex: 0,

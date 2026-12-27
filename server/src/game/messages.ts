@@ -57,8 +57,10 @@ export const MSG_MAP_RESET = 0x17;
 export const MSG_HUD_GAME_EVENT = 0x18;
 export const MSG_PLAYER_TEAM_CHANGE = 0x1a;
 export const MSG_UNIT_ACTIVE_WEAPON = 0x1b;
+export const MSG_VEHICLE_CREATE_1C = 0x1c;
 export const MSG_UNIT_CREATE = 0x1d;
 export const MSG_VEHICLE_CREATE = 0x1e;
+export const MSG_PROJECTILE_CREATE = 0x1e;
 export const MSG_ITEM_CREATE = 0x1f;
 export const MSG_WEAPON_CREATE = 0x20;
 export const MSG_LOCAL_PLAYER_POS = 0x23;
@@ -1348,6 +1350,79 @@ export function decodeUnitVehicleEnterExit09(buf: Uint8Array): UnitVehicleEnterE
   return {
     objectIndex: r.readBits(9),
     isExiting: r.readBoolean(),
+  };
+}
+
+export interface VehicleCreate1c {
+  definitionIndex: number; // 32b
+  objectIndex: number; // 9b
+  field2?: number; // 16b (integer_medium)
+  playerIndex?: number; // 5b
+  parentObjectIndex?: number; // 9b
+  weaponObjectIndices?: [number, number, number, number]; // 4 × 9b (0 = NONE)
+  field9?: number; // 8b (integer_small)
+  position: Vec3; // point3d (96b: 3 × float32)
+  forward?: Vec3; // fixed_width_normal_8bit (40b PC)
+  up?: Vec3; // fixed_width_normal_8bit (40b PC)
+  velocity?: Vec3; // translational_velocity (1b zero / 49b)
+  angularVelocity?: Vec3; // angular_velocity (1b zero / 49b)
+}
+
+/**
+ * `0x1c` (Vehicle / Unit-with-Weapons Create, 15 fields; `haloce.exe` `FUN_00575810`, descriptor `0x00636150`):
+ * `[definition_index, object_index, integer_medium, player_index, object_index (parent), object_index × 4 (weapons), integer_small, point3d (96b), normal8 × 2 (40b PC each), translational_velocity (1b/49b), angular_velocity (1b/49b)]`.
+ */
+export function encodeVehicleCreate1c(v: VehicleCreate1c): Buffer {
+  const forward: Vec3 = v.forward ?? { x: 1, y: 0, z: 0 };
+  const up: Vec3 = v.up ?? { x: 0, y: 0, z: 1 };
+  const weapons = v.weaponObjectIndices ?? [
+    NETWORK_OBJECT_INDEX_NONE,
+    NETWORK_OBJECT_INDEX_NONE,
+    NETWORK_OBJECT_INDEX_NONE,
+    NETWORK_OBJECT_INDEX_NONE,
+  ];
+  return frameBitstreamPacket(MSG_VEHICLE_CREATE_1C, 0, (w) => {
+    w.writeUint32(v.definitionIndex >>> 0);
+    w.writeBits(v.objectIndex & 0x1ff, 9);
+    w.writeUint16((v.field2 ?? 0) & 0xffff);
+    w.writeBits((v.playerIndex ?? 0) & 0x1f, 5);
+    w.writeBits((v.parentObjectIndex ?? NETWORK_OBJECT_INDEX_NONE) & 0x1ff, 9);
+    for (let i = 0; i < 4; i++) {
+      w.writeBits((weapons[i] ?? NETWORK_OBJECT_INDEX_NONE) & 0x1ff, 9);
+    }
+    w.writeUint8((v.field9 ?? 0) & 0xff);
+    writePoint3d(w, v.position);
+    writeNormal8(w, forward);
+    writeNormal8(w, up);
+    writeTranslationalVelocity(w, v.velocity ?? { x: 0, y: 0, z: 0 });
+    writeAngularVelocity(w, v.angularVelocity ?? { x: 0, y: 0, z: 0 });
+  });
+}
+
+export function decodeVehicleCreate1c(buf: Uint8Array): VehicleCreate1c | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_VEHICLE_CREATE_1C || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  return {
+    definitionIndex: r.readUint32(),
+    objectIndex: r.readBits(9),
+    field2: r.readUint16(),
+    playerIndex: r.readBits(5),
+    parentObjectIndex: r.readBits(9),
+    weaponObjectIndices: [
+      r.readBits(9),
+      r.readBits(9),
+      r.readBits(9),
+      r.readBits(9),
+    ],
+    field9: r.readUint8(),
+    position: readPoint3d(r),
+    forward: readNormal8(r),
+    up: readNormal8(r),
+    velocity: readTranslationalVelocity(r),
+    angularVelocity: readAngularVelocity(r),
   };
 }
 

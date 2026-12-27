@@ -7,17 +7,20 @@ import {
   MSG_REMOTE_PLAYER_VEHICLE_STATE,
   MSG_UNIT_VEHICLE_ENTER_EXIT,
   MSG_VEHICLE_CREATE,
+  MSG_VEHICLE_CREATE_1C,
   MSG_VEHICLE_UPDATE,
   decodeLocalPlayerVehicleUpdate24,
   decodeRemotePlayerVehiclePos28,
   decodeRemotePlayerVehicleState2a,
   decodeUnitVehicleEnterExit09,
+  decodeVehicleCreate1c,
   decodeVehicleCreate1e,
   decodeVehicleUpdate05,
   encodeLocalPlayerVehicleUpdate24,
   encodeRemotePlayerVehiclePos28,
   encodeRemotePlayerVehicleState2a,
   encodeUnitVehicleEnterExit09,
+  encodeVehicleCreate1c,
   encodeVehicleCreate1e,
   encodeVehicleUpdate05,
 } from "../src/game/messages.js";
@@ -153,7 +156,66 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     assert.equal(decExit.isExiting, true);
   });
 
-  it("0x1e (vehicle/object create) round-trips all 11 fields", () => {
+  it("0x1c (vehicle create, haloce.exe FUN_00575810) round-trips all 15 fields with exact Ghidra bit lengths", () => {
+    const pktStationary = encodeVehicleCreate1c({
+      definitionIndex: 0xe3d40260,
+      objectIndex: 19,
+      field2: 0,
+      playerIndex: 0,
+      parentObjectIndex: 0,
+      weaponObjectIndices: [0, 0, 0, 0],
+      field9: 0,
+      position: { x: 95.596, y: -162.313, z: 1.784 },
+      forward: { x: 1, y: 0, z: 0 },
+      up: { x: 0, y: 0, z: 1 },
+      velocity: { x: 0, y: 0, z: 0 },
+      angularVelocity: { x: 0, y: 0, z: 0 },
+    });
+    // 19 (frame+hdr) + 32 + 9 + 16 + 5 + 9 + 36 + 8 + 96 + 40 + 40 + 1 + 1 = 312 bits = 39 bytes
+    assert.equal(pktStationary.length, 39);
+    const hdr = parseBitstreamHeader(pktStationary);
+    assert.ok(hdr);
+    assert.equal(hdr.messageType, MSG_VEHICLE_CREATE_1C);
+
+    const pktMoving = encodeVehicleCreate1c({
+      definitionIndex: 0xe3d40260,
+      objectIndex: 19,
+      field2: 0x0012,
+      playerIndex: 1,
+      parentObjectIndex: 0,
+      weaponObjectIndices: [10, 11, 0, 0],
+      field9: 3,
+      position: { x: 95.596, y: -162.313, z: 1.784 },
+      forward: { x: 0, y: 1, z: 0 },
+      up: { x: 0, y: 0, z: 1 },
+      velocity: { x: 1.5, y: -0.25, z: 0.1 },
+      angularVelocity: { x: 0.2, y: -0.3, z: 0.4 },
+    });
+    // 312 + 48 + 48 = 408 bits = 51 bytes
+    assert.equal(pktMoving.length, 51);
+
+    const dec = decodeVehicleCreate1c(pktMoving);
+    assert.ok(dec);
+    assert.equal(dec.definitionIndex, 0xe3d40260);
+    assert.equal(dec.objectIndex, 19);
+    assert.equal(dec.field2, 0x0012);
+    assert.equal(dec.playerIndex, 1);
+    assert.equal(dec.parentObjectIndex, 0);
+    assert.deepEqual(dec.weaponObjectIndices, [10, 11, 0, 0]);
+    assert.equal(dec.field9, 3);
+    assertClose(dec.position.x, 95.596, 1e-3);
+    assertClose(dec.position.y, -162.313, 1e-3);
+    assertClose(dec.position.z, 1.784, 1e-3);
+    assert.ok(dec.velocity);
+    assertClose(dec.velocity.x, 1.5);
+    assertClose(dec.velocity.y, -0.25);
+    assert.ok(dec.angularVelocity);
+    assertClose(dec.angularVelocity.x, 0.2);
+    assertClose(dec.angularVelocity.y, -0.3);
+    assertClose(dec.angularVelocity.z, 0.4);
+  });
+
+  it("0x1e (projectile/object create) round-trips all 11 fields", () => {
     const pkt = encodeVehicleCreate1e({
       definitionIndex: 0xe3d40260,
       objectIndex: 51,
@@ -225,7 +287,20 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     assert.deepEqual(dec.velocity, { x: 0, y: 0, z: 0 });
   });
 
-  it("0x24 (local player vehicle physics update) round-trips all 8 fields", () => {
+  it("0x24 (local player vehicle physics update) round-trips all 8 fields with exact Ghidra bit lengths", () => {
+    const pktStationary = encodeLocalPlayerVehicleUpdate24({
+      localSeq: 19,
+      updateId: 44,
+      objectIndex: 19,
+      position: { x: 95.596, y: -162.313, z: 1.784 },
+      velocity: { x: 0, y: 0, z: 0 },
+      angularVelocity: { x: 0, y: 0, z: 0 },
+      forward: { x: 1, y: 0, z: 0 },
+      up: { x: 0, y: 0, z: 1 },
+    });
+    // 19 (frame+hdr) + 5 + 6 + 9 + 75 + 1 + 1 + 40 + 40 = 196 bits -> ceil(196/8) = 25 bytes
+    assert.equal(pktStationary.length, 25);
+
     const pkt = encodeLocalPlayerVehicleUpdate24({
       localSeq: 19,
       updateId: 44,
@@ -236,6 +311,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
       forward: { x: 1, y: 0, z: 0 },
       up: { x: 0, y: 0, z: 1 },
     });
+    // 196 + 48 + 48 = 292 bits -> ceil(292/8) = 37 bytes
+    assert.equal(pkt.length, 37);
     const hdr = parseBitstreamHeader(pkt);
     assert.ok(hdr);
     assert.equal(hdr.messageType, MSG_LOCAL_PLAYER_VEHICLE_UPDATE);
