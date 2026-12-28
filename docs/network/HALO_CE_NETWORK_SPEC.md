@@ -601,53 +601,72 @@ Numeric rejection codes are **not** placed inside GT2 close packets. Instead, th
 - **Bit order:** **LSB-first** within each byte. Multi-byte integers are little-endian on the wire.
 - **No automatic sign extension:** Multi-bit reads produce raw unsigned values.
 - **Outer Bitstream Frame Prefix (12 bits):** `frame_len` (11 bits, exact byte length `Math.ceil((12 + msg.bitLength) / 8) & 0x07ff` — a mismatch causes `haloce.exe` to immediately disconnect with `0x68`) + `outer_mode` (`1` bit, always `1` for bitstream messages; `0` selects nibble-shifted Channel 0 framing as defined in [§1.3](#13-channel-0-outer-framing-12-bit-frame-prefix--16-bit-sub-packet-header)). **Routing rule:** always route by `outer_mode` (bit 11 = bit 3 of byte 1), **not** by GT2 reliability (for example, post-`0x1a` `CH0 0x01` keepalive pings are sent unreliable with `outer_mode = 0`, and servers must reply with unreliable 14-byte `CH0 0x03` pongs containing `clientTime` and `serverTime` to prevent timeout).
-- **Exact Bitstream Message Order:**
-  1. **Base Message Header (7 bits):** `header_flag` (1 bit: `0` = full sync / all fields present, `1` = delta sync / presence bitmask follows) + `message_type` (6 bits, `0x00`–`0x38`). Note: `0x0f` chat and `0x37` RCON **require** `header_flag = 0`.
-  2. **Optional `element_count`:** Present **only** when `max_count >= 2` (e.g., `0x26` and `0x35`, both `max_count = 16`). Encoded as `element_count - 1` using `ceil(log2(max_count))` bits (`4` bits for `max_count = 16`).
-  3. **Optional `num_fields` Presence Bitmask:** Present **only** when `header_flag == 1`. 1 bit per body field (repeated for each element when `element_count > 1`).
-  4. **Optional Header Table:** Present **only** when the descriptor defines a non-empty header table (`H_OBJ`, `H_UNIT`, `H_VEH`, `H_0D`, `H_CTF`, `H_PSTAT`, `H_ACT`, `H_RPOS`, `H_RP`).
-  5. **Body Fields:** Every field (when `header_flag == 0`) or only fields whose presence bit is `1` (when `header_flag == 1`), in descriptor order.
-- **Array Presence Bitmasks:** For Kind `8` fixed-size array fields (e.g., `object_change_colors`, `network_game_players`, `parameters_protocol_array`, scoreboard arrays), full sync (`baseline == NULL`) writes all elements with no mask. Delta sync (`baseline != NULL`) writes a `count`-bit presence bitmask followed only by changed elements.
+- **Exact Bitstream Message Order (`haloce.exe:0x004f0250` pack / `0x004efda0`–`0x004f0ba0` unpack, master table `haloce.exe:0x005fba40`, `haloceded.exe:0x005573c0`):**
+  1. **Base Message Header (7 bits; 10 bits if debug `parameters.cfg` mode `DAT_006b8240 == 1`):** `header_flag` (1 bit: `0` = full sync / all fields present, `1` = delta sync / presence bitmask follows) + `message_type` (6 bits, `0x00`–`0x38`). Note: messages whose client/server handler only unpacks when `header_flag == 0` (`0x00, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0f, 0x18, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x22, 0x23, 0x24, 0x36, 0x37, 0x38`) **must** be sent with `header_flag = 0` (if received with `header_flag = 1`, the handler calls dummy unpacker `FUN_004eff80` and discards the message).
+  2. **Optional `element_count`:** Present **only** when `max_count >= 2` (e.g., `0x26` and `0x35`, both `max_count = 16`). Encoded as `element_count - 1` (`1..max_count` → `0..max_count-1`) using `DAT_005fbb27[max_count]` = `ceil(log2(max_count))` bits (`4` bits for `max_count = 16`, `[Verified: haloce.exe:0x004f0250, 0x004f0780]`). When `element_count > 1`, steps 3–5 repeat per element inside the `FUN_004decc0` loop (`local_9c` `0..element_count-1`) with **no** repeated 7-bit base header or 4-bit count (`[Verified: haloce.exe:0x004decc0]`).
+  3. **Optional `num_fields` Presence Bitmask:** Present **only** when `header_flag == 1`. 1 bit per body field (read before the header table for each element in `FUN_004f0980`).
+  4. **Optional Header Table:** Present **only** when the descriptor defines a non-empty header table (`H_OBJ`, `H_UNIT`, `H_VEH`, `H_0D`, `H_CTF`, `H_PSTAT`, `H_ACT`, `H_RPOS`, `H_RP`). Header fields are **always** packed/unpacked with `param_2 == 0` (no baseline) in `FUN_004f0510` / `FUN_004f0ba0`.
+  5. **Body Fields:** Every field (when `header_flag == 0`, unpacked with `param_2 == 0` via `FUN_004efea0`) or only fields whose presence bit is `1` (when `header_flag == 1`, unpacked with `param_2 != 0` baseline via `FUN_004eff10` / `FUN_004f0ae0`), in descriptor order.
+- **`DAT_00636a08` (`haloce.exe`) / `DAT_005ac3e0` (`haloceded.exe`) Mode Switch Inventory (`[Verified: haloce.exe:0x00636a08, haloceded.exe:0x005ac3e0]`):**
+  - **All Xrefs (`10` in `haloce.exe`, `11` in `haloceded.exe`):**
+    - Writers (`2` each): client challenge `0x04` handler (`FUN_004df050` @ `0x004df0de` / `FUN_004c6460` @ `0x004c64ee`: `mode = (uint)(sv_public == 1)`) and host startup (`FUN_004e7730` @ `0x004e7799` / `FUN_004cf2e0` @ `0x004cf383`).
+    - Readers (`8` in `haloce.exe`, `9` in `haloceded.exe` — Ghidra missed the disassembly xref at `haloce.exe:0x004ee1c0` corresponding to `haloceded.exe:0x004d7350`):
+      1. **Kind 21 Spherical Normal (`fixed_width_normal_4bit` `0x00635d30`, `fixed_width_normal_8bit` `0x00630a68`, `fixed_width_normal_16bit` `0x00635da8`):** pack `0x004ee1c0` (`0x004d7350`), unpack `0x004ee380` (`0x004d7510`).
+      2. **Kind 22 Locality Reference Position (`locality_reference_position` `0x006314b0`):** pack `FUN_004ee4f0` @ `0x004ee5a6, 0x004ee71a` (`FUN_004d7680` @ `0x004d7736, 0x004d78aa`), unpack `0x004ee7e0` → `0x004ee8d0` (`FUN_004d7970` @ `0x004d7a60`).
+      3. **Kind 26 Quantized 3D Velocity (`translational_velocity` `0x00630e60`, `angular_velocity` `0x006311e8`):** pack `0x004eef90` @ `0x004eef9e` (`0x004d8120` @ `0x004d812e`), quantize helper `FUN_004eedb0` @ `0x004eedb0` (`FUN_004d7f40`), unpack `FUN_004ef1a0` @ `0x004ef1ac` (`FUN_004d8330` @ `0x004d833c`), dequantize helper `FUN_004eec80` @ `0x004eec84` (`FUN_004d7e10`).
+  - **No other codec in `haloce.exe` or `haloceded.exe` branches on `DAT_00636a08` / `DAT_005ac3e0`.**
+- **`param_2` (Baseline) Wire-Format Rules (`[Verified: haloce.exe:0x006359a8]` Kind `0..26` master table):**
+  - On **pack (`+0x50`)**, scalar/fixed-width codecs (`Kind 0, 1, 2, 5, 6, 13, 17, 18, 19, 20, 21, 23, 24, 25`) return `0` bits when `param_2 != 0` and the value (or quantized value) matches `*param_2`, causing `FUN_004f06f0` to clear that field's bit in the message's `num_fields` presence mask; on **unpack (`+0x54`)**, once selected by a `1` presence bit, those codecs ignore `param_2` and read their fixed/length-prefixed width.
+  - **Only 5 codec kinds change their internal wire bit layout when `param_2 != 0` vs `param_2 == 0`:**
+    1. **Kind 8 (`FUN_004eca20` / `FUN_004ecc20` — fixed-size arrays):** `param_2 == 0` writes/reads all `N` elements (`param_2 = 0` per element) with **no** mask; `param_2 != 0` prefixes an `N`-bit presence mask followed only by changed elements (recursively passing `&baseline[i]`).
+    2. **Kind 9 (`FUN_004eced0` / `0x004ed0d0` — composite structs `network_map`, `game_variant`, `universal_variant`, `network_player`):** `param_2 == 0` writes/reads all `M` subfields (`param_2 = 0` per subfield) with **no** mask; `param_2 != 0` prefixes an `M`-bit subfield presence mask followed only by changed subfields (recursively passing `baseline + sub_off`).
+    3. **Kind 10 (`0x004ed320` / `0x004ed350` — pointer wrapper `hud_chat_message_ptr`):** dereferences `param_2 ? *(void **)param_2 : NULL` and forwards to target codec (`0x0062e388` Kind 6).
+    4. **Kind 14 & 15 (`FUN_004ed6a0` / `FUN_004ed930` — `point3d`, `vector3d`, `vector2d`):** `param_2 == 0` writes/reads `dim × 32` raw float bits (`96`b or `64`b, no mask); `param_2 != 0` prefixes a **`dim`-bit axis presence mask** (`3` bits for `point3d`/`vector3d`, `2` bits for `vector2d`, `|delta| > 0.0001f` per axis) followed by `32` bits per changed axis (`0` bits total on pack if all axes unchanged).
+    5. **Kind 22 (`FUN_004ee4f0` / `0x004ee7e0` — `locality_reference_position`) & Kind 26 (`0x004eef90` / `FUN_004ef1a0` — `translational_velocity`, `angular_velocity`):**
+       - **`locality_reference_position`:** `param_2 == 0` has **no** flag bit (`93`b when `DAT_00636a08 == 0`, `75`b when `== 1`); `param_2 != 0` prefixes a **1-bit `is_absolute` flag** (`1` = `93`b/`75`b absolute → `94`b/`76`b total; `0` = `30`b 3-axis signed 9-bit delta → `31`b total, emitted by `FUN_004ee4f0` only when `DAT_00636a08 == 1` and all `|dx_i| <= 8.0f`; `0` bits if Euclidean 3D distance `<= 0.01f`).
+       - **`translational_velocity` / `angular_velocity`:** `param_2 == 0` prefixes the **1-bit zero-preset flag** (`1` = `(0,0,0)` in `1` bit total; `0` = `3 × 31`b = `94`b total when `DAT_00636a08 == 0`, or `3 × 16`b = `49`b total when `== 1`); **`param_2 != 0` OMITS the 1-bit preset flag entirely** (`0x004eefcc` / `0x004ef1d5`), writing `0` bits on pack if all 3 quantized integers match baseline, or raw **`93` bits** (`DAT_00636a08 == 0`) / **`48` bits** (`DAT_00636a08 == 1`) with no preset bit!
 
-### 4.2 Primitive & Packed Field Codecs
+### 4.2 Primitive & Packed Field Codecs `[Verified: haloce.exe:0x006359a8, haloceded.exe:0x005573c0]`
 
-| Codec Name | Wire Width | Encoding / Bit Layout |
-| --- | --- | --- |
-| `boolean` | `1` bit | `0` or `1`. |
-| `fixed_width_1bit` | `1` bit | Raw 1-bit unsigned value. |
-| `fixed_width_grenade_index` | `2` bits | `(is_none << 1) \| (idx & 1)`. |
-| `fixed_width_3bits` | `3` bits | Raw 3-bit unsigned value (`0..7`). |
-| `fixed_width_weapon_index` | `3` bits | `(is_none << 2) \| (idx & 3)`. |
-| `remote_player_action_update_baseline_id` | `3` bits | 3-bit rolling baseline ID. |
-| `remote_player_update_sequence_number` | `4` bits | 4-bit rolling sequence number. |
-| `digital_throttle` | `4` bits | Delta-suppressed if unchanged. Bit 3 (`0x8`): fwd (`> +0.0001f`); Bit 2 (`0x4`): back (`< -0.0001f`); Bit 1 (`0x2`): left (`> +0.0001f`); Bit 0 (`0x1`): right (`< -0.0001f`). |
-| `player_index` | `5` bits | 1-based network player index (`1..16`; `0` = NONE, verified via `FUN_0047a7b0`). |
-| `local_player_update_sequence_number` | `5` bits | 5-bit local sequence number. |
-| `update_tick_count` | `5` bits | 5-bit tick delta. |
-| `fixed_width_6bits` | `6` bits | Raw 6-bit unsigned value (`0..63`). |
-| `update_id` | `6` bits | 6-bit update ID. |
-| `grenade_counts` | `6` bits | Delta-suppressed if unchanged. High 3 bits = `frag` (`val >> 3`), low 3 bits = `plasma` (`val & 7`). |
-| `integer_small` / `damage_data_flags` | `8` bits | Raw 8-bit integer / bitmask. |
-| `object_index` | `9` bits | 1-based network object index (`1..511`; `0` = NONE, verified via `FUN_0047a400`). |
-| `control_flags` | **`10` bits** | **10 wire-enabled bits** from a 15-bit unit control mask (see table below). |
-| `integer_medium` | `16` bits | Raw 16-bit integer. |
-| `fixed_width_normal_8bit` | `40`b (`DAT_00636a08==0`) / `16`b (`DAT_00636a08==1`) | **Negotiated together with `locality_reference_position` and velocity codecs by Channel 0 `0x04` `payload[8]` (`sv_public` -> `FUN_004df050` `DAT_00636a08 = (sv_public == 1)`):** When `DAT_00636a08 == 0` (`payload[8] = 0`, `0x00630a58+0x08/0x0c` via `0x004ee380`), reads two **20-bit** angles `(q1, q2)` in `0..0xfffff` (`40` bits). When `DAT_00636a08 == 1` (`payload[8] = 1`, `0x00630a58+0x00/0x04`), reads two **8-bit** angles in `0..0xff` (`16` bits). Spherical formula: `ang1 = (q1 / max_q) * pi`, `ang2 = (q2 / max_q) * 2*pi - pi/2`; unit vector `(cos(ang2)*sin(ang1), sin(ang2)*sin(ang1), cos(ang1))` (terms `|v| < 0.0001` clamped to `0`). **All four `DAT_00636a08`-switched codecs MUST use the same mode; `FUN_004de5d0` re-dispatches whenever `> 7` trailing bits remain in a frame, triggering `0x68` disconnect on any byte-length mismatch.** |
-| `fixed_width_normal_16bit` | `40`b (`DAT_00636a08==0`) / `32`b (`DAT_00636a08==1`) | Same spherical normal encoding as `fixed_width_normal_8bit`. **PC LAN mode (`[0x00636a08] == 0` / `[0x005ac3e0] == 0`):** two 20-bit angles (`q1, q2` in `0..0xfffff`). **Public mode (`== 1`):** two 16-bit angles (`q1, q2` in `0..65535`, divisor `65535.0`). |
-| `integer_large` / `definition_index` | `32` bits | Raw 32-bit integer / tag definition ID. |
-| `real` | `32` bits | IEEE-754 single-precision float. |
-| `time` | `32` bits | Delta-suppressed raw 32-bit tick/time value (0 bits if unchanged). |
-| `translational_velocity` | `1`b preset / `1+93`b (`DAT_00636a08==0`) / `1+48`b (`DAT_00636a08==1`) | **Verified via `FUN_004ef1a0` / `FUN_004eec80` / `FUN_004eee70` (config `0x00630b40`: `min=-100.0f`, `max=+100.0f`, `+0x08=16`, `+0x10=31`, `+0x18=1` preset `(0,0,0)`):** When `param_2 == 0` (no baseline), reads a **1-bit zero-preset flag** (`1` = `(0,0,0)` in `1` bit total; `0` = 3 cartesian axes via `FUN_004d2d50` + `FUN_004eec80`). When `DAT_00636a08 == 0` (`0x04` `payload[8] = 0`), reads **3 × `31`-bit unsigned integers** (`config+0x10 = 0x1f`, `max_q = 0x7fffffff`, **94 bits** total). When `DAT_00636a08 == 1` (`0x04` `payload[8] = 1`), reads **3 × `16`-bit unsigned integers** (`config+0x08 = 0x10`, `max_q = 0xffff`, **49 bits** total). Formula: `(max - min) * (q / max_q) + min`. |
-| `angular_velocity` | `1`b preset / `1+93`b (`DAT_00636a08==0`) / `1+48`b (`DAT_00636a08==1`) | **Verified via `FUN_004ef1a0` / `FUN_004eec80` / `FUN_004eee70` (config `0x00630ec8`: `min=-8.0f`, `max=+8.0f`, `+0x08=16`, `+0x10=31`, `+0x18=1` preset `(0,0,0)`):** `1`-bit flag = `1` for zero preset `(0, 0, 0)` (`1` bit total); `0` followed by **3 × 31-bit unsigned** quantized floats when `DAT_00636a08 == 0` (**94 bits** total) or **3 × 16-bit unsigned** when `DAT_00636a08 == 1` (**49 bits** total) in `[-8.0, +8.0]`. |
-| `vector2d` | `64` bits | 2 × 32-bit IEEE-754 floats. |
-| `locality_reference_position` | `93`b abs (`DAT_00636a08==0`) / `75`b abs (`DAT_00636a08==1`) / `1+30`b delta | **Verified via `FUN_004ee4f0` / `0x004ee7e0` -> `0x004ee8d0` (config `0x00635980`: `+0x04=25`, `+0x08=9`, `+0x0c=8.0f`, `+0x10=0.01f`, `+0x14=31`):** Global bounds `[-5000.0, +5000.0]`. If `baseline == NULL`: no flag; when `DAT_00636a08 == 0` (`[0x00635994] = 31`), reads **3 × 31-bit unsigned** (`93` bits, `max_q = 0x7fffffff`); when `DAT_00636a08 == 1` (`[0x00635984] = 25`), reads **3 × 25-bit unsigned** (`75` bits, `max_q = 33554431`). If `baseline != NULL`: **1-bit** `is_absolute` flag (`1` = 3 × 31b/25b abs, `0` = delta: 3 × [`1`-bit sign `1`=neg + **9-bit** magnitude, radius `8.0f`: `delta = ±(q / 511.0) * 8.0`]; note `FUN_004ee4f0` only emits delta when `DAT_00636a08 == 1`). Write skips if Euclidean delta `<= 0.01f`. |
-| `point3d` / `vector3d` | `96` bits | 3 × 32-bit IEEE-754 floats. |
-| `object_change_colors` | `384`b full / `12+32×k`b delta | 12 × `real` (4 color slots × 3 RGB floats). Full sync has no mask; delta sync prefixes a 12-bit presence mask. |
-| `rcon_password` (Kind 5 ASCII) | `4 + 8×len` bits | Length `0..8`, raw ASCII bytes, no wire NUL. |
-| `rcon_command` (Kind 5 ASCII) | `7 + 8×len` bits | Length `0..64`, raw ASCII bytes, no wire NUL. |
-| `rcon_response` (Kind 5 ASCII) | `7 + 8×len` bits | Length `0..80`, raw ASCII bytes, no wire NUL. |
-| `motd_text` (Kind 5 ASCII) | `8 + 8×len` bits | Length `0..255` (`8`-bit prefix), raw ASCII bytes, no wire NUL. |
-| `hud_chat_message_ptr` (Kind 10 → Kind 6) | `8 + 16×len` bits | No null-flag bit. Length `0..255` (`8`-bit prefix), raw UTF-16LE code units, no wire NUL. |
-| `parameters_protocol_array` (Kind 8) | `2048`b full / `64+32×k`b delta | 64 × `integer_large` (32-bit) entries. |
+| Codec Name (`haloce.exe` VA) | Kind | Wire Width | Encoding / Bit Layout & `DAT_00636a08` / `param_2` Rules |
+| --- | --- | --- | --- |
+| `boolean` (`0x00622950`) | `2` | `1` bit | `0` or `1` (`0x004ec5c0` / `0x004ec600`). |
+| `fixed_width_1bit` (`0x006336c0`) | `20` | `1` bit | Quantized normalized float in `[0.0, 1.0]` (`cfg 0x006336b8`: `bits=1, max_q=1`; `0x004ede10` / `0x004edec0`). |
+| `remote_player_action_update_baseline_id` (`0x00634f28`) | `0` | **`1` bit** | **1-bit** rolling baseline ID (`0..1`). `[Verified: haloce.exe:0x00634f20, haloceded.exe:0x005aa8f8]` (`Kind 0 subType = 3` → jump table `0x004ec49b` reads `MOV EAX, 0x1` bit, **not** 3 bits). |
+| `fixed_width_grenade_index` (`0x00633790`) | `25` | `2` bits | `((idx == -1 ? 1 : 0) << 1) \| (idx & 1)` (`0x004eebe0` / `0x004eec40`; unpacks `-1` if bit 1 is set). |
+| `fixed_width_3bits` (`0x00635cb8`) | `20` | `3` bits | Quantized normalized float in `[0.0, 1.0]` (`cfg 0x00635cb0`: `bits=3, max_q=7`, `q = clamp(round(val * 7.0), 0, 7)`, unpacks `q / 7.0f`; `0x004ede10` / `0x004edec0`). |
+| `fixed_width_weapon_index` (`0x00633728`) | `24` | `3` bits | `((idx == -1 ? 1 : 0) << 2) \| (idx & 3)` (`0x004eeb30` / `0x004eeb90`; unpacks `-1` if bit 2 is set). |
+| `remote_player_update_sequence_number` (`0x00634f98`) | `0` | **`3` bits** | **3-bit** rolling sequence number (`0..7`). `[Verified: haloce.exe:0x00634f90, haloceded.exe:0x005aa968]` (`Kind 0 subType = 4` → jump table `0x004ec4b5` reads `MOV EAX, 0x3` bits, **not** 4 bits). |
+| `digital_throttle` (`0x00633650`) | `23` | `4` bits | Delta-suppressed if quantized 4-bit nibble unchanged (`0x004eea70` / `0x004eeae0`). Bit 3 (`0x8`): fwd (`> +0.0001f`); Bit 2 (`0x4`): back (`< -0.0001f`); Bit 1 (`0x2`): left (`> +0.0001f`); Bit 0 (`0x1`): right (`< -0.0001f`). |
+| `player_index` (`0x00622ac0`) | `13` | `5` bits | 1-based network player index (`1..16`; `0` = NONE). `[Verified: haloce.exe:0x00622a90, 0x004ed3e0]` (`cfg[0] = 17`, `DAT_005fbb28[17] = 5` bits). |
+| `local_player_update_sequence_number` (`0x00634eb8`) | `0` | `5` bits | 5-bit local sequence number (`cfg 0x00634eb4`: `Kind 0 subType = 5` → `5` bits). |
+| `update_tick_count` (`0x00633558`) | `0` | `5` bits | 5-bit tick delta (`cfg 0x00633550`: `Kind 0 subType = 5` → `5` bits). |
+| `fixed_width_6bits` (`0x00631740`) | `20` | `6` bits | Quantized normalized float in `[0.0, 1.0]` (`cfg 0x00631734`: `bits=6, max_q=63`, `q = clamp(round(val * 63.0), 0, 63)`, unpacks `q / 63.0f`; `0x004ede10` / `0x004edec0`). |
+| `update_id` (`0x006334e8`) | `0` | `6` bits | 6-bit update ID (`cfg 0x006334e0`: `Kind 0 subType = 6` → `6` bits). |
+| `grenade_counts` (`0x00635c48`) | `19` | `6` bits | 2-byte `(int8 frag, int8 plasma)` struct packed as `((frag << 3) \| (plasma & 7))` (`0x004edf20` / `0x004edf70`). |
+| `integer_small` (`0x006229b8`) | `0` | `8` bits | Raw 8-bit integer (`cfg 0x0068cd40`: `Kind 0 subType = 0` → `8` bits). |
+| `damage_data_flags` (`0x00622810`) | `17` | `8` bits | 8 enabled flag bits (`cfg 0x006227e8`: `count = 8`, all 8 wire-enabled; `0x004edbd0` / `0x004edcd0`). |
+| `object_index` (`0x00622698`) | `13` | `9` bits | 1-based network object index (`1..511`; `0` = NONE). `[Verified: haloce.exe:0x00622668, haloceded.exe:0x00598020]` (`cfg[0] = 511`, `DAT_005fbb28[511] = 9` bits). |
+| `control_flags` (`0x006335e8`) | `17` | **`10` bits** | **10 wire-enabled bits** from a 15-bit unit control mask (`cfg 0x006335c0`, see table below). |
+| `integer_medium` (`0x00622a28`) | `0` | `16` bits | Raw 16-bit integer (`cfg 0x00622a20`: `Kind 0 subType = 1` → `16` bits). |
+| `fixed_width_normal_4bit` (`0x00635d30`) | `21` | `40`b (`DAT_00636a08==0`) / `8`b (`DAT_00636a08==1`) | `[Verified: haloce.exe:0x00635d20, haloceded.exe:0x005ab6f8]` Registered Kind 21 codec (unused by Channel 1 descriptors `0x00`–`0x38`). Uses `0x004ee1c0` / `0x004ee380`: `2 × 20` bits (`max_q = 0xfffff`) when `DAT_00636a08 == 0`, or `2 × 4` bits (`max_q = 15`) when `DAT_00636a08 == 1`. |
+| `fixed_width_normal_8bit` (`0x00630a68`) | `21` | `40`b (`DAT_00636a08==0`) / `16`b (`DAT_00636a08==1`) | `[Verified: haloce.exe:0x00630a58, 0x004ee1c0, 0x004ee380]` **Negotiated together with `locality_reference_position` and velocity codecs by Channel 0 `0x04` `payload[8]` (`sv_public` → `FUN_004df050` `DAT_00636a08 = (sv_public == 1)`):** When `DAT_00636a08 == 0`, reads two **20-bit** angles `(q1, q2)` in `0..0xfffff` (`40` bits). When `DAT_00636a08 == 1`, reads two **8-bit** angles in `0..0xff` (`16` bits). Pack (`0x004ee1c0`): `q1 = clamp(round((ang1 / pi) * max_q), 0, max_q)`, `q2 = clamp(round(((ang2 + pi/2) / (2*pi)) * max_q), 0, max_q)`. Unpack (`0x004ee380`): `ang1 = (q1 / max_q) * pi`, `ang2 = (q2 / max_q) * 2*pi - pi/2`; unit vector `(cos(ang2)*sin(ang1), sin(ang2)*sin(ang1), cos(ang1))` (terms in `(-0.0001f, +0.0001f)` clamped to `0`). **All `DAT_00636a08`-switched codecs MUST use the same mode; `FUN_004de5d0` loops while `remaining_bits > 7`, triggering `FUN_004dc740` (`0x68` disconnect) on any byte-length mismatch.** |
+| `fixed_width_normal_16bit` (`0x00635da8`) | `21` | `40`b (`DAT_00636a08==0`) / `32`b (`DAT_00636a08==1`) | `[Verified: haloce.exe:0x00635d98, haloceded.exe:0x005ab770]` Same Kind 21 spherical normal encoding (`0x004ee1c0` / `0x004ee380`). **PC LAN mode (`DAT_00636a08 == 0`):** two 20-bit angles (`0..0xfffff`, `40` bits). **Public mode (`== 1`):** two 16-bit angles (`0..65535`, `32` bits). |
+| `integer_large` (`0x00622600`) / `definition_index` (`0x0062e4d0`) | `0` | `32` bits | Raw 32-bit integer / tag definition ID (`Kind 0 subType = 2` → `32` bits). |
+| `real` (`0x00622770`) | `1` | `32` bits | IEEE-754 single-precision float (`0x004ec570` / `0x004edd80`; delta-suppressed on pack if `|delta| <= 0.0001f`). |
+| `time` (`0x00635f58`) | `18` | `32` bits | Raw 32-bit tick/time value (`0x004edd50` / `0x004edd80`; delta-suppressed on pack if equal to baseline). |
+| `translational_velocity` (`0x00630e60`) | `26` | `param_2==0`: `1`b preset or `1+93`b (`94`b, `mode 0`) / `1+48`b (`49`b, `mode 1`); `param_2!=0`: **`93`b (`mode 0`) / `48`b (`mode 1`), no preset bit** | `[Verified: haloce.exe:0x00630b40, 0x004eef90, 0x004ef1a0, haloceded.exe:0x005a64e0]` Config `0x00630b40`: `min=-100.0f`, `max=+100.0f`, `+0x08=16` bits (`mode 1`, `max_q=0xffff`), `+0x10=31` bits (`mode 0`, `max_q=0x7fffffff`), `+0x18=1` preset `(0,0,0)`. Quantization (`FUN_004edda0`): `q = clamp(round(((v - min) / (max - min)) * max_q), 0, max_q)` (note: `(0,0,0)` quantizes to `0x3fffffff` in 31b / `0x7fff` in 16b, which matches initialized preset `cfg+0x19c`). **When `param_2 == 0`:** writes/reads a **1-bit zero-preset flag** (`1` = `(0,0,0)` in `1` bit; `0` = 3 axes in `94`b or `49`b total). **When `param_2 != 0` (delta body unpack, e.g. `0x03`, `0x05`, `0x28`, `0x2a` with `hf=1`):** skips the preset flag completely (`0x004eefcc` / `0x004ef1d5`) and writes/reads **raw `93` bits (`3×31`b) or `48` bits (`3×16`b)** (`0` bits on pack if all 3 quantized axes equal baseline). |
+| `angular_velocity` (`0x006311e8`) | `26` | `param_2==0`: `1`b preset or `1+93`b (`94`b, `mode 0`) / `1+48`b (`49`b, `mode 1`); `param_2!=0`: **`93`b (`mode 0`) / `48`b (`mode 1`), no preset bit** | `[Verified: haloce.exe:0x00630ec8, 0x004eef90, 0x004ef1a0, haloceded.exe:0x005a6868]` Identical Kind 26 pack/unpack to `translational_velocity`, with config `0x00630ec8`: `min=-8.0f`, `max=+8.0f`, `+0x08=16` bits (`mode 1`), `+0x10=31` bits (`mode 0`), `+0x18=1` preset `(0,0,0)`. **No 1-bit preset flag when `param_2 != 0`** (`93`b in `mode 0`, `48`b in `mode 1`). |
+| `vector2d` (`0x00635ef0`) | `15` | `64`b full / `2+32×k`b delta | `[Verified: haloce.exe:0x00635ee8, 0x004ed6a0, 0x004ed930]` 2 × 32-bit IEEE-754 floats (`param_2 == 0`: `64`b; `param_2 != 0`: `2`-bit axis mask + `32`b per changed axis). |
+| `locality_reference_position` (`0x006314b0`) | `22` | `param_2==0`: `93`b (`mode 0`) / `75`b (`mode 1`); `param_2!=0`: `1+93`b (`94`b, `mode 0`) or `1+75`b (`76`b) / `1+30`b (`31`b, `mode 1`) | `[Verified: haloce.exe:0x00635980, 0x004ee4f0, 0x004ee7e0, haloceded.exe:0x005ab358]` Config `0x00635980`: `+0x04=25`b, `+0x08=9`b, `+0x0c=8.0f`, `+0x10=0.01f`, `+0x14=31`b; global bounds `[-5000.0, +5000.0]`. **If `param_2 == 0`:** no flag; `3 × 31`-bit unsigned (`93`b, `max_q = 0x7fffffff`) when `DAT_00636a08 == 0`, or `3 × 25`-bit unsigned (`75`b, `max_q = 0x1ffffff`) when `== 1`. **If `param_2 != 0`:** pack returns `0` bits if 3D Euclidean distance `sqrt(dx²+dy²+dz²) <= 0.01f`; otherwise prefixes **1-bit `is_absolute`** (`1` = `93`b/`75`b abs; `0` = delta: `3 × [1b sign (1=neg) + 9b round((|d|/8.0)*511)]`, `delta = ±(q / 511.0) * 8.0`; note `FUN_004ee4f0` only emits `is_absolute = 0` when `DAT_00636a08 == 1` and all `|dx_i| <= 8.0f`, whereas unpacker `0x004ee7e0` accepts `is_absolute = 0` in either mode). |
+| `point3d` (`0x00630ad8`) / `vector3d` (`0x00622708`) | `14`/`15` | `96`b full / `3+32×k`b delta | `[Verified: haloce.exe:0x004ed6a0, 0x004ed930]` 3 × 32-bit IEEE-754 floats (`param_2 == 0`: `96`b; `param_2 != 0`: `3`-bit axis mask + `32`b per changed axis with `|delta| > 0.0001f`). |
+| `object_change_colors` (`0x00636520`) | `8` | `384`b full / `12+32×k`b delta | 12 × `real` (`cfg 0x00636510`: 4 color slots × 3 RGB floats). `param_2 == 0`: no mask (`384`b); `param_2 != 0`: 12-bit presence mask + `32`b per changed float. |
+| `rcon_password` (`0x00634c10`, Kind 5 ASCII) | `5` | `4 + 8×len` bits | Length `0..8` (`DAT_005fbb28[8] = 4`-bit prefix), raw ASCII bytes, no wire NUL (`0x004ec6b0` / `0x004ec7b0`). |
+| `rcon_command` (`0x00634c80`, Kind 5 ASCII) | `5` | `7 + 8×len` bits | Length `0..64` (`DAT_005fbb28[64] = 7`-bit prefix), raw ASCII bytes, no wire NUL. |
+| `rcon_response` (`0x00634d48`, Kind 5 ASCII) | `5` | `7 + 8×len` bits | Length `0..80` (`DAT_005fbb28[80] = 7`-bit prefix), raw ASCII bytes, no wire NUL. |
+| `motd_text` (`0x00634e00`, Kind 5 ASCII) | `5` | `8 + 8×len` bits | Length `0..255` (`DAT_005fbb28[255] = 8`-bit prefix), raw ASCII bytes, no wire NUL. |
+| `hud_chat_message_ptr` (`0x0062e3f8`, Kind 10 → `0x0062e388` Kind 6) | `10`→`6` | `8 + 16×len` bits | No null-flag bit (`0x004ed320` / `0x004ed350`). Length `0..255` (`8`-bit prefix), raw UTF-16LE code units, no wire NUL. |
+| `parameters_protocol_array` (`0x006367f8`) | `8` | `2048`b full / `64+32×k`b delta | 64 × `integer_large` (32-bit) entries (`cfg 0x006367e8`). |
 
 #### `control_flags` 10-Bit Wire Mapping (from 15-Bit Unit Control Mask)
 
@@ -670,81 +689,117 @@ Numeric rejection codes are **not** placed inside GT2 close packets. Instead, th
 
 ## 5. Complete Bitstream Message Reference (`0x00`–`0x38`)
 
-### 5.1 Master Message Table
+### 5.1 Master Message Table `[Verified: haloce.exe:0x005fba40, haloceded.exe:0x005573c0]`
 
-| ID | Dec | `max_count` | Header Table | Fields | Summary / Purpose |
-| --- | --- | --- | --- | --- | --- |
-| `0x00` | `0` | `1` | *(empty)* | `1` | Object deletion / removal (`9`b). |
-| `0x01` | `1` | `1` | `H_OBJ` (`26`b) | `2` | Headered object update (pos + lin vel). |
-| `0x02` | `2` | `1` | `H_OBJ` (`26`b) | `3` | Headered object update (pos + lin/ang vel). |
-| `0x03` | `3` | `1` | `H_OBJ` (`26`b) | `5` | Headered weapon / item update. |
-| `0x04` | `4` | `1` | `H_UNIT` (`27`b) | `4` | Headered unit state update. |
-| `0x05` | `5` | `1` | `H_VEH` (`26`b+`time`) | `6` | Headered vehicle / physics update. |
-| `0x06` | `6` | `1` | *(empty)* | `3` | HUD item / pickup notification (unicast). |
-| `0x07` | `7` | `1` | *(empty)* | `4` | Player add / sync (`77`b). |
-| `0x08` | `8` | `1` | *(empty)* | `12` | Player unit / vehicle / weapon bind. |
-| `0x09` | `9` | `1` | *(empty)* | `2` | Unit vehicle enter / exit boolean sync (`10`b). |
-| `0x0a` | `10` | `1` | *(empty)* | `6` | Player / unit action event (swap/pickup/use/enter/flip, `87`b). |
-| `0x0b` | `11` | `1` | *(empty)* | `6` | Damage / hit event (`209`b). |
-| `0x0c` | `12` | `1` | *(empty)* | `12` | Unit / biped health, shield & state update. |
-| `0x0d` | `13` | `1` | `H_0D` | `9` | Client input update (client → server). |
-| `0x0e` | `14` | `1` | *(empty)* | `3` | Player 2-slot `int16` counter delta (`37`b; **not** killfeed). |
-| `0x0f` | `15` | `1` | *(empty)* | `3` | HUD / chat text message. |
-| `0x10` | `16` | `1` | *(empty)* | `2` | Slayer scoreboard. |
-| `0x11` | `17` | `1` | `H_CTF` | `2` | CTF scoreboard. |
-| `0x12` | `18` | `1` | *(empty)* | `3` | Oddball scoreboard. |
-| `0x13` | `19` | `1` | *(empty)* | `2` | King of the Hill scoreboard. |
-| `0x14` | `20` | `1` | *(empty)* | `5` | Race scoreboard. |
-| `0x15` | `21` | `1` | `H_PSTAT` (`5`b) | `17` | Player scoreboard / stats (`289`b + optional `5`b header). |
-| `0x16` | `22` | `1` | *(empty)* | `1` | Game-engine state transition (`1`=Game Over, `2`=PGCR, `3`=Post-PGCR; `32`b). |
-| `0x17` | `23` | `1` | *(empty)* | `1` | `sv_map_reset` trigger (`boolean`, hardcoded `1`; `1`b). |
-| `0x18` | `24` | `1` | *(empty)* | `3` | Multiplayer kill / death / betrayal / HUD event (`69`b, unicast). |
-| `0x19` | `25` | `1` | *(empty)* | `1` | Multiplayer sound event (`integer_large`, `32`b). |
-| `0x1a` | `26` | `1` | *(empty)* | `2` | Player team change (broadcast). |
-| `0x1b` | `27` | `1` | *(empty)* | `3` | Unit active-weapon / boolean state update (`19`b). |
-| `0x1c` | `28` | `1` | *(empty)* | `15` | Vehicle / unit-with-weapons creation (`FUN_00575810`). |
-| `0x1d` | `29` | `1` | *(empty)* | `17` | Unit / biped creation (`FUN_0055e5d0`). |
-| `0x1e` | `30` | `1` | *(empty)* | `11` | Projectile / grenade creation (`FUN_004c4060`). |
-| `0x1f` | `31` | `1` | *(empty)* | `12` | Item / equipment creation. |
-| `0x20` | `32` | `1` | *(empty)* | `16` | Weapon creation. |
-| `0x21` | `33` | `1` | *(empty)* | `11` | Player roster / pregame join & map rotation state. |
-| `0x22` | `34` | `1` | *(empty)* | `2` | Protocol parameters array. |
-| `0x23` | `35` | `1` | *(empty)* | `3` | Local player position update. |
-| `0x24` | `36` | `1` | *(empty)* | `8` | Local player vehicle/physics state update. |
-| `0x25` | `37` | `1` | `H_ACT` (`14`b) | `7` | Remote player action update. |
-| `0x26` | `38` | `16` | `H_ACT` (`14`b) | `7` | Batched remote player action update (`max_count = 16`). |
-| `0x27` | `39` | `1` | `H_RPOS` (`15`b) | `1` | Remote player position update (headered). |
-| `0x28` | `40` | `1` | `H_RPOS` (`15`b) | `6` | Vehicle position & physics update. |
-| `0x29` | `41` | `1` | `H_RP` (`18`b) | `8` | Bit-aligned remote player state update. |
-| `0x2a` | `42` | `1` | `H_RP` (`18`b) | `13` | Vehicle-seated remote player update. |
-| `0x2b` | `43` | `1` | *(empty)* | `4` | Object/item `3 × int16` state event (`57`b). |
-| `0x2c` | `44` | `1` | *(empty)* | `3` | Object/item `2 × int16` state event (`41`b). |
-| `0x2d` | `45` | `1` | *(empty)* | `4` | Object/item `3 × int16` state event (`57`b). |
-| `0x2e` | `46` | `1` | *(empty)* | `4` | Object/item `3 × int16` state event (`57`b). |
-| `0x2f` | `47` | `1` | *(empty)* | `3` | Game/object damage or event sync (`57`b). |
-| `0x30` | `48` | `1` | *(empty)* | `2` | Object position sync (`105`b). |
-| `0x31` | `49` | `1` | *(empty)* | `3` | Object float + 16-bit normal state update (`81`b PC: `9 + 32 + 40` / `73`b legacy: `9 + 32 + 32`). |
-| `0x32` | `50` | `1` | *(empty)* | `3` | Object 6-bit state + boolean flag update (`16`b). |
-| `0x33` | `51` | `1` | *(empty)* | `3` | Object-pair + `int16` interaction/event (`34`b). |
-| `0x34` | `52` | `1` | *(empty)* | `1` | Player ping / latency update. |
-| `0x35` | `53` | `16` | *(empty)* | `2` | Batch player ping / latency sync (`max_count = 16`). |
-| `0x36` | `54` | `1` | *(empty)* | `1` | MOTD text (max 255B ASCII). |
-| `0x37` | `55` | `1` | *(empty)* | `2` | RCON command request (client → server). |
-| `0x38` | `56` | `1` | *(empty)* | `1` | RCON command response (server → client). |
+*(Empty header table sentinel is `haloce.exe:0x006225e0` / `haloceded.exe:0x00597f98` with `header_flag_count = 0`.)*
 
-### 5.2 Shared Header Tables
+| ID | Dec | Descriptor VA (`haloce` / `haloceded`) | `max_count` | Header Table | Fields | Summary / Purpose |
+| --- | --- | --- | --- | --- | --- | --- |
+| `0x00` | `0` | `0x006366d0` / `0x005ac0a8` | `1` | *(empty, `0`)* | `1` | Object deletion / removal (`9`b body; `28`b / `4`B framed). |
+| `0x01` | `1` | `0x006316d8` / `0x005a7078` | `1` | `H_OBJ` (`4` fields, `26`b) | `2` | Headered object update (pos + lin vel). |
+| `0x02` | `2` | `0x006313a0` / `0x005a6d40` | `1` | `H_OBJ` (`4` fields, `26`b) | `3` | Headered object update (pos + lin/ang vel). |
+| `0x03` | `3` | `0x00631ab8` / `0x005a7458` | `1` | `H_OBJ` (`4` fields, `26`b) | `5` | Headered weapon / item update. |
+| `0x04` | `4` | `0x00636498` / `0x005abe70` | `1` | `H_UNIT` (`5` fields, `27`b) | `4` | Headered unit state update (`62`b / `8`B full framed). |
+| `0x05` | `5` | `0x006360b8` / `0x005aba90` | `1` | `H_VEH` (`5` fields, `58`b) | `6` | Headered vehicle / physics update. |
+| `0x06` | `6` | `0x0062e548` / `0x005a3ee8` | `1` | *(empty, `0`)* | `3` | HUD item / pickup notification (`56`b body; `75`b / `10`B framed, unicast). |
+| `0x07` | `7` | `0x00623d88` / `0x00599748` | `1` | *(empty, `0`)* | `4` | Player add / sync (`77`b body; `96`b / `12`B framed). |
+| `0x08` | `8` | `0x00623e00` / `0x005997c0` | `1` | *(empty, `0`)* | `12` | Player unit / vehicle / weapon bind (`155`b body; `174`b / `22`B framed). |
+| `0x09` | `9` | `0x00636278` / `0x005abc50` | `1` | *(empty, `0`)* | `2` | Unit vehicle exit (`10`b body; `29`b / `4`B framed). |
+| `0x0a` | `10` | `0x00623ef8` / `0x005998b8` | `1` | *(empty, `0`)* | `6` | Player / unit action event (`87`b body; `106`b / `14`B framed). |
+| `0x0b` | `11` | `0x00622878` / `0x00598230` | `1` | *(empty, `0`)* | `6` | Damage / hit event (`209`b body; `228`b / `29`B framed). |
+| `0x0c` | `12` | `0x006362d0` / `0x005abca8` | `1` | *(empty, `0`)* | `12` | Unit / biped health, shield & death state update (`160`b body; `179`b / `23`B framed). |
+| `0x0d` | `13` | `0x00633908` / `0x005a92a0` | `1` | `H_0D` (`1` field, `6`b) | `9` | Client input update (client → server; `125`b / `16`B full framed). |
+| `0x0e` | `14` | `0x00623fb8` / `0x00599978` | `1` | *(empty, `0`)* | `3` | Player 2-slot `int16` counter delta (`37`b; **not** killfeed). |
+| `0x0f` | `15` | `0x0062e460` / `0x005a3e00` | `1` | *(empty, `0`)* | `3` | HUD / chat text message. |
+| `0x10` | `16` | `0x00623c30` / `0x005995f0` | `1` | *(empty, `0`)* | `2` | Slayer scoreboard (`1024`b body; `1043`b / `131`B full framed). |
+| `0x11` | `17` | `0x00623430` / `0x00598df0` | `1` | `H_CTF` (`1` field, `32`b) | `2` | CTF scoreboard. |
+| `0x12` | `18` | `0x00623a50` / `0x00599410` | `1` | *(empty, `0`)* | `3` | Oddball scoreboard. |
+| `0x13` | `19` | `0x006235b0` / `0x00598f70` | `1` | *(empty, `0`)* | `2` | King of the Hill scoreboard. |
+| `0x14` | `20` | `0x00623b30` / `0x005994f0` | `1` | *(empty, `0`)* | `5` | Race scoreboard. |
+| `0x15` | `21` | `0x00623108` / `0x00598ac8` | `1` | `H_PSTAT` (`1` field, `5`b) | `17` | Player scoreboard / stats (`289`b body + `5`b `H_PSTAT`; `313`b / `40`B full framed). |
+| `0x16` | `22` | `0x00623250` / `0x00598c10` | `1` | *(empty, `0`)* | `1` | Game-engine state transition (`1`=Game Over, `2`=PGCR, `3`=Post-PGCR; `32`b). |
+| `0x17` | `23` | `0x00623298` / `0x00598c58` | `1` | *(empty, `0`)* | `1` | `sv_map_reset` trigger (`boolean`, hardcoded `1`; `1`b). |
+| `0x18` | `24` | `0x00623048` / `0x00598a08` | `1` | *(empty, `0`)* | `3` | Multiplayer kill / death / betrayal / HUD event (`69`b, unicast). |
+| `0x19` | `25` | `0x00623918` / `0x005992d8` | `1` | *(empty, `0`)* | `1` | Multiplayer sound event (`integer_large`, `32`b). |
+| `0x1a` | `26` | `0x00623d10` / `0x005996d0` | `1` | *(empty, `0`)* | `2` | Player team change (broadcast). |
+| `0x1b` | `27` | `0x006363c8` / `0x005abda0` | `1` | *(empty, `0`)* | `3` | Unit active-weapon / boolean state update (`19`b body; `38`b / `5`B framed). |
+| `0x1c` | `28` | `0x00636150` / `0x005abb28` | `1` | *(empty, `0`)* | `15` | Vehicle / unit-with-weapons creation (`FUN_00575810`). |
+| `0x1d` | `29` | `0x00636588` / `0x005abf60` | `1` | *(empty, `0`)* | `17` | Unit / biped creation (`FUN_0055e5d0`). |
+| `0x1e` | `30` | `0x006315f0` / `0x005a6f90` | `1` | *(empty, `0`)* | `11` | Projectile / grenade creation (`FUN_004c4060`). |
+| `0x1f` | `31` | `0x006312a8` / `0x005a6c48` | `1` | *(empty, `0`)* | `12` | Item / equipment creation (`FUN_004bf210`). |
+| `0x20` | `32` | `0x00631980` / `0x005a7320` | `1` | *(empty, `0`)* | `16` | Weapon creation (`FUN_004c8fd0`). |
+| `0x21` | `33` | `0x00633d08` / `0x005a96a0` | `1` | *(empty, `0`)* | `11` | Player roster / pregame join & map rotation state. |
+| `0x22` | `34` | `0x00636860` / `0x005ac238` | `1` | *(empty, `0`)* | `2` | Protocol parameters array. |
+| `0x23` | `35` | `0x00635000` / `0x005aa9d8` | `1` | *(empty, `0`)* | `3` | Local player position update (`107`b body; `126`b / `16`B framed). |
+| `0x24` | `36` | `0x00635068` / `0x005aaa40` | `1` | *(empty, `0`)* | `8` | Local player vehicle/physics state update. |
+| `0x25` | `37` | `0x00635168` / `0x005aab40` | `1` | `H_ACT` (`3` fields, **`12`b**) | `7` | Remote player action update. |
+| `0x26` | `38` | `0x00635210` / `0x005aabe8` | `16` | `H_ACT` (`3` fields, **`12`b**) | `7` | Batched remote player action update (`max_count = 16`). |
+| `0x27` | `39` | `0x00635300` / `0x005aacd8` | `1` | `H_RPOS` (`3` fields, **`14`b**) | `1` | Remote player position update (headered). |
+| `0x28` | `40` | `0x00635348` / `0x005aad20` | `1` | `H_RPOS` (`3` fields, **`14`b**) | `6` | Vehicle position & physics update. |
+| `0x29` | `41` | `0x00635438` / `0x005aae10` | `1` | `H_RP` (`4` fields, **`15`b**) | `8` | Bit-aligned remote player state update. |
+| `0x2a` | `42` | `0x006354f0` / `0x005aaec8` | `1` | `H_RP` (`4` fields, **`15`b**) | `13` | Vehicle-seated remote player update. |
+| `0x2b` | `43` | `0x00631818` / `0x005a71b8` | `1` | *(empty, `0`)* | `4` | Object/item `3 × int16` state event (`57`b). |
+| `0x2c` | `44` | `0x006317b0` / `0x005a7150` | `1` | *(empty, `0`)* | `3` | Object/item `2 × int16` state event (`41`b). |
+| `0x2d` | `45` | `0x00631890` / `0x005a7230` | `1` | *(empty, `0`)* | `4` | Object/item `3 × int16` state event (`57`b). |
+| `0x2e` | `46` | `0x00631908` / `0x005a72a8` | `1` | *(empty, `0`)* | `4` | Object/item `3 × int16` state event (`57`b). |
+| `0x2f` | `47` | `0x00622fe0` / `0x00598998` | `1` | *(empty, `0`)* | `3` | Game/object damage or event sync (`57`b). |
+| `0x30` | `48` | `0x00631518` / `0x005a6eb8` | `1` | *(empty, `0`)* | `2` | Object position sync (`105`b). |
+| `0x31` | `49` | `0x00636718` / `0x005ac0f0` | `1` | *(empty, `0`)* | `3` | Object float + 16-bit normal state update (`81`b PC: `9 + 32 + 40` / `73`b public: `9 + 32 + 32`). |
+| `0x32` | `50` | `0x00636780` / `0x005ac158` | `1` | *(empty, `0`)* | `3` | Object 6-bit state + boolean flag update (`16`b). |
+| `0x33` | `51` | `0x00631588` / `0x005a6f28` | `1` | *(empty, `0`)* | `3` | Object-pair + `int16` interaction/event (`34`b). |
+| `0x34` | `52` | `0x00633480` / `0x005a8e18` | `1` | *(empty, `0`)* | `1` | Player ping / latency update. |
+| `0x35` | `53` | `0x00634b10` / `0x005aa4a8` | `16` | *(empty, `0`)* | `2` | Batch player ping / latency sync (`max_count = 16`). |
+| `0x36` | `54` | `0x00634e68` / `0x005aa840` | `1` | *(empty, `0`)* | `1` | MOTD text (`8 + 8×len`b body; `27 + 8×len`b / `4..259`B framed). |
+| `0x37` | `55` | `0x00634ce8` / `0x005aa680` | `1` | *(empty, `0`)* | `2` | RCON command request (client → server). |
+| `0x38` | `56` | `0x00634db0` / `0x005aa748` | `1` | *(empty, `0`)* | `1` | RCON command response (server → client). |
 
-| Alias | Used By | Fields |
-| --- | --- | --- |
-| `H_OBJ` (`26`b) | `0x01`, `0x02`, `0x03` | `object_index` (`9`b), `integer_small` (`8`b), `integer_small` (`8`b), `boolean` (`1`b) |
-| `H_UNIT` (`27`b) | `0x04` | `object_index` (`9`b), `integer_small` (`8`b), `integer_small` (`8`b), `boolean` (`1`b), `boolean` (`1`b) |
-| `H_VEH` (`58`b) | `0x05` | `integer_small` (`8`b, struct `+0x05`), `integer_small` (`8`b, struct `+0x04`), `object_index` (`9`b, struct `+0x00`), `time` (`32`b, struct `+0x08`), `boolean` (`1`b, struct `+0x06`) — `haloce.exe` `0x00636050` |
-| `H_0D` (`6`b) | `0x0d` | `update_id` (`6`b) |
-| `H_CTF` (`32`b) | `0x11` | `integer_large` (`32`b) |
-| `H_PSTAT` (`5`b) | `0x15` | `player_index` (`5`b) |
-| `H_ACT` (`14`b) | `0x25`, `0x26` | `player_index` (`5`b), `update_id` (`6`b), `remote_player_action_update_baseline_id` (`3`b) |
-| `H_RPOS` (`15`b) | `0x27`, `0x28` | `player_index` (`5`b), `update_id` (`6`b), `remote_player_update_sequence_number` (`4`b) |
-| `H_RP` (`18`b) | `0x29`, `0x2a` | `player_index` (`5`b), `update_id` (`6`b), `remote_player_action_update_baseline_id` (`3`b), `remote_player_update_sequence_number` (`4`b) |
+### 5.2 Shared Header Tables & Audited Active Gameplay Opcodes `[Verified: haloce.exe:0x005fba40, haloceded.exe:0x005573c0]`
+
+*(Header tables are unpacked via `FUN_004f0ba0` with `param_2 == 0` unconditionally.)*
+
+| Alias | Header Table VA (`haloce` / `haloceded`) | `header_flag_count` | Used By | Exact Wire Fields (in descriptor order) |
+| --- | --- | --- | --- | --- |
+| *(empty)* | `0x006225e0` / `0x00597f98` | `0` (`0`b) | `0x00`, `0x06`–`0x0c`, `0x0e`–`0x10`, `0x12`–`0x14`, `0x16`–`0x24`, `0x2b`–`0x38` | *(none)* |
+| `H_OBJ` | `0x00631250` / `0x005a6bf0` | `4` (`26`b) | `0x01`, `0x02`, `0x03` | `object_index` (`9`b, `+0x00`), `integer_small` (`8`b, `+0x04` baseline_id), `integer_small` (`8`b, `+0x05` seq), `boolean` (`1`b, `+0x06` update_baseline) |
+| `H_UNIT` | `0x00636430` / `0x005abe08` | `5` (`27`b) | `0x04` | `object_index` (`9`b, `+0x00`), `integer_small` (`8`b, `+0x04` baseline_id), `integer_small` (`8`b, `+0x05` seq), `boolean` (`1`b, `+0x06` update_baseline), `boolean` (`1`b, `+0x07` apply_shield) |
+| `H_VEH` | `0x00636050` / `0x005aba28` | `5` (`58`b) | `0x05` | `integer_small` (`8`b, `+0x05` seq), `integer_small` (`8`b, `+0x04` baseline_id), `object_index` (`9`b, `+0x00`), `time` (`32`b, `+0x08`), `boolean` (`1`b, `+0x06` update_baseline) |
+| `H_0D` | `0x006338dc` / `0x005a9274` | `1` (`6`b) | `0x0d` | `update_id` (`6`b, `+0x00`) |
+| `H_CTF` | `0x00623408` / `0x00598dc8` | `1` (`32`b) | `0x11` | `integer_large` (`32`b, `+0x00`) |
+| `H_PSTAT` | `0x006230dc` / `0x00598a9c` | `1` (`5`b) | `0x15` | `player_index` (`5`b, `+0x00`) |
+| `H_ACT` | `0x00635120` / `0x005aaaf8` | `3` (**`12`b**) | `0x25`, `0x26` | `player_index` (`5`b, `+0x00`), `update_id` (`6`b, `+0x04`), `remote_player_action_update_baseline_id` (**`1`b**, `+0x05`) |
+| `H_RPOS` | `0x006352b8` / `0x005aac90` | `3` (**`14`b**) | `0x27`, `0x28` | `player_index` (`5`b, `+0x00`), `update_id` (`6`b, `+0x04`), `remote_player_update_sequence_number` (**`3`b**, `+0x05`) |
+| `H_RP` | `0x006353e0` / `0x005aadb8` | `4` (**`15`b**) | `0x29`, `0x2a` | `player_index` (`5`b, `+0x00`), `update_id` (`6`b, `+0x04`), `remote_player_action_update_baseline_id` (**`1`b**, `+0x05`), `remote_player_update_sequence_number` (**`3`b**, `+0x08`) |
+
+#### Ground-Truth Audit Matrix for Active Gameplay Opcodes (`0x00`–`0x36`)
+
+*(Framing adds `12`b outer prefix + `7`b base message header = `19` bits before optional `element_count`, optional `hf=1` presence mask, header table, and body fields; byte length is `ceil(total_bits / 8)`. Header fields always receive `param_2 == 0`.)*
+
+| Opcode | Descriptor / Body Table VA (`haloce.exe`) | Header Table (`cnt`, bits) | `field_count` & Exact Body Field Order | Unpacker `param_2` (Baseline) Rule | Framed Bits / Bytes (`DAT_00636a08 == 0` LAN) | Framed Bits / Bytes (`DAT_00636a08 == 1` Public) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `0x00` | `0x006366d0` / `0x006366f8` | `0x006225e0` (`0`, `0`b) | `1`: `[object_index (9b)]` | `hf==0` only (`param_2 == 0`, `FUN_004f9460`) | `28`b (`4` B) | `28`b (`4` B) |
+| `0x03` | `0x00631ab8` / `0x00631ae0` | `0x00631250` `H_OBJ` (`4`, `26`b) | `5`: `[point3d, translational_velocity, integer_medium, integer_medium, fixed_width_6bits]` | `hf==0` → `param_2 == 0`; `hf==1` → `param_2 = weap+0x2e4` (`FUN_004c9430`; `point3d` uses 3b axis mask, `vel` uses **93b/48b no preset bit**) | `hf=0`: `180`b (`23` B) vel=0 / `273`b (`35` B) vel!=0; `hf=1`: `50..277`b (`7..35` B) | `hf=0`: `180`b (`23` B) vel=0 / `228`b (`29` B) vel!=0; `hf=1`: `50..232`b (`7..29` B) |
+| `0x04` | `0x00636498` / `0x006364c0` | `0x00636430` `H_UNIT` (`5`, `27`b) | `4`: `[grenade_counts (6b), fixed_width_3bits (3b), fixed_width_6bits (6b), boolean (1b)]` | `hf==0` → `param_2 == 0`; `hf==1` → `param_2 = unit+0x52c` (`FUN_0055eab0`) | `hf=0`: `62`b (`8` B); `hf=1`: `50..66`b (`7..9` B) | `hf=0`: `62`b (`8` B); `hf=1`: `50..66`b (`7..9` B) |
+| `0x05` | `0x006360b8` / `0x006360e0` | `0x00636050` `H_VEH` (`5`, `58`b) | `6`: `[boolean, locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2]` | `hf==0` → `param_2 == 0`; `hf==1` → **`param_2 = vehi+0x528`** (`0x00575e83` `FUN_004eff10`: `locality` reads `1+93`b/`1+75`b/`1+30`b, velocities read **93b/48b no preset bit**) | `hf=0`: `253`b (`32` B) 0-vel / `346`b (`44` B) 1-vel / `439`b (`55` B) 2-vel; `hf=1`: `83..444`b (`11..56` B) | `hf=0`: `187`b (`24` B) 0-vel / `235`b (`30` B) 1-vel / `283`b (`36` B) 2-vel; `hf=1`: `83..288`b (`11..36` B) |
+| `0x06` | `0x0062e548` / `0x0062e570` | `0x006225e0` (`0`, `0`b) | `3`: `[definition_index (32b), integer_small (8b), integer_medium (16b)]` | `hf==0` only (`param_2 == 0`, `FUN_004b15f0`) | `75`b (`10` B) | `75`b (`10` B) |
+| `0x07` | `0x00623d88` / `0x00623db0` | `0x006225e0` (`0`, `0`b) | `4`: `[integer_small (8b), integer_large (32b), player_index (5b), integer_large (32b)]` | `hf==0` only (`param_2 == 0`, `FUN_0047a400`) | `96`b (`12` B) | `96`b (`12` B) |
+| `0x08` | `0x00623e00` / `0x00623e28` | `0x006225e0` (`0`, `0`b) | `12`: `[player_index (5b), object_index (9b), integer_large (32b), object_index (9b), integer_medium (16b), object_index × 4 (36b), integer_medium × 3 (48b)]` | `hf==0` only (`param_2 == 0`, `FUN_0047a7b0`) | `174`b (`22` B) | `174`b (`22` B) |
+| `0x09` | `0x00636278` / `0x006362a0` | `0x006225e0` (`0`, `0`b) | `2`: `[object_index (9b), boolean (1b)]` | `hf==0` only (`param_2 == 0`, `FUN_0056fb00`) | `29`b (`4` B) | `29`b (`4` B) |
+| `0x0a` | `0x00623ef8` / `0x00623f20` | `0x006225e0` (`0`, `0`b) | `6`: `[player_index (5b), integer_large (32b), object_index (9b), integer_medium (16b), integer_medium (16b), object_index (9b)]` | `hf==0` only (`param_2 == 0`, `FUN_0047ba50`) | `106`b (`14` B) | `106`b (`14` B) |
+| `0x0b` | `0x00622878` / `0x006228a0` | `0x006225e0` (`0`, `0`b) | `6`: `[integer_large (32b), object_index (9b), damage_data_flags (8b), vector3d (96b), real (32b), real (32b)]` | `hf==0` only (`param_2 == 0`, `FUN_00457440`) | `228`b (`29` B) | `228`b (`29` B) |
+| `0x0c` | `0x006362d0` / `0x006362f8` | `0x006225e0` (`0`, `0`b) | `12`: `[object_index (9b), boolean × 7 (7b), integer_medium (16b), real (32b), vector2d (64b), integer_large (32b)]` | `hf==0` only (`param_2 == 0`, `FUN_0056a150`) | `179`b (`23` B) | `179`b (`23` B) |
+| `0x0d` | `0x00633908` / `0x00633930` | `0x006338dc` `H_0D` (`1`, `6`b) | `9`: `[update_tick_count (5b), control_flags (10b), real (32b), real (32b), digital_throttle (4b), fixed_width_1bit (1b), fixed_width_weapon_index (3b), fixed_width_grenade_index (2b), integer_medium (16b)]` | `hf==0` → `param_2 == 0`; `hf==1` → `param_2 = conn+0x1c` (`FUN_004e36f0`; all 9 body codecs are fixed-width once selected by 9b mask) | `hf=0`: `130`b (`17` B); `hf=1`: `34..139`b (`5..18` B) | `hf=0`: `130`b (`17` B); `hf=1`: `34..139`b (`5..18` B) |
+| `0x10` | `0x00623c30` / `0x00623c58` | `0x006225e0` (`0`, `0`b) | `2`: `[slayer_score_array (+0x40: team scores, 16×u32), slayer_score_array (+0x00: player scores, 16×u32)]` | `hf==0` → `param_2 == 0`; `hf==1` → `param_2 = 0x0064c308` (`0x004726d0`; each present Kind 8 array prefixes a 16b element mask) | `hf=0`: `1043`b (`131` B); `hf=1`: `21..1077`b (`3..135` B) | `hf=0`: `1043`b (`131` B); `hf=1`: `21..1077`b (`3..135` B) |
+| `0x15` | `0x00623108` / `0x00623130` | `0x006230dc` `H_PSTAT` (`1`, `5`b) | `17`: `[integer_medium × 14 (224b), integer_large (32b), boolean (1b), real (32b)]` | `hf==0` → `param_2 == 0`; `hf==1` → `param_2 = &DAT_0064bac0[slot*0x30]` (`FUN_00469840`) | `hf=0`: `313`b (`40` B); `hf=1`: `41..330`b (`6..42` B) | `hf=0`: `313`b (`40` B); `hf=1`: `41..330`b (`6..42` B) |
+| `0x1b` | `0x006363c8` / `0x006363f0` | `0x006225e0` (`0`, `0`b) | `3`: `[object_index (9b), object_index (9b), boolean (1b)]` | `hf==0` only (`param_2 == 0`, `FUN_005714b0`) | `38`b (`5` B) | `38`b (`5` B) |
+| `0x1c` | `0x00636150` / `0x00636178` | `0x006225e0` (`0`, `0`b) | `15`: `[definition_index (32b), object_index (9b), integer_medium (16b), player_index (5b), object_index × 5 (45b: parent + 4 weap), integer_small (8b), point3d (96b), fixed_width_normal_8bit × 2, translational_velocity, angular_velocity]` | `hf==0` only (`param_2 == 0`, `FUN_00575810`) | `312`b (`39` B) 0-vel / `405`b (`51` B) 1-vel / `498`b (`63` B) 2-vel | `264`b (`33` B) 0-vel / `312`b (`39` B) 1-vel / `360`b (`45` B) 2-vel |
+| `0x1d` | `0x00636588` / `0x006365b0` | `0x006225e0` (`0`, `0`b) | `17`: `[definition_index, object_index, integer_medium, player_index, object_index, fixed_width_normal_8bit × 2, object_change_colors (384b), boolean, fixed_width_6bits, integer_small, point3d (96b), translational_velocity, grenade_counts, fixed_width_3bits, fixed_width_6bits, boolean]` | `hf==0` only (`param_2 == 0`, `FUN_0055e5d0`) | `660`b (`83` B) vel=0 / `753`b (`95` B) vel!=0 | `612`b (`77` B) vel=0 / `660`b (`83` B) vel!=0 |
+| `0x1e` | `0x006315f0` / `0x00631618` | `0x006225e0` (`0`, `0`b) | `11`: `[definition_index, object_index, integer_medium, player_index, object_index, fixed_width_normal_8bit × 2, angular_velocity, integer_small, locality_reference_position, translational_velocity]` | `hf==0` only (`param_2 == 0`, `FUN_004c4060`) | `273`b (`35` B) 0-vel / `366`b (`46` B) 1-vel / `459`b (`58` B) 2-vel | `207`b (`26` B) 0-vel / `255`b (`32` B) 1-vel / `303`b (`38` B) 2-vel |
+| `0x1f` | `0x006312a8` / `0x006312d0` | `0x006225e0` (`0`, `0`b) | `12`: `[definition_index, object_index, integer_medium, player_index, object_index, integer_large, fixed_width_normal_8bit × 2, integer_small, point3d, translational_velocity, angular_velocity]` | `hf==0` only (`param_2 == 0`, `FUN_004bf210`) | `308`b (`39` B) 0-vel / `401`b (`51` B) 1-vel / `494`b (`62` B) 2-vel | `260`b (`33` B) 0-vel / `308`b (`39` B) 1-vel / `356`b (`45` B) 2-vel |
+| `0x20` | `0x00631980` / `0x006319a8` | `0x006225e0` (`0`, `0`b) | `16`: `[definition_index, object_index, integer_medium, player_index, object_index, integer_large, fixed_width_normal_8bit × 2, integer_small, point3d, translational_velocity, integer_medium × 2, fixed_width_6bits, integer_medium × 2]` | `hf==0` only (`param_2 == 0`, `FUN_004c8fd0`) | `377`b (`48` B) vel=0 / `470`b (`59` B) vel!=0 | `329`b (`42` B) vel=0 / `377`b (`48` B) vel!=0 |
+| `0x23` | `0x00635000` / `0x00635028` | `0x006225e0` (`0`, `0`b) | `3`: `[local_player_update_sequence_number (5b), update_id (6b), point3d (96b)]` | **`hf==0` only** (`param_2 == 0`, `FUN_004e8ca0` rejects `hf==1` via `FUN_004eff80`) | `126`b (`16` B) | `126`b (`16` B) |
+| `0x24` | `0x00635068` / `0x00635090` | `0x006225e0` (`0`, `0`b) | `8`: `[local_player_update_sequence_number (5b), update_id (6b), object_index (9b), locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2]` | `hf==0` only (`param_2 == 0`, `FUN_004e8da0`) | `214`b (`27` B) 0-vel / `307`b (`39` B) 1-vel / `400`b (`50` B) 2-vel | `148`b (`19` B) 0-vel / `196`b (`25` B) 1-vel / `244`b (`31` B) 2-vel |
+| `0x26` | `0x00635210` / `0x00635238` | `0x00635120` `H_ACT` (`3`, **`12`b**) | `7` (per element, `N = 1..16` after `4`b `N-1`): `[update_tick_count (5b), control_flags (10b), fixed_width_normal_8bit, digital_throttle (4b), fixed_width_1bit (1b), fixed_width_weapon_index (3b), fixed_width_grenade_index (2b)]` (`65`b LAN / `41`b public body) | `hf==0` → `param_2 == 0`; `hf==1` → `param_2 = player+0xf0` (`FUN_004e9030`) | `hf=0`: `23 + 77×N` bits (`N=1`: **`100`b / `13` B**); `hf=1` (`N=1`): `42..107`b (`6..14` B) | `hf=0`: `23 + 53×N` bits (`N=1`: **`76`b / `10` B**); `hf=1` (`N=1`): `42..83`b (`6..11` B) |
+| `0x36` | `0x00634e68` / `0x00634e90` | `0x006225e0` (`0`, `0`b) | `1`: `[motd_text (8b len + 8×len ASCII, len 0..255)]` | `hf==0` only (`param_2 == 0`, `FUN_004e8a60`) | `27 + 8×len` bits (`4..259` B) | `27 + 8×len` bits (`4..259` B) |
 
 ### 5.3 World Object Creation & Updates (`0x00`–`0x05`, `0x1b`–`0x20`, `0x2b`–`0x33`)
 
@@ -753,10 +808,10 @@ Numeric rejection codes are **not** placed inside GT2 close packets. Instead, th
 - **`0x02` (`H_OBJ`):** `[point3d, translational_velocity, angular_velocity]`
 - **`0x03` (`H_OBJ`):** `[point3d, translational_velocity, integer_medium, integer_medium, fixed_width_6bits]`
 - **`0x04` (`H_UNIT`, `haloce.exe` `FUN_0055eab0`, descriptor `0x00636498`, `H_UNIT` at `0x00636430`):** `[object_index (9b), integer_small (8b, baseline_id), integer_small (8b, seq), boolean (1b, update_baseline), boolean (1b, apply_shield)] + [grenade_counts (6b -> unit+0x31e), fixed_width_3bits (health -> unit+0xe0, 0x7 = 100%), fixed_width_6bits (shield -> unit+0xe4 = val * 3.0 only when apply_shield == true, 0x15 = 100%), boolean (recharge_active -> unit+0x104)]`
-- **`0x05` (`H_VEH`, `haloce.exe` descriptor `0x006360b8` at table `0x005fba40+0x14`, `H_VEH` field list `0x00636050` = 5 fields / 58b, `baseline=NULL`):** `[boolean, locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2]`. In PC LAN mode (`DAT_00636a08 == 0`), total framed length is **253 bits (32 bytes)** stationary (`19b` frame/hdr + `58b` `H_VEH` + `1b` + `93b` + `1b` + `1b` + `80b`), **346 bits (44 bytes)** with one velocity non-zero, or **439 bits (55 bytes)** with both velocities non-zero. (In `DAT_00636a08 == 1` public mode with 16b `normal8`, 75b `locality`, and 49b velocities: `187b/24B`, `235b/30B`, `283b/36B`.) Dispatched via `FUN_004decc0` -> `FUN_004efe20` -> `FUN_004f0980` -> `FUN_004f0ba0` -> `FUN_004dd760` `case 5` -> `FUN_004f7f90` -> `FUN_004f7f30`.
-- **`0x1b` (Active Weapon):** `[object_index (unit), object_index (weapon), boolean]`
-- **`0x1c` (Vehicle / Unit-with-Weapons Create, `FUN_00575810`, descriptor `0x00636150`):** `[definition_index (32b), object_index (9b), integer_medium (16b), player_index (5b), object_index (9b, parent), object_index × 4 (36b, weapon slots -> unit+0x2f8), integer_small (8b), point3d (96b), fixed_width_normal_8bit × 2 (40b PC / 16b public each), translational_velocity (1b zero / 94b PC / 49b public), angular_velocity (1b zero / 94b PC / 49b public)]` — Verified in `haloce.exe`: initializes `vehi+0x525..0x564`, `vehi+0x475 = 1`, `vehi+0x68..0x94`, and 4 weapon slots at `unit+0x2f8`. In PC LAN mode (`DAT_00636a08 == 0`), total wire length is **312 bits (39 bytes)** stationary (`19b` frame/hdr + `293b` body) or **498 bits (63 bytes)** with non-zero linear and angular velocities. Use `0x1c` (NOT `0x1e`) for spawning vehicles.
-- **`0x1d` (Unit/Biped Create, `FUN_0055e5d0` / `0x00636588`):** `[definition_index, object_index, integer_medium, player_index, object_index (parent), fixed_width_normal_8bit (forward, 40b PC / 16b legacy), fixed_width_normal_8bit (up, 40b PC / 16b legacy, orthogonal — 80b PC total placing point3d at +550b from definition_index), object_change_colors, boolean, fixed_width_6bits, integer_small, point3d (96b raw IEEE-754 float32), translational_velocity (1b zero / 49b), grenade_counts, fixed_width_3bits (health: 0x7 = 100%), fixed_width_6bits (shield: val/63 * 3.0, 0x15 = 100%, 0x3f = 300% overshield), boolean]`
+- **`0x05` (`H_VEH`, `[Verified: haloce.exe:0x006360b8, haloceded.exe:0x005aba90]` at table `0x005fba40+0x14`, `H_VEH` field list `0x00636050` = 5 fields / 58b, handler `0x00575de0`):** `[boolean, locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2]`. When `header_flag == 0`, unpacks with `param_2 == 0` (`FUN_004efea0`); when `header_flag == 1`, unpacks with `param_2 = vehi + 0x528` (`FUN_004eff10` @ `0x00575e83`, so `locality` prefixes 1b `is_absolute` and velocities omit the 1b zero-preset flag). In PC LAN mode (`DAT_00636a08 == 0`, `hf = 0`), total framed length is **253 bits (32 bytes)** stationary (`19b` frame/hdr + `58b` `H_VEH` + `1b` + `93b` + `1b` + `1b` + `80b`), **346 bits (44 bytes)** with one velocity non-zero, or **439 bits (55 bytes)** with both velocities non-zero. (In `DAT_00636a08 == 1` public mode with `hf = 0`: `187b/24B`, `235b/30B`, `283b/36B`.) Dispatched via `FUN_004decc0` → `FUN_004efe20` → `FUN_004f0980` → `FUN_004f0ba0` → `FUN_004dd760` `case 5` → `FUN_004f7f90` → `FUN_004f7f30` → `0x00575de0`.
+- **`0x1b` (Active Weapon, `[Verified: haloce.exe:0x006363c8]`):** `[object_index (unit), object_index (weapon), boolean]`
+- **`0x1c` (Vehicle / Unit-with-Weapons Create, `FUN_00575810`, `[Verified: haloce.exe:0x00636150, haloceded.exe:0x005abb28]`):** `[definition_index (32b), object_index (9b), integer_medium (16b), player_index (5b), object_index (9b, parent), object_index × 4 (36b, weapon slots -> unit+0x2f8), integer_small (8b), point3d (96b), fixed_width_normal_8bit × 2 (40b PC / 16b public each), translational_velocity (1b zero / 94b PC / 49b public), angular_velocity (1b zero / 94b PC / 49b public)]` — Verified in `haloce.exe`: initializes `vehi+0x525..0x564`, `vehi+0x475 = 1`, `vehi+0x68..0x94`, and 4 weapon slots at `unit+0x2f8`. In PC LAN mode (`DAT_00636a08 == 0`), total wire length is **312 bits (39 bytes)** stationary (`19b` frame/hdr + `293b` body), **405 bits (51 bytes)** with one velocity non-zero, or **498 bits (63 bytes)** with both velocities non-zero (in `DAT_00636a08 == 1` public mode: `264b/33B`, `312b/39B`, `360b/45B`). Use `0x1c` (NOT `0x1e`) for spawning vehicles.
+- **`0x1d` (Unit/Biped Create, `FUN_0055e5d0`, `[Verified: haloce.exe:0x00636588, haloceded.exe:0x005abf60]`):** `[definition_index, object_index, integer_medium, player_index, object_index (parent), fixed_width_normal_8bit (forward, 40b PC / 16b public), fixed_width_normal_8bit (up, 40b PC / 16b public, orthogonal — 80b PC total placing point3d at +550b from definition_index), object_change_colors (384b), boolean, fixed_width_6bits, integer_small, point3d (96b raw IEEE-754 float32), translational_velocity (1b zero / 94b PC / 49b public), grenade_counts, fixed_width_3bits (health: 0x7 = 100%), fixed_width_6bits (shield: (val/63.0) * 3.0, 0x15 = 100%, 0x3f = 300% overshield), boolean]` — Framed length is `660b/83B` (`753b/95B` moving) when `DAT_00636a08 == 0`, or `612b/77B` (`660b/83B` moving) when `DAT_00636a08 == 1`.
 - **`0x1e` (Projectile / Grenade Create, `proj` vtable `+0x64` = `FUN_004c3ed0`, handler `FUN_004c4060`, descriptor `0x006315f0`):** `[definition_index, object_index, integer_medium, player_index, object_index, fixed_width_normal_8bit × 2 (40b PC / 16b legacy each), angular_velocity, integer_small, locality_reference_position, translational_velocity]` — Verified in `haloce.exe`: `proj` objects (`size = 0x2b0`, including thrown frag and plasma grenades) serialize via `FUN_004f0250(..., 0x1e, ...)` and write network state to `proj + 0x279..0x290`.
 - **`0x1f` (Item/Equipment Create, `FUN_004bf210`, descriptor `0x006312a8`):** `[definition_index, object_index, integer_medium, player_index, object_index, integer_large, fixed_width_normal_8bit × 2 (40b PC / 16b legacy each), integer_small, point3d, translational_velocity, angular_velocity]` — Writes item network state to `obj + 0x244..0x268` (`eqip` size `0x294`). Do **not** send `0x1f` for `'proj'` datums; use `0x1e` instead.
 - **`0x20` (Weapon Create, `haloce.exe` `FUN_004c8fd0`, descriptor `0x00631980`):** `[definition_index, object_index, integer_medium, player_index, object_index, integer_large, fixed_width_normal_8bit × 2 (40b PC / 16b legacy each), integer_small, point3d, translational_velocity, rounds_unloaded (integer_medium -> weap+0x2b6, primary spare/reserve), secondary_rounds_unloaded (integer_medium -> weap+0x2c2), age (fixed_width_6bits -> weap+0x240, battery/age), rounds_loaded (integer_medium -> weap+0x2b8, primary magazine), secondary_rounds_loaded (integer_medium -> weap+0x2c4)]` — Note the counter-intuitive order: `rounds_unloaded` (`+0x2b6`) precedes `rounds_loaded` (`+0x2b8`); `0x03` (`FUN_004c9430`) updates `+0x2b6`, `+0x2c2`, and `+0x240` (skipping mag counts while `mag.state == 1` reloading).
@@ -787,16 +842,16 @@ Numeric rejection codes are **not** placed inside GT2 close packets. Instead, th
   - `[7]` `network_game_players` (Kind 8 array, 16 × `network_player`: `[name (4-bit len + UTF-16LE, max 12), integer_medium × 2, integer_small × 4 (machine_index, controller_index, team, player_list_index)]`)
   - `[8..10]` `integer_large × 3`
 - **`0x22` (Protocol Params):** `[integer_small, parameters_protocol_array]`
-- **`0x23` (Local Player Position, `FUN_004e8ca0` / `FUN_004ea2c0` / `FUN_004ea260` / `FUN_004ea900`):** `[local_player_update_sequence_number (5b), update_id (6b), point3d (96b abs; 3b mask + axes when hf=1)]`. The 5-bit `local_player_update_sequence_number` uses a mod-32 half-range sliding window (`delta` in `1..15` accepted, duplicates/out-of-window discarded). There is **no position-error threshold**: once accepted, `FUN_004ea900` unconditionally looks up `starting_update` for `update_id`, overwrites the local biped position with the server's `0x23` position, and replays all unacknowledged inputs forward (`FUN_00565a70` + `FUN_0055c560`).
+- **`0x23` (Local Player Position, `[Verified: haloce.exe:0x00635000, 0x004e8ca0]` / `FUN_004ea2c0` / `FUN_004ea260` / `FUN_004ea900`):** `[local_player_update_sequence_number (5b), update_id (6b), point3d (96b abs)]`. **Requires `header_flag == 0` (`126`b / `16`B framed):** `FUN_004e8ca0` checks `*(int *)*in_EAX == 0` (`hf == 0`) and discards any `hf == 1` delta `0x23` via `FUN_004eff80()`. The 5-bit `local_player_update_sequence_number` uses a mod-32 half-range sliding window (`delta` in `1..15` accepted, duplicates/out-of-window discarded). There is **no position-error threshold**: once accepted, `FUN_004ea900` unconditionally looks up `starting_update` for `update_id`, overwrites the local biped position with the server's `0x23` position, and replays all unacknowledged inputs forward (`FUN_00565a70` + `FUN_0055c560`).
   - **Server cadence & `update_id` (verified in `captures/halo_move.pcap`):** `haloceded.exe` sends `0x23` unconditionally once every **15 ticks (`500 ms` = 2 Hz)** while on foot, NOT on every `0x0d`, and **suppresses `0x23` while the player is seated in a vehicle** (where `0x24` owns `local_player_update_sequence_number`). Every captured `0x23` (38/38) carries `update_id = N - 1` (one tick behind the most recent `0x0d` `update_id = N`) and the authoritative position from tick `N - 1`.
   - **Ground movement integration (`FUN_00560490` / `FUN_00562490`, verified in `captures/halo_move.pcap`):** Horizontal velocity ramps toward desired velocity by `0.32 / 30` wu/tick (`GROUND_ACCEL_PER_TICK`), with max forward speed `0.075` wu/tick (`2.25` wu/s) and back/strafe speed `2.0 / 30` wu/tick (`2.0` wu/s), matching `haloceded.exe` (`0.44867` vs `0.44838` over 9 ticks, `0.075` steady-state).
 - **`0x24` (Local Vehicle Physics, `FUN_004e8da0` -> `FUN_004efea0` -> `FUN_004f0ae0` -> `FUN_004ea900`, descriptor `0x00635068`, `param_2 == 0` no baseline):** `[local_player_update_sequence_number (5b), update_id (6b), object_index (9b), locality_reference_position (93b abs when DAT_00636a08==0 / 75b when ==1), translational_velocity (1b zero / 94b when DAT_00636a08==0 / 49b when ==1), angular_velocity (1b zero / 94b when DAT_00636a08==0 / 49b when ==1), fixed_width_normal_8bit × 2 (40b each when DAT_00636a08==0 / 16b each when ==1)]` — Both `translational_velocity` (config `0x00630b40`, `[-100, +100]`) and `angular_velocity` (config `0x00630ec8`, `[-8, +8]`) unpack via `FUN_004ef1a0` -> `FUN_004d2d50` -> `FUN_004eec80` with `preset_count == 1` (`0,0,0`). In standard PC LAN mode (`DAT_00636a08 == 0`, negotiated by `0x04` `payload[8] = 0`), total framed length is **214 bits (27 bytes)** stationary (`19b` frame/hdr + `20b` + `93b` + `1b` + `1b` + `40b` + `40b`, leaving `2 <= 7` padding bits), **307 bits (39 bytes)** when one velocity is non-zero (`5 <= 7` padding bits), or **400 bits (50 bytes)** when both velocities are non-zero (`0` padding bits). (In `DAT_00636a08 == 1` public mode with `0x04` `payload[8] = 1`, total framed length is `148b/19B`, `196b/25B`, or `244b/31B`.)
-- **`0x25` / `0x26` (`H_ACT`, `0x26` has `max_count = 16`):** `[update_tick_count, control_flags, fixed_width_normal_8bit (40b PC / 16b legacy), digital_throttle, fixed_width_1bit, fixed_width_weapon_index, fixed_width_grenade_index]`
-  - **Client movement gate (`haloce.exe`):** `FUN_00476c30()` (normal-tick local player movement → `FUN_00566eb0()`) is gated behind `FUN_00475c90()`, which returns `0` while `DAT_00692ea0` remains `-1`. Only the `0x26` handler (`FUN_004dd160`) calls `FUN_00476070()` to advance `DAT_00692ea0` to `update_id`. Sending `element_count = 0` is sufficient for a single local player's movement because `FUN_004dd160` zero-pads any missing slots up to `*(short *)(param_1 + 0xcf4)` before calling `FUN_00476070()`. During live play, `0x26` is sent unreliable at 30 Hz (`33.3 ms`) after an initial reliable `0x26` (`hf = 0`).
-- **`0x27` (`H_RPOS`):** `[locality_reference_position]`
-- **`0x28` (`H_RPOS`):** `[object_index, locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2 (40b PC / 16b legacy each)]`
-- **`0x29` (`H_RP`):** Same 7 leading action fields as `0x25` + `[locality_reference_position]`
-- **`0x2a` (`H_RP`):** Same 7 leading action fields as `0x25` + `[object_index (vehicle), locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2 (40b PC / 16b legacy each)]`
+- **`0x25` / `0x26` (`H_ACT` = **12 bits** `[player_index (5b), update_id (6b), remote_player_action_update_baseline_id (1b)]`; `0x26` has `max_count = 16`, `[Verified: haloce.exe:0x00635120, 0x00635210, haloceded.exe:0x005aaaf8, 0x005aabe8]`):** `[update_tick_count (5b), control_flags (10b), fixed_width_normal_8bit (40b PC / 16b public), digital_throttle (4b), fixed_width_1bit (1b), fixed_width_weapon_index (3b), fixed_width_grenade_index (2b)]` (`65`b PC / `41`b public body per element). Note that after the `12`b outer frame prefix + `7`b base header + `4`b `(element_count - 1)` + `12`b `H_ACT` (`5`b `player_index` + `6`b `update_id` + `1`b `baseline_id`), `update_tick_count` naturally begins at **bit `35` (`byte[4] >> 3`)** with **zero padding bits** (`12 + 7 + 4 + 12 = 35`; `N = 1` full sync is `35 + 65 = 100` bits = `13` bytes in PC mode, or `35 + 41 = 76` bits = `10` bytes in public mode).
+  - **Client movement gate (`haloce.exe`):** `FUN_00476c30()` (normal-tick local player movement → `FUN_00566eb0()`) is gated behind `FUN_00475c90()`, which returns `0` while `DAT_00692ea0` remains `-1`. Only the `0x26` handler (`FUN_004dd160`) calls `FUN_00476070()` to advance `DAT_00692ea0` to `update_id`. Note `element_count` on the wire is encoded as `N - 1` (`0` = 1 element); `FUN_004dd160` zero-pads any remaining slots up to `*(short *)(param_1 + 0xcf4)` before calling `FUN_00476070()`. During live play, `0x26` is sent unreliable at 30 Hz (`33.3 ms`) after an initial reliable `0x26` (`hf = 0`).
+- **`0x27` (`H_RPOS` = **14 bits** `[player_index (5b), update_id (6b), remote_player_update_sequence_number (3b)]`, `[Verified: haloce.exe:0x006352b8, 0x00635300]`):** `[locality_reference_position]`
+- **`0x28` (`H_RPOS` = **14 bits**, `[Verified: haloce.exe:0x00635348, haloceded.exe:0x005aad20]`):** `[object_index, locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2 (40b PC / 16b public each)]`
+- **`0x29` (`H_RP` = **15 bits** `[player_index (5b), update_id (6b), remote_player_action_update_baseline_id (1b), remote_player_update_sequence_number (3b)]`, `[Verified: haloce.exe:0x006353e0, 0x00635438, haloceded.exe:0x005aadb8, 0x005aae10]`):** Same 7 leading action fields as `0x25` + `[locality_reference_position]` (`hf=0` framed: `192`b / `24`B in PC mode, `150`b / `19`B in public mode).
+- **`0x2a` (`H_RP` = **15 bits**, `[Verified: haloce.exe:0x006354f0, haloceded.exe:0x005aaec8]`):** Same 7 leading action fields as `0x25` + `[object_index (vehicle), locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2 (40b PC / 16b public each)]` (`hf=0` stationary framed: `283`b / `36`B in PC mode, `193`b / `25`B in public mode).
 
 ### 5.5 Combat, Killfeed & HUD Events (`0x06`, `0x0b`, `0x0c`, `0x0e`, `0x18`)
 
@@ -839,7 +894,7 @@ Gametype overrides: **Race** uses `0x16` (lap/flag progress), `0x20`–`0x25` (l
 ### 5.6 Chat (`0x0f`), Scoreboards (`0x10`–`0x15`), Ping (`0x34`–`0x35`), MOTD (`0x36`) & RCON (`0x37`–`0x38`)
 
 - **`0x0f` (HUD / Chat Text):** `[channel (8b), sender_player_index (8b, 0xff=server), hud_chat_message_ptr (UTF-16LE)]`. `header_flag` must be `0`. Channel values: `0` = All (broadcast), `1` = Team, `2` = Vehicle, `3` = Server chat (`"%S"`), `4` = System / HUD notification.
-- **`0x10` (Slayer Scoreboard):** `[slayer_score_array (16 × u32), slayer_score_array (16 × u32)]`
+- **`0x10` (Slayer Scoreboard, `[Verified: haloce.exe:0x00623c30, haloceded.exe:0x005995f0]`):** `[slayer_score_array (+0x40: team scores, 16 × u32), slayer_score_array (+0x00: player scores, 16 × u32)]` — Note wire order: field `0` (`offset +0x40`) is **team scores** and field `1` (`offset +0x00`) is **player scores** (`FUN_004725f0` / `0x004726d0`).
 - **`0x11` (CTF Scoreboard, `H_CTF`):** `[ctf_score_array (2 × u32), integer_small (8b)]`
 - **`0x12` (Oddball Scoreboard):** `[oddball_score_array (16 × u32) × 3]`
 - **`0x13` (King of the Hill Scoreboard):** `[king_score_array (16 × u32), integer_large (32b)]`
