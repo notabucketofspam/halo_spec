@@ -988,6 +988,68 @@ Numeric rejection codes are **not** placed inside GT2 close packets. Instead, th
 - **`0x29` (`H_RP` = **15 bits** `[player_index (5b), update_id (6b), remote_player_action_update_baseline_id (1b), remote_player_update_sequence_number (3b)]`, `[Verified: haloce.exe:0x006353e0, 0x00635438, haloceded.exe:0x005aadb8, 0x005aae10]`):** Same 7 leading action fields as `0x25` + `[locality_reference_position]` (`hf=0` framed: `192`b / `24`B in PC mode, `150`b / `19`B in public mode).
 - **`0x2a` (`H_RP` = **15 bits**, `[Verified: haloce.exe:0x006354f0, haloceded.exe:0x005aaec8]`):** Same 7 leading action fields as `0x25` + `[object_index (vehicle), locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2 (40b PC / 16b public each)]` (`hf=0` stationary framed: `283`b / `36`B in PC mode, `193`b / `25`B in public mode).
 
+#### Client-Prediction Parity (Biped `0x23`, Vehicle `0x24`, Shield `0x04`)
+
+All simulation ticks run at **30 Hz** (`dt = 1/30 = 0.033333335 s`), with world gravity **`g = 0.0035651773 wu/tick²`** (`0x3b69a5c8` at `haloce.exe:0x00637be4`).
+
+1. **Biped Movement, Jump & Crouch (`0x23` Rewind Parity, `[Verified: haloce.exe:0x0055c560, 0x0055d7a0, 0x00560490, 0x005621b0, 0x00562490, 0x00637be4]`):**
+   - **Input Conditioning (`0x0055c560`):** `0x0d` throttle `(tx, ty)` at `unit+0x278..0x27c` is zeroed if `tx² + ty² < 0.010000001` (`|t| < 0.1`). Facing `(fx, fy)` is the XY-normalized `unit+0x224..0x22c` (`cos yaw, sin yaw`).
+   - **Tag Sources (`matg.player_information` at `[DAT_006e2260+0x174]` & `bipd`):**
+     - `matg.pi+0x2c` (`walking_speed`), `+0x34` (`run_forward`), `+0x38` (`run_backward`), `+0x3c` (`run_sideways`), `+0x40` (`run_acceleration`), `+0x44` (`sneak_forward`), `+0x48` (`sneak_backward`), `+0x4c` (`sneak_sideways`), `+0x50` (`sneak_acceleration`), `+0x54` (`airborne_acceleration`), `+0x80` (`stun_movement_penalty`), `+0x84` (`stun_jumping_penalty`).
+     - **Multiplayer Overrides (`0x00560490`):** When multiplayer (`[DAT_0068c83c+9] != 0`) or `bipd.flags (+0x2f4) & 0x1000`, overrides `matg.pi+0x2c = 0.512`, `run_forward (+0x34) = 2.25`, `run_backward (+0x38) = 2.0`, `run_sideways (+0x3c) = 2.0`, and `run_acceleration (+0x40) = 0.32` (`0x3ea3d70a`).
+     - Speed scalar `s = (1.0 - matg.pi+0x80 * unit+0x424 [stun]) * player+0x6c [speed_mult]`. Let `c = biped+0x50c` (`crouching` in `[0, 1]`).
+   - **Desired Velocity & Accel per Tick (`0x00560490`):**
+     - `v_fwd_max = lerp(run_forward, sneak_forward, c)` if `tx > 0`, else `lerp(run_backward, sneak_backward, c)`.
+     - `v_side_max = lerp(run_sideways, sneak_sideways, c)`.
+     - `v_des_local = (s * tx * v_fwd_max * dt, s * ty * v_side_max * dt)` (`wu/tick`).
+     - `a_ground = lerp(run_acceleration, sneak_acceleration, c) * dt` (`0.32 / 30 = 0.01066667 wu/tick²` standing in MP).
+     - `a_air = airborne_acceleration * dt`.
+   - **Grounded Integration (`(biped+0x4cc & 1) == 0`, `0x00562490`):**
+     - Horizontal desired velocity `(v_des_fwd * fx - v_des_side * fy, v_des_fwd * fy + v_des_side * fx)` is projected onto ground plane `n = (nx, ny, nz)` (`vz = -(vx*nx + vy*ny)/nz` when `nz > 0.0001`), re-normalized to `|v_des|` (scaled by slope multipliers `bipd+0x364`, `+0x370`, `+0x4d0..0x4e0` on inclines).
+     - `dv = clamp_len(v_des - v_cur, a_ground)` (deceleration/friction when `t == 0` uses the exact same `a_ground` clamp toward `0`).
+     - `v_new = v_cur + dv - 0.0078125 * n` (`-1/128` ground-stickiness bias along surface normal).
+   - **Airborne Integration (`(biped+0x4cc & 1) != 0`, `0x00562490`):**
+     - `dv_xy = clamp_len(v_des_world_xy - v_cur_xy, a_air)`.
+     - `v_new = (v_cur.x + dv_xy.x, v_cur.y + dv_xy.y, v_cur.z - g)`.
+   - **Jump Impulse (`0x005621b0`):**
+     - Requires grounded (`(biped+0x4cc & 1) == 0`) and not on ladder (`*(int16 *)(biped+0x508) != 1`).
+     - `v_jump = bipd+0x3b4 [jump_velocity, wu/tick] * (1.0 - matg.pi+0x84 * unit+0x424 [stun])` (`* 4.0` if `DAT_008160e4` super-jump).
+     - If `dot(vel, up) < v_jump`: `vel += (v_jump - dot(vel, up)) * up`. Sets `biped+0x4cc |= 1`, clears `biped+0x4d8 = -1`.
+   - **Crouch Transition & Pill Geometry (`0x00560490`, `0x0055d7a0`, `0x00562490`):**
+     - Each tick, `c = biped+0x50c` steps by `+bipd+0x4cc` (when `unit+0x2a7 == 3`, crouching) or `-bipd+0x4cc` (otherwise), clamped to `[0, 1]`.
+     - Collision pill (`0x0055d7a0`): `radius = bipd+0x42c`, `cyl_height = lerp(bipd+0x424 [standing_height], bipd+0x428 [crouching_height], c) - 2 * radius`.
+     - **Airborne crouch-jump foot lift (`0x00560490`, `0x00562490`):** When airborne and `|dc| > 0.01`, adds `dz_crouch = (bipd+0x424 - bipd+0x428) * dc` to `v_new.z` during the sweep (`FUN_0050a8c0`) and subtracts it back afterward, lifting the feet while keeping the head fixed.
+
+2. **Vehicle Drive / Hover / Flight (`0x24` Rewind Parity, `[Verified: haloce.exe:0x005745f0, 0x0050ed70, 0x0050ec80, 0x0050ec00, 0x00576250, 0x005763c0, 0x00576bc0, 0x005775d0, 0x00577650, 0x00577b50, 0x0050b5d0]`):**
+   - **Common Control Smoothing (`0x005745f0`, `0x0050ed70`, `0x0050ec80`, `0x0050ec00`):**
+     - `vehi` speed bounds at `+0x2f8..0x304` (`max_fwd`, `max_rev`, `accel`, `decel`, all in `wu/tick` and `wu/tick²`) and slide bounds at `+0x330..0x33c`. Driver yaw error `yaw_err = atan2(dot(up × forward, aim), dot(forward, aim))`.
+     - Handbrake (`vehi+0x4cc & 8`): active when `control_flags & 0x02`, or when `vehi.flags (+0x2f0) & 0x10` and `throttle.x` opposes `vehi+0x4d4`.
+     - `throttle` (`vehi+0x4d4`) ramps toward `0.0` (if handbrake) or `unit+0x278` (`throttle.x`) via `0x0050ed70`/`0x0050ec80` by `accel` (`+0x300`) when accelerating and `decel` (`+0x304`) when braking/reversing across zero, clamped to `[-max_rev, +max_fwd]`. `slide` (`vehi+0x4d8`) ramps identically toward `unit+0x27c` via `+0x330..0x33c`.
+     - `steering` (`vehi+0x4dc`): for `human_tank` (`type == 0`), ramps toward `0` (if `vehi+0x4d4 == 0`) or `clamp(yaw_err * 2/π, -1, 1) * max_fwd` at `2×` accel/decel; for all other types, ramps toward `clamp((throttle < 0 ? -yaw_err : yaw_err), vehi+0x30c [max_right_turn] * π/180, vehi+0x308 [max_left_turn] * π/180)` by `vehi+0x314 [turn_rate] * (π/180) * dt` rad/tick (`0x0050ec00`).
+   - **Wheeled (`human_jeep`, `vehi+0x2f4 == 1`, `0x005763c0`) & Tracked (`human_tank`, `type == 0`, `0x00576250`) via `0x0050b5d0`:**
+     - Both drive 2 powered mass point groups (`phys+0x68 == 2`): `human_jeep` assigns `(v_drive = vehi+0x4d4, q_z(+steer/2))` to front group and `(vehi+0x4d4, q_z(-steer/2))` to rear group (4-wheel steering); `human_tank` assigns `vehi+0x4d4 - vehi+0x4dc` (left tread) and `vehi+0x4d4 + vehi+0x4dc` (right tread) with identity rotation.
+     - Per ground-contact mass point (`0x0050b5d0`): friction/drag `F_f = -f_eff * mp.mass (+0x2c) * v_tangent` where `f_eff = phys.ground_friction (+0x20) * mat.friction_scale` (for `phys.mass < 7500`). Powered contact (`pmp.flags (+0x20) & 1`) adds drive force along projected wheel forward scaled by `f_eff * mp.mass * clamp(dot(up_mp, n), 0, 1)² * slope_factor² * v_drive`.
+   - **Hover (`alien_scout`, `type == 4` Ghost, `0x00576bc0`):**
+     - `hover_frac` (`vehi+0x4ec`) ramps by `±0.1/tick` toward `(antigrav_contacts / total_powered_mps) * max(up.z, 0.4)`.
+     - Drive force (`hover_frac > 0`, `up.z > -0.2`, scaled by `power = unit+0x338`): `v_max = vehi+0x2f8 * (handbrake ? 0.8 : 1.0)`, `dv_local = clamp_len((v_max*tx, v_max*ty) - v_local_xy, a_eff)` (`a_eff = vehi+0x300`, damped by `1 - min(0.98, 0.05 * vehi+0x4d3)` when `|yaw_err| > π/4`), `F = R * dv_local * phys.mass (+0x08) * hover_frac * power`.
+     - Yaw torque: `w_des = sign(yaw_err) * sqrt(|yaw_err| * 0.0069813174)` (clamped to `0.5 * yaw_err` if `yaw_err / w_des < 2`), `dw = clamp(w_des - dot(ang_vel, up), -0.0034906587, +0.0034906587)`, `T_yaw = dw * phys.I_zz (+0x58) * hover_frac * power * up`. Handbrake adds nose-up torque `-0.005817764 * phys.I_yy (+0x54) * hover_frac * speed_frac` and lift `+0.004 * phys.mass * hover_frac * speed_frac * +Z`.
+   - **Flying (`alien_fighter`, `type == 5` Banshee, `0x005775d0`):**
+     - If `phys.radius (+0x00) > 0` (`0x00577b50`): forward thrust `f_t = (vehi+0x4d4 - dot(vel, fwd)) * phys.mass * 0.05` along `fwd`, lift `f_l = |dot(vel, fwd) / vehi+0x2f8| * g * phys.mass * 1.05` along `up`, bank angle `((vel.y*aim.x - aim.y*vel.x) * π/2) / |vehi+0x2f8|`, and PD orientation torque `T = power * (axis_angle_err * 0.13333334 - ang_vel) * (phys.radius² * phys.mass * 0.05)`.
+     - If `phys.radius (+0x00) <= 0` (`0x00577650`): velocity ramps toward `vehi+0x4d4 * fwd` via `speed_frac * vehi+0x300 / +0x304` (`F = dv * phys.mass * power`); banks around `aim` by `((aim.x*vel.y - aim.y*vel.x) / vehi+0x2f8) * vehi+0x308`; orientation torque `T = (-power * vehi+0x314 * (1/π) * axis_angle_err - ang_vel) * ((I_xx+I_yy+I_zz)/3) * power` (`phys+0x50..0x58`).
+     - **Altitude Ceiling/Floor Soft Clamp (`0x005745f0`, `type` in `{3, 5}`):** Against BSP `vehicle_floor` (`[DAT_006e225c+0x10]`) and `vehicle_ceiling` (`+0x14`): if `pos.z < floor`, `vel.z += ((floor - pos.z) * 0.015625 - vel.z * 0.0625) * power`; if `pos.z > ceiling`, `vel.z -= ((pos.z - ceiling) * 0.015625 + vel.z * 0.0625) * power`.
+
+3. **Shield Stun & Recharge Timing (`0x04` HUD Parity, `[Verified: haloce.exe:0x004f0e20, 0x004f1ef0, 0x004f3130, 0x0055e900, 0x0055eab0]`):**
+   - **Damage & Stun Trigger (`0x004f3130` @ `0x004f34b2`, `0x004f1ef0`):** When shield damage `d >= coll+0x108` (`shield_stun_minimum`) or `unit+0xe4 == 0.0`, sets `*(int16 *)(unit+0x104) = (int16)(coll+0x10c [shield_stun_time, s] * 30.0f)` (`30.0f` at `0x00612190`). On any biped shield damage `> 0`, sets `unit+0x122 = 1` (`apply_shield` flag packed & cleared by `0x04` sender `0x0055e900`).
+   - **Per-Tick Stun Countdown & Recharge (`0x004f0e20`):**
+     - **Overshield charge (`unit+0x106 & 0x0010`):** `unit+0xe4 += 1/30` (`0.033333335`) per tick up to `3.0` (`0x40400000`), then clears `0x0010`.
+     - **Overshield decay (`unit+0xe4 > 1.0`, MP `DAT_0068cd24 != 0`):** `unit+0xe4 = max(1.0, unit+0xe4 - 0.00074074074)` (`1/1350` per tick = `2.0 / 90 s`).
+     - **Normal recharge (`unit+0xe4 < 1.0`, `unit+0xdc > 0`, `(unit+0x106 & 0x14) == 0`):**
+       - If `unit+0x104 == 0`: `unit+0xe4 = min(1.0, unit+0xe4 + coll+0x1c0 [postprocessed shield_recharge_rate = 1 / (30 * coll+0x110)] * diff_scale)` (`diff_scale = 1.0` in MP via `FUN_00472a20(3)`). Sets `unit+0x106 |= 0x1000` while recharging; clears `0x1000` at `1.0`.
+       - If `unit+0x104 > 0`: decrements `unit+0x104 -= 1` **only when `unit+0x04 == 0` (server/SP) or `unit+0x04 == 3` (local predicted biped)**; client-replicated remote units (`unit+0x04 == 1`) do **not** decrement `unit+0x104` locally.
+   - **`0x04` Interaction (`0x0055e900`, `0x0055eab0`, `0x004f0e20`):**
+     - Server packs `shield_stunned = (unit+0x104 > 0)` (1-bit boolean) and flags `unit+0x10 |= 0x04000000` (`network_baseline_dirty`) whenever `(unit+0x104 > 0)` flips relative to baseline `unit+0x538` (triggering an immediate `0x04` when stun begins or ends).
+     - Client `0x0055eab0` writes `unit+0x104 = (uint16)(shield_stunned == 1)` (`1` or `0`, not the remaining tick count) and overwrites `unit+0xe4 = shield_vitality * 3.0` **only when `H_UNIT.apply_shield == 1`**. Because a local predicted biped (`unit+0x04 == 3`) decrements `unit+0x104` from `1 -> 0` on the very next tick, server-driven HUD recharge parity relies on sending `0x04` with `apply_shield = 1` + `shield_stunned = 1` on hit, and `shield_stunned = 0` when stun expires (so the client does not prematurely recharge during stun unless `unit+0x104` is refreshed or `apply_shield = 1` re-anchors `unit+0xe4`).
+
 ### 5.5 Combat, Killfeed & HUD Events (`0x06`, `0x0b`, `0x0c`, `0x0e`, `0x18`)
 
 - **`0x06` (HUD Item / Pickup Notification, Unicast, `[Verified: haloce.exe:0x0062e548, 0x0062e570, 0x004b15f0, 0x004b1740, 0x004b17f0, 0x004b1870, 0x004b1940, haloceded.exe:0x005a3ee8]`, `56`b body / `75`b = `10`B framed, `hf == 0` only):** `[definition_index (32b, +0x00: item/weapon tag datum -> slot+0x84), integer_small (8b signed int8, +0x04: message_index_offset passed in BL -> slot+0x8a), integer_medium (16b signed int16, +0x06: count accumulated into slot+0x88)]`.
