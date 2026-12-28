@@ -4,9 +4,11 @@ import {
   decodeLocalPlayerVehicleUpdate24,
   decodeUnitVehicleEnterExit09,
   decodeVehicleUpdate05,
+  decodeWeaponReload2b,
   encodeLocalPlayerVehicleUpdate24,
   encodeUnitVehicleEnterExit09,
   encodeVehicleUpdate05,
+  encodeWeaponReload2b,
 } from "../src/game/messages.js";
 import {
   CONTROL_FLAG_ACTION,
@@ -14,7 +16,10 @@ import {
   VEHICLE_TYPE_JEEP,
   WorldState,
 } from "../src/game/world.js";
-import { CONTROL_FLAG_EXCHANGE_WEAPON } from "../src/net/codecs.js";
+import {
+  CONTROL_FLAG_EXCHANGE_WEAPON,
+  CONTROL_FLAG_RELOAD,
+} from "../src/net/codecs.js";
 import { Gt2PeerSession, type Gt2State } from "../src/net/gt2.js";
 
 function makeWarthogWorld(): WorldState {
@@ -218,5 +223,61 @@ describe("Playtest Round 3 Fixes", () => {
     // Calling timeoutClose again on an already-closed peer is a no-op
     peer.timeoutClose();
     assert.equal(transitions.length, 1);
+  });
+
+  it("0x2b weapon reload event wire round-trip", () => {
+    const pkt = encodeWeaponReload2b({
+      objectIndex: 37,
+      magazineIndex: 0,
+      roundsReserve: 48,
+      roundsLoaded: 9,
+    });
+    assert.equal(pkt.length, 10, "0x2b should be 10 bytes (16b hdr + 57b payload = 73b)");
+    const dec = decodeWeaponReload2b(pkt);
+    assert.deepEqual(dec, {
+      objectIndex: 37,
+      magazineIndex: 0,
+      roundsReserve: 48,
+      roundsLoaded: 9,
+    });
+  });
+
+  it("manual reload (R / 0x0400) emits weapon_reload_started and transfers ammo on completion", () => {
+    const world = new WorldState();
+    const p = world.spawnPlayer(0, "Chief", 0);
+    const w = p.weapons[p.weaponIndex];
+    assert.ok(w && !w.def.isBattery, "default weapon must be magazine-fed");
+    const magSize = w.def.magSize;
+    w.roundsLoaded = Math.max(1, magSize - 3);
+    w.roundsReserve = 12;
+    const preLoaded = w.roundsLoaded;
+    const preReserve = w.roundsReserve;
+
+    p.controlFlags = CONTROL_FLAG_RELOAD;
+    p.prevControlFlags = 0;
+    world.stepPlayerCombat(p);
+    p.controlFlags = 0;
+    p.prevControlFlags = CONTROL_FLAG_RELOAD;
+
+    const startEvents = world.drainEvents();
+    const startEv = startEvents.find((e) => e.type === "weapon_reload_started");
+    assert.ok(startEv, "expected weapon_reload_started event");
+    assert.equal(startEv.weaponObjectId, w.objectIndex);
+    assert.equal(startEv.magazineIndex, 0);
+    assert.equal(startEv.roundsLoaded, preLoaded);
+    assert.equal(startEv.roundsReserve, preReserve);
+    assert.ok(w.reloadTimer > 0, "reloadTimer should be active");
+
+    // Advance until reload completes
+    const remaining = w.reloadTimer;
+    for (let i = 0; i < remaining; i++) {
+      world.stepPlayerCombat(p);
+    }
+    const endEvents = world.drainEvents();
+    const endEv = endEvents.find((e) => e.type === "weapon_reloaded");
+    assert.ok(endEv, "expected weapon_reloaded event");
+    assert.equal(w.roundsLoaded, magSize);
+    assert.equal(w.roundsReserve, preReserve - (magSize - preLoaded));
+    assert.equal(w.reloadTimer, 0);
   });
 });

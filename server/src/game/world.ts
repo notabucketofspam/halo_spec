@@ -25,6 +25,8 @@ import {
   NETGAME_FLAG_TELEPORT_FROM,
   NETGAME_FLAG_TELEPORT_TO,
   SURFACE_FLAG_CLIMBABLE,
+  computePhysicsMassPointClearance,
+  computeVehicleGroundClearance,
   type BipedPhysicsConfig,
   type DamageEffectDef,
   type DynamicCapsuleObstacle,
@@ -594,6 +596,16 @@ export interface EntityDespawnedEvent {
   kind: "weapon" | "corpse";
 }
 
+export interface WeaponReloadStartedEvent {
+  type: "weapon_reload_started";
+  playerIndex: number;
+  objectIndex: number;
+  weaponObjectId: number;
+  magazineIndex: number;
+  roundsReserve: number;
+  roundsLoaded: number;
+}
+
 export interface WeaponReloadedEvent {
   type: "weapon_reloaded";
   playerIndex: number;
@@ -617,6 +629,7 @@ export type WorldLifecycleEvent =
   | PlayerRespawnedEvent
   | PlayerVitalitySyncEvent
   | WeaponSwappedEvent
+  | WeaponReloadStartedEvent
   | WeaponReloadedEvent
   | MeleeAttackEvent
   | GrenadeThrownEvent
@@ -2189,6 +2202,15 @@ export class WorldState {
       ) {
         const reloadSec = active.def.chamberTimeSec > 0 ? active.def.chamberTimeSec : 1.0;
         active.reloadTimer = Math.max(1, Math.round(reloadSec * 30));
+        this.pendingEvents.push({
+          type: "weapon_reload_started",
+          playerIndex: p.playerIndex,
+          objectIndex: p.objectIndex,
+          weaponObjectId: active.objectIndex,
+          magazineIndex: 0,
+          roundsReserve: active.roundsReserve,
+          roundsLoaded: active.roundsLoaded,
+        });
       }
 
       // Primary trigger (fire / Plasma Pistol charge-shot)
@@ -3935,6 +3957,10 @@ export class WorldState {
         ? this.floorSampler.sampleFloor(v.position.x, v.position.y, v.position.z + 1.0, 2.0)
         : null;
       const floorZ = floorSample ? floorSample.z : 0;
+      const groundClearance = computeVehicleGroundClearance(def);
+      const mpClearance = computePhysicsMassPointClearance(phys);
+      const restZ = Math.fround(floorZ + groundClearance);
+      const minHullZ = Math.fround(floorZ + mpClearance);
 
       if (def.type === VEHICLE_TYPE_GHOST) {
         // Antigravity hover spring-damper (ag_height=0.75, ag_strength=1.5, ag_damp_frac=0.02)
@@ -4004,10 +4030,10 @@ export class WorldState {
         v.velocity.x = Math.fround(v.forward.x * v.throttle);
         v.velocity.y = Math.fround(v.forward.y * v.throttle);
 
-        if (v.position.z > floorZ + 0.01) {
+        if (v.position.z > restZ + 0.01) {
           v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
         } else {
-          v.position.z = floorZ;
+          v.position.z = restZ;
           v.velocity.z = 0;
           if (!driver) {
             v.velocity.x = Math.fround(v.velocity.x * (1 - groundFriction));
@@ -4020,8 +4046,12 @@ export class WorldState {
       v.position.x = Math.fround(v.position.x + v.velocity.x);
       v.position.y = Math.fround(v.position.y + v.velocity.y);
       v.position.z = Math.fround(v.position.z + v.velocity.z);
-      if (floorSample && v.position.z < floorSample.z && def.type !== VEHICLE_TYPE_GHOST) {
-        v.position.z = floorSample.z;
+      if (floorSample && def.type === VEHICLE_TYPE_GHOST && v.position.z < minHullZ) {
+        v.position.z = minHullZ;
+        v.velocity.z = 0;
+        hadGroundContact = true;
+      } else if (floorSample && v.position.z < restZ && def.type !== VEHICLE_TYPE_GHOST) {
+        v.position.z = restZ;
         v.velocity.z = 0;
         hadGroundContact = true;
       } else if (phys && phys.massPoints && phys.massPoints.length > 0) {
@@ -4041,7 +4071,7 @@ export class WorldState {
             break;
           }
         }
-      } else if (floorSample && v.position.z <= floorSample.z + 0.01) {
+      } else if (floorSample && v.position.z <= restZ + 0.01) {
         hadGroundContact = true;
       }
 

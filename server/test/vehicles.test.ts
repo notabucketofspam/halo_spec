@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { parseMapVehicles, type VehicleDef } from "../src/game/bsp.js";
+import {
+  computePhysicsMassPointClearance,
+  computeVehicleGroundClearance,
+  parseMapVehicles,
+  type VehicleDef,
+} from "../src/game/bsp.js";
 import {
   CONTROL_FLAG_ACTION,
   VEHICLE_FLAG_FLIPPING,
@@ -105,6 +110,16 @@ describe("Vehicle tag parsing (bloodgulch.map)", () => {
     assertClose(banshee.maxForwardSpeed, 0.22, 1e-5);
     assert.equal(banshee.seats.length, 1);
     assertClose(banshee.physics?.mass ?? 0, 4000, 0.1);
+
+    // Parsed phys mass-point ground clearance must be > 0 for all Blood Gulch vehicles
+    assertClose(computePhysicsMassPointClearance(warthog.physics), 0.07, 1e-3);
+    assertClose(computeVehicleGroundClearance(warthog), 0.07, 1e-3);
+    assertClose(computePhysicsMassPointClearance(scorpion.physics), 0.104, 1e-3);
+    assertClose(computeVehicleGroundClearance(scorpion), 0.104, 1e-3);
+    assert.ok(computePhysicsMassPointClearance(ghost.physics) > 0, "ghost mp clearance > 0");
+    assertClose(computeVehicleGroundClearance(ghost), 0.75, 1e-3);
+    assert.ok(computePhysicsMassPointClearance(banshee.physics) > 0, "banshee mp clearance > 0");
+    assertClose(computeVehicleGroundClearance(banshee), 0.75, 1e-3);
   });
 
   it("returns empty arrays cleanly on invalid buffers", () => {
@@ -321,5 +336,85 @@ describe("Vehicle runtime simulation", () => {
     world.stepVehicles();
     assert.equal(victim.dead, true);
     assert.equal(driver.kills, 1);
+  });
+
+  it("rests ground vehicles at floorZ + groundClearance without sinking", () => {
+    const floorZ = 1.5;
+    const fakeSampler = {
+      sampleFloor: () => ({ z: floorZ, nx: 0, ny: 0, nz: 1, surfaceFlags: 0 }),
+    };
+    const world = new WorldState(fakeSampler as any);
+    const def = makeVehicleDef({
+      groundClearance: 0.07,
+      physics: {
+        datum: 1,
+        tagIndex: 1,
+        name: "warthog_phys",
+        mass: 5000,
+        gravityScale: 1,
+        groundFriction: 0.23,
+        groundDepth: 0.15,
+        groundDampFrac: 0.05,
+        groundNormalK1: 0,
+        groundNormalK0: 0,
+        airFriction: 0.005,
+        inertialMatrixAndInverse: [],
+        poweredMassPoints: [
+          {
+            name: "front",
+            flags: 1,
+            antigravStrength: 0,
+            antigravOffset: 0,
+            antigravHeight: 0,
+            antigravDampFrac: 0,
+            antigravNormalK1: 0,
+            antigravNormalK0: 0,
+          },
+        ],
+        massPoints: [
+          {
+            name: "tire front left",
+            poweredMassPointIndex: 0,
+            flags: 0,
+            relativeMass: 3,
+            position: { x: 0.67, y: 0.38, z: 0.19 },
+            frictionType: 1,
+            radius: 0.26,
+          },
+        ],
+      },
+    });
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 10, y: 10, z: floorZ },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: def.datum,
+      def,
+    });
+    // Initial spawn respects scnr spawn Z
+    assertClose(veh.position.z, floorZ, 1e-5);
+
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    veh.occupants[0] = 0;
+    driver.vehicleId = veh.id;
+    driver.seatIndex = 0;
+
+    // Stationary on flat ground: settles at floorZ + 0.07 with vel.z = 0
+    for (let i = 0; i < 30; i++) {
+      world.stepVehicles();
+    }
+    assertClose(veh.position.z, floorZ + 0.07, 1e-4);
+    assertClose(veh.velocity.z, 0, 1e-5);
+
+    // Driving forward on flat ground: stays at floorZ + 0.07 with vel.z = 0
+    driver.digitalThrottle = { forward: true, back: false, left: false, right: false };
+    for (let i = 0; i < 30; i++) {
+      world.stepVehicles();
+    }
+    assert.ok(veh.position.x > 10.1, "vehicle should move forward");
+    assertClose(veh.position.z, floorZ + 0.07, 1e-4);
+    assertClose(veh.velocity.z, 0, 1e-5);
   });
 });

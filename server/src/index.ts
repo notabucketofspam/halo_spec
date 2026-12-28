@@ -68,6 +68,7 @@ import {
   encodeVehicleCreate1e,
   encodeVehicleUpdate05,
   encodeWeaponCreate20,
+  encodeWeaponReload2b,
 } from "./game/messages.js";
 import {
   LOCAL_PLAYER_VEHICLE_UPDATE_RATE,
@@ -460,6 +461,21 @@ function flushWorldEvents(): void {
     }
     if (ev.type === "entity_despawned") {
       broadcastReliable(encodeObjectDelete00(ev.objectIndex));
+      continue;
+    }
+    if (ev.type === "weapon_reload_started") {
+      const pkt2b = encodeWeaponReload2b({
+        objectIndex: ev.weaponObjectId,
+        magazineIndex: ev.magazineIndex,
+        roundsReserve: ev.roundsReserve,
+        roundsLoaded: ev.roundsLoaded,
+      });
+      if (cli.verbose) {
+        console.log(
+          `[tx] 0x2b weaponReloadStart obj=${ev.weaponObjectId} mag=${ev.magazineIndex} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt2b.length} hex=${pkt2b.toString("hex")}`,
+        );
+      }
+      broadcastReliable(pkt2b);
       continue;
     }
     if (ev.type === "weapon_reloaded") {

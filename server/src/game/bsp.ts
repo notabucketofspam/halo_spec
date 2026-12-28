@@ -714,10 +714,12 @@ export interface PoweredMassPointDef {
 export interface MassPointDef {
   name: string; // +0x00 char[32]
   poweredMassPointIndex: number; // +0x20 int16
-  flags: number; // +0x22 uint16
-  relativeMass: number; // +0x24 float32
-  position: Vec3; // +0x2c..+0x34 float32[3]
-  radius: number; // +0x44 float32
+  modelNodeIndex?: number; // +0x22 int16
+  flags: number; // +0x24 uint32 (bit 0 = metallic)
+  relativeMass: number; // +0x28 float32
+  position: Vec3; // +0x38..+0x40 float32[3]
+  frictionType?: number; // +0x5c uint32 (0=point, 1=forward, 2=left, 3=up)
+  radius: number; // +0x68 float32
 }
 
 export interface PhysicsDef {
@@ -735,6 +737,56 @@ export interface PhysicsDef {
   inertialMatrixAndInverse: number[]; // +0x5c reflexive (2 × 9 float32 = 18 floats per entry)
   poweredMassPoints: PoweredMassPointDef[]; // +0x68 reflexive, stride 0x80
   massPoints: MassPointDef[]; // +0x74 reflexive, stride 0x80
+  groundClearance?: number; // computed vertical ground clearance from mass points / antigrav height
+}
+
+/**
+ * Computes a vehicle's vertical ground clearance (distance from the lowest
+ * wheel/tread/hull mass-point contact or antigrav hover height to the chassis
+ * origin) from its parsed `phys` tag.
+ */
+export function computePhysicsMassPointClearance(phys?: PhysicsDef): number {
+  if (!phys || !phys.massPoints || phys.massPoints.length === 0) {
+    return 0;
+  }
+  const contactPoints = phys.massPoints.filter(
+    (mp) => mp.poweredMassPointIndex >= 0 || (mp.frictionType !== undefined && mp.frictionType > 0),
+  );
+  const pool = contactPoints.length > 0 ? contactPoints : phys.massPoints;
+  let minBottom = Infinity;
+  for (const mp of pool) {
+    const bottom = mp.position.z - mp.radius;
+    if (Number.isFinite(bottom) && bottom < minBottom) {
+      minBottom = bottom;
+    }
+  }
+  if (!Number.isFinite(minBottom)) {
+    return 0;
+  }
+  return Math.fround(Math.max(0, -minBottom));
+}
+
+export function computePhysicsGroundClearance(phys?: PhysicsDef): number {
+  if (!phys) {
+    return 0;
+  }
+  const mpClearance = computePhysicsMassPointClearance(phys);
+  let maxAntigravHeight = 0;
+  if (phys.poweredMassPoints) {
+    for (const pmp of phys.poweredMassPoints) {
+      if ((pmp.flags & 0x40) !== 0 && Number.isFinite(pmp.antigravHeight) && pmp.antigravHeight > maxAntigravHeight) {
+        maxAntigravHeight = pmp.antigravHeight;
+      }
+    }
+  }
+  return Math.fround(Math.max(mpClearance, maxAntigravHeight));
+}
+
+export function computeVehicleGroundClearance(def: Pick<VehicleDef, "physics" | "groundClearance">): number {
+  if (typeof def.groundClearance === "number" && Number.isFinite(def.groundClearance)) {
+    return def.groundClearance;
+  }
+  return computePhysicsGroundClearance(def.physics);
 }
 
 export interface VehicleDef {
@@ -755,6 +807,7 @@ export interface VehicleDef {
   seats: VehicleSeatDef[]; // +0x2e4 reflexive, stride 0x11c
   physicsDatum: number; // obje+0x8c uint32
   physics?: PhysicsDef;
+  groundClearance?: number; // computed vertical ground clearance from phys tag
   defaultAccelerationScale?: number; // vehi+0x20 float32
   occupantDamagePassthroughScale?: number; // vehi+0x184 float32
 }
@@ -2514,18 +2567,20 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
       if (mpOff >= 0) {
         for (let i = 0; i < mpCount; i++) {
           const eo = mpOff + i * 0x80;
-          if (eo + 0x48 > buf.length) break;
+          if (eo + 0x6c > buf.length) break;
           massPoints.push({
             name: readFixedCString(eo + 0x00, 32),
             poweredMassPointIndex: buf.readInt16LE(eo + 0x20),
-            flags: buf.readUInt16LE(eo + 0x22),
-            relativeMass: readFinite(eo + 0x24),
+            modelNodeIndex: buf.readInt16LE(eo + 0x22),
+            flags: buf.readUInt32LE(eo + 0x24),
+            relativeMass: readFinite(eo + 0x28),
             position: {
-              x: readFinite(eo + 0x2c),
-              y: readFinite(eo + 0x30),
-              z: readFinite(eo + 0x34),
+              x: readFinite(eo + 0x38),
+              y: readFinite(eo + 0x3c),
+              z: readFinite(eo + 0x40),
             },
-            radius: readFinite(eo + 0x44),
+            frictionType: buf.readUInt32LE(eo + 0x5c),
+            radius: readFinite(eo + 0x68),
           });
         }
       }
@@ -2543,7 +2598,7 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
       }
     }
 
-    return {
+    const physDef: PhysicsDef = {
       datum: physDatum,
       tagIndex,
       name,
@@ -2559,6 +2614,8 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
       poweredMassPoints,
       massPoints,
     };
+    physDef.groundClearance = computePhysicsGroundClearance(physDef);
+    return physDef;
   };
 
   const palette: VehicleDef[] = [];
@@ -2621,6 +2678,7 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
           seats,
           physicsDatum,
           physics,
+          groundClearance: physics?.groundClearance ?? 0,
           defaultAccelerationScale: readFinite(metaOff + 0x20, 1.0),
           occupantDamagePassthroughScale: readFinite(metaOff + 0x184, 0.0),
         });

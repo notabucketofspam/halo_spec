@@ -69,6 +69,7 @@ export const MSG_REMOTE_PLAYER_ACTION_UPDATE = 0x26;
 export const MSG_REMOTE_PLAYER_VEHICLE_POS = 0x28;
 export const MSG_REMOTE_PLAYER_STATE = 0x29;
 export const MSG_REMOTE_PLAYER_VEHICLE_STATE = 0x2a;
+export const MSG_WEAPON_RELOAD_EVENT = 0x2b;
 export const MSG_MOTD = 0x36;
 
 /** `0x0a` `action_type` values (spec §5.4). */
@@ -1258,6 +1259,42 @@ export function decodeWeaponCreate20(buf: Uint8Array): WeaponCreate20 | null {
     field13: r.readBits(6),
     roundsLoaded: r.readUint16(),
     secondaryRoundsLoaded: r.readUint16(),
+  };
+}
+
+export interface WeaponReload2b {
+  objectIndex: number; // 9b (weapon object index)
+  magazineIndex?: number; // 16b (0 = primary magazine)
+  roundsReserve: number; // 16b (weap+0x2b6 rounds_unloaded)
+  roundsLoaded: number; // 16b (weap+0x2b8 rounds_loaded)
+}
+
+/**
+ * `0x2b` (Weapon Reload Event, 57 bits):
+ * `[object_index (9b), integer_medium (16b), integer_medium (16b), integer_medium (16b)]`.
+ * Verified against `haloce.exe` descriptor `0x00631818`, sender `FUN_004c6830`,
+ * and handler `FUN_004c68f0` (sets `weap+0x2d4`, `weap+0x2d8`, and `weap+0x22c |= 8`).
+ */
+export function encodeWeaponReload2b(e: WeaponReload2b): Buffer {
+  return frameBitstreamPacket(MSG_WEAPON_RELOAD_EVENT, 0, (w) => {
+    w.writeBits(e.objectIndex & 0x1ff, 9);
+    w.writeUint16((e.magazineIndex ?? 0) & 0xffff);
+    w.writeUint16((e.roundsReserve ?? 0) & 0xffff);
+    w.writeUint16((e.roundsLoaded ?? 0) & 0xffff);
+  });
+}
+
+export function decodeWeaponReload2b(buf: Uint8Array): WeaponReload2b | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_WEAPON_RELOAD_EVENT || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  return {
+    objectIndex: r.readBits(9),
+    magazineIndex: r.readUint16(),
+    roundsReserve: r.readUint16(),
+    roundsLoaded: r.readUint16(),
   };
 }
 
