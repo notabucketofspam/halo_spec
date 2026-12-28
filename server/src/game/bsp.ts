@@ -782,9 +782,11 @@ export function computePhysicsGroundClearance(phys?: PhysicsDef): number {
   }
   const mpClearance = computePhysicsMassPointClearance(phys);
   const comZ = Number.isFinite(phys.centerOfMass?.z) ? phys.centerOfMass!.z : 0;
+  const gravityScale =
+    Number.isFinite(phys.gravityScale) && phys.gravityScale >= 0 ? phys.gravityScale : 1.0;
   let maxHoverClearance = 0;
   if (phys.poweredMassPoints && phys.poweredMassPoints.length > 0) {
-    let matchedMp = false;
+    const hoverPairs: Array<{ mp: MassPointDef; pmp: PoweredMassPointDef }> = [];
     if (phys.massPoints && phys.massPoints.length > 0) {
       for (const mp of phys.massPoints) {
         const pmpIdx = mp.poweredMassPointIndex;
@@ -792,20 +794,43 @@ export function computePhysicsGroundClearance(phys?: PhysicsDef): number {
         const pmp = phys.poweredMassPoints[pmpIdx];
         if ((pmp.flags & 0x40) === 0) continue;
         if (!Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) continue;
-        matchedMp = true;
-        const hoverClr = mp.radius - mp.position.z + comZ + pmp.antigravHeight;
+        hoverPairs.push({ mp, pmp });
+      }
+    }
+    if (hoverPairs.length > 0) {
+      const nHover = hoverPairs.length;
+      for (const { mp, pmp } of hoverPairs) {
+        const agStrength =
+          Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
+            ? pmp.antigravStrength
+            : 0;
+        const hEq =
+          pmp.antigravHeight *
+          Math.max(0, 1 - Math.sqrt(gravityScale / Math.max(0.001, nHover * agStrength)));
+        const hoverClr = mp.radius - mp.position.z + comZ + hEq;
         if (Number.isFinite(hoverClr) && hoverClr > maxHoverClearance) {
           maxHoverClearance = hoverClr;
         }
       }
-    }
-    if (!matchedMp) {
-      for (const pmp of phys.poweredMassPoints) {
-        if ((pmp.flags & 0x40) !== 0 && Number.isFinite(pmp.antigravHeight) && pmp.antigravHeight > 0) {
-          const hoverClr = pmp.antigravHeight + comZ;
-          if (hoverClr > maxHoverClearance) {
-            maxHoverClearance = hoverClr;
-          }
+    } else {
+      const antigravPmps = phys.poweredMassPoints.filter(
+        (pmp) =>
+          (pmp.flags & 0x40) !== 0 &&
+          Number.isFinite(pmp.antigravHeight) &&
+          pmp.antigravHeight > 0,
+      );
+      const nHover = antigravPmps.length;
+      for (const pmp of antigravPmps) {
+        const agStrength =
+          Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
+            ? pmp.antigravStrength
+            : 0;
+        const hEq =
+          pmp.antigravHeight *
+          Math.max(0, 1 - Math.sqrt(gravityScale / Math.max(0.001, nHover * agStrength)));
+        const hoverClr = hEq + comZ;
+        if (Number.isFinite(hoverClr) && hoverClr > maxHoverClearance) {
+          maxHoverClearance = hoverClr;
         }
       }
     }
@@ -813,9 +838,15 @@ export function computePhysicsGroundClearance(phys?: PhysicsDef): number {
   return Math.fround(Math.max(mpClearance, maxHoverClearance));
 }
 
-export function computeVehicleGroundClearance(def: Pick<VehicleDef, "physics" | "groundClearance">): number {
+export function computeVehicleGroundClearance(
+  def: Pick<VehicleDef, "physics" | "groundClearance"> & { type?: number },
+): number {
   if (typeof def.groundClearance === "number" && Number.isFinite(def.groundClearance)) {
     return def.groundClearance;
+  }
+  if (def.type === 5) {
+    // alien_fighter (Banshee) rests on its hull/wing mass points when grounded, not antigrav hover
+    return computePhysicsMassPointClearance(def.physics);
   }
   return computePhysicsGroundClearance(def.physics);
 }
@@ -2707,13 +2738,14 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
 
         const physicsDatum = buf.readUInt32LE(metaOff + 0x8c);
         const physics = parsePhysTag(physicsDatum);
+        const vehicleType = buf.readInt16LE(metaOff + 0x2f4);
 
         palette.push({
           datum: vehiDatum,
           tagIndex,
           name,
           flags: buf.readUInt32LE(metaOff + 0x2f0),
-          type: buf.readInt16LE(metaOff + 0x2f4),
+          type: vehicleType,
           maxForwardSpeed: readFinite(metaOff + 0x2f8),
           maxReverseSpeed: readFinite(metaOff + 0x2fc),
           speedAcceleration: readFinite(metaOff + 0x300),
@@ -2731,7 +2763,10 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
           seats,
           physicsDatum,
           physics,
-          groundClearance: physics?.groundClearance ?? 0,
+          groundClearance:
+            vehicleType === 5
+              ? computePhysicsMassPointClearance(physics)
+              : (physics?.groundClearance ?? 0),
           defaultAccelerationScale: readFinite(metaOff + 0x20, 1.0),
           occupantDamagePassthroughScale: readFinite(metaOff + 0x184, 0.0),
         });

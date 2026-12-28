@@ -126,9 +126,11 @@ describe("Vehicle tag parsing (bloodgulch.map)", () => {
     assertClose(computePhysicsMassPointClearance(scorpion.physics), 0.4963, 1e-3);
     assertClose(computeVehicleGroundClearance(scorpion), 0.4963, 1e-3);
     assertClose(computePhysicsMassPointClearance(ghost.physics), 0.228, 1e-3);
-    assertClose(computeVehicleGroundClearance(ghost), 1.028, 1e-3);
+    // Ghost antigrav equilibrium: 0.17 + 0.108 + 0.75 * (1 - sqrt(1 / (3 * 1.5))) = 0.6744 wu (< 1.028 full antigrav_height)
+    assertClose(computeVehicleGroundClearance(ghost), 0.6744, 1e-3);
     assertClose(computePhysicsMassPointClearance(banshee.physics), 0.6642, 1e-3);
-    assertClose(computeVehicleGroundClearance(banshee), 1.0479, 1e-3);
+    // Banshee (alien_fighter) rests on its hull/wing mass points when grounded (no antigrav hover offset)
+    assertClose(computeVehicleGroundClearance(banshee), 0.6642, 1e-3);
   });
 
   it("returns empty arrays cleanly on invalid buffers", () => {
@@ -233,7 +235,93 @@ describe("Vehicle runtime simulation", () => {
     assert.notEqual(Math.atan2(veh.forward.y, veh.forward.x), 0);
   });
 
-  it("hovers Ghost near 0.75 wu above the floor", () => {
+  it("does not rotate a stationary Warthog toward the driver's camera yaw", () => {
+    const world = new WorldState();
+    const def = makeVehicleDef({
+      maxLeftTurn: 30,
+      maxRightTurn: -30,
+      turnRate: 180,
+    });
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: def.datum,
+      def,
+    });
+    const p = world.spawnPlayer(0, "Driver", 0);
+    veh.occupants[0] = 0;
+    p.vehicleId = veh.id;
+    p.seatIndex = 0;
+    // Driver looks 90° to the left while completely stationary (no throttle)
+    p.yaw = Math.PI / 2;
+    p.digitalThrottle = { forward: false, back: false, left: false, right: false };
+
+    for (let i = 0; i < 30; i++) {
+      world.stepVehicles();
+    }
+    assertClose(veh.forward.x, 1, 1e-5);
+    assertClose(veh.forward.y, 0, 1e-5);
+    assertClose(veh.angularVelocity.z, 0, 1e-6);
+  });
+
+  it("turns a moving Warthog proportionally to speed and steering angle", () => {
+    const runTurn = (throttle: number, steerRad: number): { yawDelta: number; angVelZ: number } => {
+      const world = new WorldState();
+      const def = makeVehicleDef({
+        maxForwardSpeed: 0.275,
+        maxReverseSpeed: 0.12,
+        speedAcceleration: 0,
+        speedDeceleration: 0,
+        maxLeftTurn: 30,
+        maxRightTurn: -30,
+        turnRate: 180,
+      });
+      const veh = world.spawnVehicle({
+        index: 0,
+        typeIndex: 0,
+        notPlacedFlags: 0,
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { yaw: 0, pitch: 0, roll: 0 },
+        vehicleDatum: def.datum,
+        def,
+      });
+      const p = world.spawnPlayer(0, "Driver", 0);
+      veh.occupants[0] = 0;
+      p.vehicleId = veh.id;
+      p.seatIndex = 0;
+      p.yaw = 0;
+      p.digitalThrottle = {
+        forward: throttle > 0,
+        back: throttle < 0,
+        left: steerRad > 0,
+        right: steerRad < 0,
+      };
+      veh.throttle = Math.fround(throttle);
+      veh.steer = Math.fround(steerRad);
+      // One tick with fixed steer/throttle
+      world.stepVehicles();
+      return {
+        yawDelta: Math.atan2(veh.forward.y, veh.forward.x),
+        angVelZ: veh.angularVelocity.z,
+      };
+    };
+
+    const steer30 = 30 * (Math.PI / 180);
+    const halfSpeed = runTurn(0.1375, steer30);
+    const fullSpeed = runTurn(0.275, steer30);
+    const reverse = runTurn(-0.12, steer30);
+
+    assert.ok(halfSpeed.yawDelta > 0, "forward left steer should turn left");
+    assert.ok(fullSpeed.yawDelta > halfSpeed.yawDelta * 1.8, "full speed should turn ~2x faster than half speed");
+    assertClose(fullSpeed.angVelZ / halfSpeed.angVelZ, 2.0, 0.15);
+    assert.ok(reverse.yawDelta < 0, "reversing with positive wheel steer should reverse yaw direction");
+    assert.ok(reverse.angVelZ < 0, "angularVelocity.z should be negative when reversing with positive steer");
+  });
+
+  it("hovers Ghost at antigrav equilibrium below antigravHeight", () => {
     const world = new WorldState();
     const def = makeVehicleDef({
       type: VEHICLE_TYPE_GHOST,
@@ -246,6 +334,7 @@ describe("Vehicle runtime simulation", () => {
         tagIndex: 2,
         name: "ghost_phys",
         mass: 2000,
+        centerOfMass: { x: 0, y: 0, z: 0.108 },
         gravityScale: 1,
         groundFriction: 0.2,
         groundDepth: 0.15,
@@ -262,15 +351,55 @@ describe("Vehicle runtime simulation", () => {
             antigravNormalK1: 0.5,
             antigravNormalK0: 0.2588,
           },
+          {
+            name: "back antigrav",
+            flags: 0x40,
+            antigravStrength: 1.5,
+            antigravOffset: 0,
+            antigravHeight: 0.75,
+            antigravDampFrac: 0.02,
+            antigravNormalK1: 0.5,
+            antigravNormalK0: 0.2588,
+          },
         ],
-        massPoints: [],
+        massPoints: [
+          {
+            name: "hull back seat",
+            poweredMassPointIndex: 1,
+            flags: 0,
+            relativeMass: 1,
+            position: { x: -0.4, y: 0, z: 0.08 },
+            radius: 0.22,
+          },
+          {
+            name: "wing right",
+            poweredMassPointIndex: 0,
+            flags: 0,
+            relativeMass: 1,
+            position: { x: 0.3, y: -0.5, z: 0.06 },
+            radius: 0.23,
+          },
+          {
+            name: "wing left",
+            poweredMassPointIndex: 0,
+            flags: 0,
+            relativeMass: 1,
+            position: { x: 0.3, y: 0.5, z: 0.06 },
+            radius: 0.23,
+          },
+        ],
       },
     });
+    const expectedHEq = 0.75 * (1 - Math.sqrt(1 / (3 * 1.5)));
+    const expectedZ = 0.23 - 0.06 + 0.108 + expectedHEq;
+    assert.ok(expectedHEq < 0.75, "equilibrium h_eq must be strictly below antigrav_height");
+    assertClose(computeVehicleGroundClearance(def), expectedZ, 1e-3);
+
     const veh = world.spawnVehicle({
       index: 0,
       typeIndex: 2,
       notPlacedFlags: 0,
-      position: { x: 0, y: 0, z: 0.2 },
+      position: { x: 0, y: 0, z: expectedZ },
       rotation: { yaw: 0, pitch: 0, roll: 0 },
       vehicleDatum: def.datum,
       def,
@@ -279,7 +408,94 @@ describe("Vehicle runtime simulation", () => {
     for (let i = 0; i < 60; i++) {
       world.stepVehicles();
     }
-    assert.ok(veh.position.z > 0.5 && veh.position.z < 1.1, `Ghost z=${veh.position.z}`);
+    assertClose(veh.position.z, expectedZ, 0.02);
+    assert.ok(veh.position.z < 0.23 - 0.06 + 0.108 + 0.75, "Ghost must not float at full antigrav_height");
+  });
+
+  it("rests parked Banshee at mass-point clearance without spurious hover or vehicleFloor lift", () => {
+    const floorZ = 2.0;
+    const fakeSampler = {
+      sampleFloor: () => ({ z: floorZ, nx: 0, ny: 0, nz: 1, surfaceFlags: 0 }),
+      vehicleFloor: floorZ + 5.0,
+      vehicleCeiling: floorZ + 20.0,
+    };
+    const world = new WorldState(fakeSampler as any);
+    const def = makeVehicleDef({
+      type: VEHICLE_TYPE_BANSHEE,
+      maxForwardSpeed: 0.22,
+      speedAcceleration: 0.008,
+      speedDeceleration: 0.016,
+      physics: {
+        datum: 5,
+        tagIndex: 5,
+        name: "banshee_phys",
+        mass: 4000,
+        centerOfMass: { x: 0, y: 0, z: 0.5979 },
+        gravityScale: 1,
+        groundFriction: 0.2,
+        groundDepth: 0.15,
+        groundDampFrac: 0.05,
+        airFriction: 0.0025,
+        poweredMassPoints: [
+          {
+            name: "body antigrav",
+            flags: 0x40,
+            antigravStrength: 1.0,
+            antigravOffset: 0,
+            antigravHeight: 0.75,
+            antigravDampFrac: 0.02,
+            antigravNormalK1: 0.5,
+            antigravNormalK0: 0.2588,
+          },
+        ],
+        massPoints: [
+          {
+            name: "hull back",
+            poweredMassPointIndex: 0,
+            flags: 0,
+            relativeMass: 1,
+            position: { x: -0.5, y: 0, z: 0.7 },
+            frictionType: 1,
+            radius: 0.4,
+          },
+          {
+            name: "wing tip",
+            poweredMassPointIndex: -1,
+            flags: 0,
+            relativeMass: 1,
+            position: { x: 0, y: 0.8, z: 0.27 },
+            frictionType: 1,
+            radius: 0.35,
+          },
+        ],
+      },
+    });
+    const expectedClearance = computePhysicsMassPointClearance(def.physics);
+    assertClose(computeVehicleGroundClearance(def), expectedClearance, 1e-5);
+
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 4,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: floorZ },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: def.datum,
+      def,
+    });
+    assertClose(veh.position.z, floorZ + expectedClearance, 1e-4);
+
+    // Driver sits in parked Banshee without pressing throttle: must stay at floorZ + expectedClearance
+    const pilot = world.spawnPlayer(0, "Pilot", 0);
+    veh.occupants[0] = 0;
+    pilot.vehicleId = veh.id;
+    pilot.seatIndex = 0;
+    pilot.digitalThrottle = { forward: false, back: false, left: false, right: false };
+
+    for (let i = 0; i < 30; i++) {
+      world.stepVehicles();
+    }
+    assertClose(veh.position.z, floorZ + expectedClearance, 1e-4);
+    assertClose(veh.velocity.z, 0, 1e-5);
   });
 
   it("climbs with Banshee pitch", () => {

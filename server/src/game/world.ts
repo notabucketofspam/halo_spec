@@ -4349,12 +4349,64 @@ export class WorldState {
       const minHullZ = Math.fround(floorZ + mpClearance);
 
       if (def.type === VEHICLE_TYPE_GHOST) {
-        // Antigravity hover spring-damper & alien_scout yaw/strafe (haloce.exe:0x00576bc0)
-        const agPmp = phys?.poweredMassPoints.find((p) => (p.flags & 0x40) !== 0);
-        const agHeight = agPmp?.antigravHeight || 0.75;
-        const targetHoverZ = groundClearance > 0 ? groundClearance : agHeight;
-        const agStrength = agPmp?.antigravStrength || 1.5;
-        const agDamp = agPmp?.antigravDampFrac || 0.02;
+        // Antigravity hover spring-damper & alien_scout yaw/strafe (haloce.exe:0x00576bc0 / 0x0050b5d0)
+        const comZ = Number.isFinite(phys?.centerOfMass?.z) ? phys!.centerOfMass!.z : 0;
+        let agHeight = 0.75;
+        let agStrength = 1.5;
+        let agDamp = 0.02;
+        let nHover = 3;
+        let hoverBaseZ = comZ;
+        if (phys && phys.poweredMassPoints.length > 0) {
+          const hoverPairs: Array<{
+            mp: (typeof phys.massPoints)[number];
+            pmp: (typeof phys.poweredMassPoints)[number];
+          }> = [];
+          for (const mp of phys.massPoints) {
+            const pmpIdx = mp.poweredMassPointIndex;
+            if (pmpIdx < 0 || pmpIdx >= phys.poweredMassPoints.length) continue;
+            const pmp = phys.poweredMassPoints[pmpIdx];
+            if ((pmp.flags & 0x40) === 0 || !Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) {
+              continue;
+            }
+            hoverPairs.push({ mp, pmp });
+          }
+          if (hoverPairs.length > 0) {
+            nHover = hoverPairs.length;
+            let bestClr = -Infinity;
+            for (const { mp, pmp } of hoverPairs) {
+              const baseZ = mp.radius - mp.position.z + comZ;
+              if (baseZ > bestClr) {
+                bestClr = baseZ;
+                hoverBaseZ = baseZ;
+                agHeight = pmp.antigravHeight;
+                agStrength =
+                  Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
+                    ? pmp.antigravStrength
+                    : 0;
+                agDamp = Number.isFinite(pmp.antigravDampFrac) ? pmp.antigravDampFrac : 0.02;
+              }
+            }
+          } else {
+            const antigravPmps = phys.poweredMassPoints.filter(
+              (pmp) =>
+                (pmp.flags & 0x40) !== 0 &&
+                Number.isFinite(pmp.antigravHeight) &&
+                pmp.antigravHeight > 0,
+            );
+            if (antigravPmps.length > 0) {
+              nHover = antigravPmps.length;
+              hoverBaseZ = comZ;
+              agHeight = antigravPmps[0].antigravHeight;
+              agStrength =
+                Number.isFinite(antigravPmps[0].antigravStrength) && antigravPmps[0].antigravStrength > 0
+                  ? antigravPmps[0].antigravStrength
+                  : 0;
+              agDamp = Number.isFinite(antigravPmps[0].antigravDampFrac)
+                ? antigravPmps[0].antigravDampFrac
+                : 0.02;
+            }
+          }
+        }
 
         if (driver && !driver.dead) {
           // Yaw tracking torque/rate (haloce.exe:0x00576bc0)
@@ -4388,19 +4440,21 @@ export class WorldState {
         }
 
         const heightAboveFloor = v.position.z - floorZ;
-        if (heightAboveFloor < targetHoverZ) {
-          const err = targetHoverZ - heightAboveFloor;
-          const spring = err * agStrength * 0.04;
-          const damp = v.velocity.z * Math.max(agDamp, 0.25);
-          v.velocity.z = Math.fround(v.velocity.z + spring - damp - GRAVITY_PER_TICK_SQ * gravityScale);
+        const h = heightAboveFloor - hoverBaseZ;
+        if (h < agHeight && agHeight > 0 && agStrength > 0) {
+          const clampedH = Math.max(0, h);
+          const springFrac = 1 - clampedH / agHeight;
+          const antigravAccel =
+            (springFrac * springFrac * GRAVITY_PER_TICK_SQ - v.velocity.z * Math.max(agDamp, 0.02)) *
+            agStrength *
+            nHover;
+          v.velocity.z = Math.fround(v.velocity.z + antigravAccel - GRAVITY_PER_TICK_SQ * gravityScale);
         } else {
           v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
         }
       } else if (def.type === VEHICLE_TYPE_BANSHEE) {
-        // Antigravity hover + pitch-driven 3D flight thrust + altitude soft-clamp (haloce.exe:0x005775d0 / 0x005745f0)
-        const agPmp = phys?.poweredMassPoints.find((p) => (p.flags & 0x40) !== 0);
-        const agHeight = agPmp?.antigravHeight || 0.75;
-        const targetHoverZ = groundClearance > 0 ? groundClearance : agHeight;
+        // Pitch-driven 3D flight thrust + altitude soft-clamp (haloce.exe:0x005775d0 / 0x005745f0)
+        // When parked / zero-throttle on the ground, Banshee rests on its hull/wing mass points (no hover lift).
         if (driver && !driver.dead) {
           const cosP = Math.cos(driver.pitch);
           const sinP = Math.sin(driver.pitch);
@@ -4411,35 +4465,67 @@ export class WorldState {
             y: Math.fround(cosP * sy),
             z: Math.fround(sinP),
           };
-          v.velocity.x = Math.fround(v.forward.x * v.throttle);
-          v.velocity.y = Math.fround(v.forward.y * v.throttle);
-          v.velocity.z = Math.fround(v.forward.z * v.throttle);
-        } else {
-          const heightAboveFloor = v.position.z - floorZ;
-          if (heightAboveFloor < targetHoverZ) {
-            v.velocity.z = Math.fround(v.velocity.z + (targetHoverZ - heightAboveFloor) * 0.05);
+          if (Math.abs(v.throttle) > 1e-4) {
+            v.velocity.x = Math.fround(v.forward.x * v.throttle);
+            v.velocity.y = Math.fround(v.forward.y * v.throttle);
+            v.velocity.z = Math.fround(v.forward.z * v.throttle);
           } else {
+            v.velocity.x = 0;
+            v.velocity.y = 0;
+            if (v.position.z > restZ + 0.01) {
+              v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
+            } else {
+              v.position.z = restZ;
+              v.velocity.z = 0;
+            }
+          }
+        } else {
+          if (v.position.z > restZ + 0.01) {
             v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
+          } else {
+            v.position.z = restZ;
+            v.velocity.z = 0;
           }
           v.velocity.x = Math.fround(v.velocity.x * (1 - airFriction));
           v.velocity.y = Math.fround(v.velocity.y * (1 - airFriction));
         }
 
-        // Altitude ceiling/floor soft clamp (`haloce.exe:0x005745f0`, type == 5)
-        const vehFloor = this.floorSampler?.vehicleFloor ?? null;
-        const vehCeiling = this.floorSampler?.vehicleCeiling ?? null;
-        if (vehFloor !== null && v.position.z < vehFloor) {
-          v.velocity.z = Math.fround(
-            v.velocity.z + (vehFloor - v.position.z) * 0.015625 - v.velocity.z * 0.0625,
-          );
-        } else if (vehCeiling !== null && v.position.z > vehCeiling) {
-          v.velocity.z = Math.fround(
-            v.velocity.z - ((v.position.z - vehCeiling) * 0.015625 + v.velocity.z * 0.0625),
-          );
+        // Altitude ceiling/floor soft clamp (`haloce.exe:0x005745f0`, type == 5) — active in flight only
+        if (driver && !driver.dead && Math.abs(v.throttle) > 1e-4) {
+          const vehFloor = this.floorSampler?.vehicleFloor ?? null;
+          const vehCeiling = this.floorSampler?.vehicleCeiling ?? null;
+          if (vehFloor !== null && v.position.z < vehFloor) {
+            v.velocity.z = Math.fround(
+              v.velocity.z + (vehFloor - v.position.z) * 0.015625 - v.velocity.z * 0.0625,
+            );
+          } else if (vehCeiling !== null && v.position.z > vehCeiling) {
+            v.velocity.z = Math.fround(
+              v.velocity.z - ((v.position.z - vehCeiling) * 0.015625 + v.velocity.z * 0.0625),
+            );
+          }
         }
       } else {
         // Ground vehicles: Warthog (human_jeep=1), Scorpion (human_tank=0), etc.
-        if (driver && !driver.dead && Math.abs(v.steer) > 1e-4) {
+        if (def.type === VEHICLE_TYPE_JEEP) {
+          // 4-wheel steering (q_z(±steer/2)): cannot rotate in place when stationary;
+          // yaw rate scales with signed forward/reverse velocity × clamped steering angle.
+          const forwardSpeed = v.throttle;
+          if (driver && !driver.dead && Math.abs(forwardSpeed) >= 1e-4 && Math.abs(v.steer) > 1e-4) {
+            const speedRatio = forwardSpeed / (maxFwd || 0.275);
+            const turnStep = Math.fround(v.steer * 0.1 * speedRatio);
+            const curYaw = Math.atan2(v.forward.y, v.forward.x) + turnStep;
+            v.forward = {
+              x: Math.fround(Math.cos(curYaw)),
+              y: Math.fround(Math.sin(curYaw)),
+              z: 0,
+            };
+            if (!flipping) {
+              v.angularVelocity.z = turnStep;
+            }
+          } else if (!flipping) {
+            v.angularVelocity.z = 0;
+          }
+        } else if (driver && !driver.dead && Math.abs(v.steer) > 1e-4) {
           const turnStep =
             def.type === VEHICLE_TYPE_TANK
               ? (v.steer / (maxFwd || 1)) * 0.04
