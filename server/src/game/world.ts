@@ -101,6 +101,8 @@ export const BACK_SMACK_COS_THRESHOLD = 0.0; // haloceded.exe FUN_0051dc10 (dot 
 export const GRENADE_MAX_COUNT = 4;
 export const GRENADE_THROW_SPEED = Math.fround(10.0 / 30.0); // bipd+0x2c0 (10.0f wu/s) * 1/30 = 0.33333334f wu/tick
 export const GRENADE_BOUNCE_RESTITUTION = Math.fround(0.5);
+export const GRENADE_SPAWN_FORWARD_CLEARANCE = Math.fround(0.05); // spawn outside thrower's pill (bipedRadius + 0.05 = 0.30 wu)
+export const GRENADE_SELF_COLLISION_GRACE_TICKS = 6; // ~200 ms grace period ignoring thrower self-collision
 export const HEADSHOT_OFFSET_FROM_TOP = Math.fround(0.22);
 export const MAX_PROJECTILE_AGE_TICKS = 150;
 
@@ -445,6 +447,7 @@ export interface WeaponSwappedEvent {
   activeSlot: number;
   weaponObjectId: number;
   replacedWeaponObjectId: number;
+  isGroundSwap?: boolean;
 }
 
 export interface MeleeAttackEvent {
@@ -803,6 +806,7 @@ export interface PlayerWorldState {
   digitalThrottle: DigitalThrottle;
   controlFlags: number;
   weaponIndex: number;
+  weaponIndexUpdatedByInput?: boolean;
   grenadeIndex: number;
   weapons: WeaponRuntimeState[];
   grenadeCounts: { frag: number; plasma: number };
@@ -1387,7 +1391,18 @@ export class WorldState {
     if (input.yaw !== undefined && Number.isFinite(input.yaw)) p.yaw = input.yaw;
     if (input.pitch !== undefined && Number.isFinite(input.pitch)) p.pitch = input.pitch;
     if (input.digitalThrottle !== undefined) p.digitalThrottle = input.digitalThrottle;
-    if (input.weaponIndex !== undefined) p.weaponIndex = input.weaponIndex;
+    p.weaponIndexUpdatedByInput = false;
+    if (
+      input.weaponIndex !== undefined &&
+      input.weaponIndex >= 0 &&
+      input.weaponIndex < p.weapons.length
+    ) {
+      if (input.weaponIndex !== p.weaponIndex) {
+        this.interruptWeaponReload(p, p.weapons[p.weaponIndex]);
+        p.weaponIndex = input.weaponIndex;
+        p.weaponIndexUpdatedByInput = true;
+      }
+    }
     if (input.grenadeIndex !== undefined) p.grenadeIndex = input.grenadeIndex;
   }
 
@@ -1431,13 +1446,14 @@ export class WorldState {
     }
 
     let handledVehAction = false;
+    let handledGroundSwap = false;
     const actionPressed =
       (p.controlFlags & CONTROL_FLAG_ACTION) !== 0 &&
       (p.prevControlFlags & CONTROL_FLAG_ACTION) === 0;
     if (actionPressed) {
       handledVehAction = this.handleVehicleAction(p);
       if (!handledVehAction) {
-        this.trySwapGroundWeapon(p);
+        handledGroundSwap = this.trySwapGroundWeapon(p);
       }
     }
 
@@ -2016,8 +2032,14 @@ export class WorldState {
     // Powerup timers & auto-pickups
     this.updatePlayerPowerupsAndPickups(p);
 
-    // Combat input update (firing, reload, weapon swap, melee, grenade throw)
-    this.stepPlayerCombat(p, handledVehAction);
+    // Combat input update (firing, reload, weapon swap, melee, grenade throw).
+    // Pressing E (0x0040, or 0x4040 = ACTION | EXCHANGE_WEAPON) must NEVER swap carried
+    // weapon slots; when out of range of vehicles/ground weapons on foot, it falls back to
+    // reload (0x0400) per HALO_CE_NETWORK_SPEC.md §4.2.
+    const suppressExchangeWeapon =
+      handledVehAction || handledGroundSwap || (p.controlFlags & CONTROL_FLAG_ACTION) !== 0;
+    const actionReloadFallback = actionPressed && !handledVehAction && !handledGroundSwap;
+    this.stepPlayerCombat(p, suppressExchangeWeapon, actionReloadFallback);
     if ((p.controlFlags & CONTROL_FLAG_PRIMARY_TRIGGER) !== 0 && p.camoTimer > 0) {
       const active = p.weapons[p.weaponIndex];
       const dmg = active?.def.projectile?.damageEffect?.activeCamoDamage ?? 0.25;
@@ -2263,7 +2285,11 @@ export class WorldState {
     }
   }
 
-  stepPlayerCombat(p: PlayerWorldState, suppressExchangeWeapon = false): void {
+  stepPlayerCombat(
+    p: PlayerWorldState,
+    suppressExchangeWeapon = false,
+    actionReloadFallback = false,
+  ): void {
     if (p.dead) return;
     const prev = p.prevControlFlags;
     const cur = p.controlFlags;
@@ -2300,13 +2326,25 @@ export class WorldState {
       }
     }
 
-    // Exchange weapon (rising edge) — interrupts any in-progress reload (>50% completes 0x2d, else 0x2e).
-    // Suppressed on the same tick that 0x0040 handled vehicle enter/exit
-    // (pressing E sends flags=0x4040 = ACTION | EXCHANGE_WEAPON).
-    if (!suppressExchangeWeapon && rising(CONTROL_FLAG_EXCHANGE_WEAPON) && p.weapons.length > 1) {
-      const curWeapon = p.weapons[p.weaponIndex];
-      this.interruptWeaponReload(p, curWeapon);
-      p.weaponIndex = (p.weaponIndex + 1) % p.weapons.length;
+    // Exchange weapon (rising edge on X / 0x4000) — interrupts any in-progress reload
+    // (>50% completes 0x2d, else 0x2e). Suppressed whenever 0x0040 (action / E) is active
+    // so pressing E never swaps carried weapon slots.
+    const alreadySwitchedByInput = p.weaponIndexUpdatedByInput === true;
+    p.weaponIndexUpdatedByInput = false;
+    if (
+      !suppressExchangeWeapon &&
+      (cur & CONTROL_FLAG_ACTION) === 0 &&
+      rising(CONTROL_FLAG_EXCHANGE_WEAPON) &&
+      p.weapons.length > 1
+    ) {
+      const prevSlot = alreadySwitchedByInput
+        ? (p.weaponIndex + p.weapons.length - 1) % p.weapons.length
+        : p.weaponIndex;
+      const curWeapon = p.weapons[prevSlot];
+      if (!alreadySwitchedByInput) {
+        this.interruptWeaponReload(p, curWeapon);
+        p.weaponIndex = (p.weaponIndex + 1) % p.weapons.length;
+      }
       const nextWeapon = p.weapons[p.weaponIndex];
       if (nextWeapon) {
         this.pendingEvents.push({
@@ -2316,15 +2354,16 @@ export class WorldState {
           activeSlot: p.weaponIndex,
           weaponObjectId: nextWeapon.objectIndex,
           replacedWeaponObjectId: curWeapon ? curWeapon.objectIndex : 0,
+          isGroundSwap: false,
         });
       }
     }
 
     const active = p.weapons[p.weaponIndex];
     if (active) {
-      // Manual reload (R / 0x0400) or auto-reload on empty magazine
+      // Manual reload (R / 0x0400, or E / 0x0040 action-to-reload fallback per §4.2) or auto-reload on empty magazine
       const wantsManualReload =
-        (cur & CONTROL_FLAG_RELOAD) !== 0 &&
+        ((cur & CONTROL_FLAG_RELOAD) !== 0 || actionReloadFallback) &&
         active.roundsLoaded < active.def.magSize;
       const needsAutoReload = active.roundsLoaded <= 0;
       if (
@@ -2573,11 +2612,41 @@ export class WorldState {
       y: Number.isFinite(eye.y) ? eye.y : 0,
       z: Number.isFinite(eye.z) ? eye.z : 0,
     };
-    const safeDir: Vec3 = {
-      x: Number.isFinite(dir.x) ? dir.x : 1,
-      y: Number.isFinite(dir.y) ? dir.y : 0,
-      z: Number.isFinite(dir.z) ? dir.z : 0,
+    const rawDirX = Number.isFinite(dir.x) ? dir.x : 1;
+    const rawDirY = Number.isFinite(dir.y) ? dir.y : 0;
+    const rawDirZ = Number.isFinite(dir.z) ? dir.z : 0;
+    const dirLen = Math.hypot(rawDirX, rawDirY, rawDirZ);
+    const normDir: Vec3 =
+      dirLen > 1e-6
+        ? {
+            x: Math.fround(rawDirX / dirLen),
+            y: Math.fround(rawDirY / dirLen),
+            z: Math.fround(rawDirZ / dirLen),
+          }
+        : { x: 1, y: 0, z: 0 };
+
+    // Spawn forward of eye position outside the thrower's collision pill so the grenade
+    // never spawns inside the thrower's hitbox or clips into a wall/floor.
+    const desiredOffset = Math.fround(this.physics.bipedRadius + GRENADE_SPAWN_FORWARD_CLEARANCE);
+    let spawnOffset = desiredOffset;
+    const candidatePos: Vec3 = {
+      x: Math.fround(safeEye.x + normDir.x * desiredOffset),
+      y: Math.fround(safeEye.y + normDir.y * desiredOffset),
+      z: Math.fround(safeEye.z + normDir.z * desiredOffset),
     };
+    if (this.floorSampler) {
+      const wallHit = this.floorSampler.raycastWorld(safeEye, candidatePos);
+      if (wallHit && wallHit.t < 1) {
+        spawnOffset = Math.fround(Math.max(0.05, wallHit.t * desiredOffset - 0.05));
+      }
+    }
+    const minSpawnZ = Number.isFinite(p.floorZ) ? Math.fround(p.floorZ + 0.05) : -Infinity;
+    const spawnPos: Vec3 = {
+      x: Math.fround(safeEye.x + normDir.x * spawnOffset),
+      y: Math.fround(safeEye.y + normDir.y * spawnOffset),
+      z: Math.fround(Math.max(minSpawnZ, safeEye.z + normDir.z * spawnOffset)),
+    };
+
     const pvx = Number.isFinite(p.vx) ? p.vx : 0;
     const pvy = Number.isFinite(p.vy) ? p.vy : 0;
     const pvz = Number.isFinite(p.vz) ? p.vz : 0;
@@ -2585,11 +2654,11 @@ export class WorldState {
       id: this.allocateObjectIndex(),
       ownerIndex: p.playerIndex,
       def,
-      position: { x: safeEye.x, y: safeEye.y, z: safeEye.z },
+      position: { x: spawnPos.x, y: spawnPos.y, z: spawnPos.z },
       velocity: {
-        x: Math.fround(safeDir.x * GRENADE_THROW_SPEED + pvx),
-        y: Math.fround(safeDir.y * GRENADE_THROW_SPEED + pvy),
-        z: Math.fround(safeDir.z * GRENADE_THROW_SPEED + pvz),
+        x: Math.fround(normDir.x * GRENADE_THROW_SPEED + pvx),
+        y: Math.fround(normDir.y * GRENADE_THROW_SPEED + pvy),
+        z: Math.fround(normDir.z * GRENADE_THROW_SPEED + pvz),
       },
       ageTicks: 0,
       fuseTicks: -1,
@@ -3100,9 +3169,10 @@ export class WorldState {
         point: Vec3;
         isHead: boolean;
       } | null = null;
+      const selfGraceTicks = isGrenade ? GRENADE_SELF_COLLISION_GRACE_TICKS : 1;
       for (const victim of this.players.values()) {
         if (victim.dead) continue;
-        if (victim.playerIndex === proj.ownerIndex && proj.ageTicks === 0) continue;
+        if (victim.playerIndex === proj.ownerIndex && proj.ageTicks < selfGraceTicks) continue;
         const hit = this.rayCapsuleHit(prevPos, nextPos, victim);
         if (hit && (!bestUnitHit || hit.t < bestUnitHit.t)) {
           bestUnitHit = { victim, t: hit.t, point: hit.point, isHead: hit.isHead };
@@ -3222,12 +3292,13 @@ export class WorldState {
             if (isFrag) {
               const fuseSec = proj.def.fuseTimerMin > 0 ? proj.def.fuseTimerMin : 0.5;
               proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
-            } else if (isPlasma && proj.fuseTicks < 0) {
-              const speed = Math.hypot(proj.velocity.x, proj.velocity.y, proj.velocity.z);
-              if (speed < 0.05) {
-                const fuseSec = proj.def.fuseTimerMin > 0 ? proj.def.fuseTimerMin : 2.0;
-                proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
-              }
+            }
+          }
+          if (isPlasma && proj.fuseTicks < 0) {
+            const speed = Math.hypot(proj.velocity.x, proj.velocity.y, proj.velocity.z);
+            if (speed < 0.05) {
+              const fuseSec = proj.def.fuseTimerMin > 0 ? proj.def.fuseTimerMin : 2.0;
+              proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
             }
           }
           proj.ageTicks += 1;
@@ -5029,6 +5100,7 @@ export class WorldState {
             activeSlot: slot,
             weaponObjectId: groundObjIdx,
             replacedWeaponObjectId: prevWeapon.objectIndex,
+            isGroundSwap: true,
           });
         }
         this.pendingEvents.push({

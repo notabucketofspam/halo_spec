@@ -683,8 +683,7 @@ function flushWorldEvents(): void {
       } else if (!ev.isSwap) {
         // Non-swap ground weapon pickup: do NOT delete the ground weapon object;
         // tell haloce.exe to pick up the existing objectIndex (0x0a actionType=7, subParam=1).
-        // Do NOT send 0x1b (Unit Drop Weapon).
-        const picker = world.getPlayer(ev.playerIndex);
+        // Do NOT send 0x08 mid-life (FUN_00472020 is spawn/late-join only; §5.4) or 0x1b.
         const pkt0a = encodePlayerActionEvent0a({
           playerIndex: netPlayerIndex,
           subParam: 1,
@@ -698,17 +697,6 @@ function flushWorldEvents(): void {
           );
         }
         broadcastReliable(pkt0a);
-        if (picker) {
-          const weaponBind = buildWeaponBindFields(picker);
-          broadcastReliable(
-            encodePlayerUnitBind08({
-              playerIndex: netPlayerIndex,
-              bipedObjectIndex: picker.objectIndex,
-              weaponObjectIndices: weaponBind.weaponObjectIndices,
-              activeWeaponIndex: weaponBind.activeWeaponIndex,
-            }),
-          );
-        }
       }
     } else if (ev.type === "speed_multiplier_changed") {
       const p = world.getPlayer(ev.playerIndex);
@@ -784,33 +772,24 @@ function flushWorldEvents(): void {
         );
       }
     } else if (ev.type === "weapon_swapped") {
-      // Do NOT emit a duplicate 0x20 Weapon Create: ground weapons already exist
-      // on the client at ev.weaponObjectId. Send 0x0a swap and 0x08 updated slots.
-      // Never send 0x1b (Unit Drop Weapon) on passive weapon switch.
-      const swapper = world.getPlayer(ev.playerIndex);
-      const pkt0a = encodePlayerActionEvent0a({
-        playerIndex: netPlayerIndex,
-        subParam: 1,
-        actionType: ACTION_EVENT_WEAPON_SWAP,
-        targetObjectIndex: ev.weaponObjectId,
-        secondaryObjectIndex: ev.replacedWeaponObjectId,
-      });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x0a actionEvent type=swap p=${netPlayerIndex} target=${ev.weaponObjectId} secondary=${ev.replacedWeaponObjectId} len=${pkt0a.length}`,
-        );
-      }
-      broadcastReliable(pkt0a);
-      if (swapper) {
-        const weaponBind = buildWeaponBindFields(swapper);
-        broadcastReliable(
-          encodePlayerUnitBind08({
-            playerIndex: netPlayerIndex,
-            bipedObjectIndex: swapper.objectIndex,
-            weaponObjectIndices: weaponBind.weaponObjectIndices,
-            activeWeaponIndex: weaponBind.activeWeaponIndex,
-          }),
-        );
+      // Only ground weapon swaps (E within range) emit 0x0a (actionType=6, subParam=1).
+      // Carried weapon slot switches (X / 0x4000) are handled via client prediction and
+      // normal 0x26/0x29 state updates — never send 0x0a or mid-life 0x08 (which resets
+      // camera pitch to 0 and corrupts unit+0x2f2 per HALO_CE_NETWORK_SPEC.md §5.4).
+      if (ev.isGroundSwap) {
+        const pkt0a = encodePlayerActionEvent0a({
+          playerIndex: netPlayerIndex,
+          subParam: 1,
+          actionType: ACTION_EVENT_WEAPON_SWAP,
+          targetObjectIndex: ev.weaponObjectId,
+          secondaryObjectIndex: ev.replacedWeaponObjectId,
+        });
+        if (cli.verbose) {
+          console.log(
+            `[tx] 0x0a actionEvent type=swap p=${netPlayerIndex} target=${ev.weaponObjectId} secondary=${ev.replacedWeaponObjectId} len=${pkt0a.length}`,
+          );
+        }
+        broadcastReliable(pkt0a);
       }
     } else if (ev.type === "melee_attack") {
       const pkt0a = encodePlayerActionEvent0a({
@@ -832,11 +811,22 @@ function flushWorldEvents(): void {
       // Do NOT send 0x0a with actionType=13 (no-op default in `FUN_0047bee0`).
       const projObjIndex = ev.projectileId & 0x1ff;
       if (projObjIndex >= 1 && projObjIndex <= 510) {
+        const vLen = Math.hypot(ev.velocity.x, ev.velocity.y, ev.velocity.z);
+        const forward =
+          vLen > 1e-6
+            ? {
+                x: ev.velocity.x / vLen,
+                y: ev.velocity.y / vLen,
+                z: ev.velocity.z / vLen,
+              }
+            : { x: 1, y: 0, z: 0 };
         const pkt1e = encodeProjectileCreate1e({
           definitionIndex: ev.definitionIndex,
           objectIndex: projObjIndex,
           playerIndex: netPlayerIndex,
-          parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+          parentObjectIndex: ev.objectIndex & 0x1ff,
+          forward,
+          up: { x: 0, y: 0, z: 1 },
           position: ev.position,
           velocity: ev.velocity,
         });
