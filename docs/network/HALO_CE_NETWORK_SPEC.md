@@ -529,7 +529,7 @@ def xor_map_checksum(checksum: int, challenge: bytes) -> int:
     return int.from_bytes(buf, "little")
 ```
 
-### 3.3 Server Acceptance, Initial World Snapshot & First Spawn
+### 3.3 Server Acceptance, Initial World Snapshot & First Spawn `[Verified: haloceded.exe:0x004cd230, 0x004ca570, 0x004d1b70, 0x004ca2f0, 0x004ca230, 0x004d4840, 0x004ca4f0, 0x004cc440]`
 
 ```mermaid
 sequenceDiagram
@@ -541,21 +541,35 @@ sequenceDiagram
     S->>C: Ch1 0x22 (protocol parameters, 2-bit counter 0..3)
     S->>C: Ch1 0x21 (server info & 16-slot initial roster)
     S->>C: Ch0 0x0a (begin game confirmation, class 2)
-    Note over C: Load map & precache assets
-    C->>S: Ch0 class 5 ready packet
-    Note over S: Mark client slot ready (bit 2 / 0x04)#59; set server_state = 1
-    S->>C: Ch1 0x36 (MOTD, up to 255B ASCII)
-    S->>C: Ch1 0x1c..0x20 (existing world objects)
-    S->>C: Ch1 0x07 + remote updates + 0x15 + 0x08 (existing players)
-    S->>C: Ch1 0x10..0x14 (active gametype scoreboard)
-    S->>C: Ch1 0x1d (biped create) + 0x08 (player->biped & weapon bind)
+    Note over C: Load map & precache assets (sets DAT_006b47b0 = 1)
+    C->>S: Ch0 0x1a (client loaded / ready, class 5)
+    Note over S: Set slot bit 2 (0x04) ready; set server_state = 1 when all active slots ready
+    S->>C: Ch1 0x36 (MOTD, unicast, reliable prio 3)
+    S->>C: Ch1 0x20 (Pass 1, mask 0x04: all server-owned weapons FIRST)
+    S->>C: Ch1 0x1d/0x1c/0x1f/0x1e (Pass 2, mask 0x2b: bipeds, vehicles, equipment, projectiles)
+    S->>C: Ch1 0x07 + 0x25/0x27/0x28 (prio 1) + 0x15 (hf=0) + 0x08 (per existing ready player)
+    S->>C: Ch1 0x10..0x14 (active gametype scoreboard, vtable +0x90)
+    S->>C: Ch1 0x07 + 0x15 (hf=0) (broadcast new player to all ready clients incl. self)
+    Note over S: No "snapshot complete" packet; periodic unreliable 0x26/0x23/0x24/0x05 begin next tick
+    S->>C: Ch1 0x20 (weapons) + 0x1d (biped) + 0x08 (bind) (next respawn tick)
     C->>S: Ch1/2 0x0d (client input updates)
-    S->>C: Ch1/2 0x23 / 0x26 / 0x29 (first-frame state updates)
+    S->>C: Ch1/2 0x23 / 0x24 / 0x26 / 0x29 (periodic state updates)
 ```
+
+Exact `haloceded.exe` post-`CH0 0x1a` sequence (`FUN_004cd230` → `FUN_004ca570`):
+1. **Mark slot ready & send MOTD:** Sets client slot bit `2` (`*(uint16 *)(slot + 0xe) |= 0x04`), immediately enabling broadcasts via `FUN_004cc440` (which gates on `(flags & 0x06) == 0x06`), then sends **`0x36` (MOTD)** unicast (`FUN_004d1b70` → `FUN_004cc2f0`, Ch1 reliable, prio `3`).
+2. **Server state & player registration:** If `server_state != 1` and all active client slots (`0..15`) have bit `2` (`0x04`) set, sets `server_state = 1`. Registers the joining machine's player(s), sets `*(uint8 *)(slot + 0x50) = 1`, and adds them to the `0x15` stats table (`DAT_005bd898`).
+3. **Initial World Snapshot (`FUN_004ca2f0`, unicast to joining client):**
+   - **Pass 1 (`FUN_004ca230`, `object_type_mask = 0x04`):** Iterates all server-owned (`obj+0x04 == 0`) **`weapon` (`0x20`)** objects first (Ch1 reliable, prio `3`), ensuring weapon `object_index` slots exist before vehicles (`0x1c`) and player binds (`0x08`).
+   - **Pass 2 (`FUN_004ca230`, `object_type_mask = 0x2b`):** Iterates all server-owned (`obj+0x04 == 0`) **`biped` (`0x1d`), `vehicle` (`0x1c`), `equipment` (`0x1f`), and `projectile` (`0x1e`)** objects in object-table order (Ch1 reliable, prio `3`).
+   - **Existing ready players:** For each other ready machine (`(other_slot+0xe & 0x04) != 0`), sends **`0x07`** (`FUN_00471f70`, prio `3`), **`0x25` + `0x27` + `0x28`** (`FUN_004d4840`, Ch1 reliable, prio `1` baseline sync), **`0x15`** (`FUN_00461540(0)`, `hf = 0` full stats, prio `3`), and—only if the player has a live, non-dead unit (`unit != -1 && (unit+0x106 & 0x04) == 0`)—**`0x08`** (`FUN_00472020`, prio `3`).
+   - **Gametype scoreboard:** Calls `(*(code **)(DAT_005f5554 + 0x90))(0, client_machine)` to send **`0x10`–`0x14`** (Ch1 reliable).
+4. **Broadcast new player (`FUN_004ca4f0`):** Broadcasts **`0x07`** (`FUN_00471f70` → `FUN_004cc440`) and **`0x15`** (`FUN_00461540(0)`, `hf = 0`) for the newly joined player to **all** ready clients (including the joining client itself).
+5. **No "snapshot complete" sentinel:** Neither Channel 0 nor Channel 1 has a "snapshot complete" packet. Periodic unreliable updates (`0x26` via `FUN_004d4af0` → `FUN_004cc440`, `0x23`/`0x24` via `FUN_004d4290` → `FUN_004cc2f0`, `0x05`, etc.) begin on the next server tick once slot bit `2` (`0x04`) is set; the new player's own biped spawn (`0x20` + `0x1d` + `0x08` via `FUN_00472440`) occurs asynchronously on a subsequent tick.
 
 Client slot state flags:
 - Bit `1` (`0x02`): Connected / joined (pre-game `0x0e` accepted).
-- Bit `2` (`0x04`): Map loaded / in-game ready (set upon Channel 0 class `5` ready packet; cleared on map rotation).
+- Bit `2` (`0x04`): Map loaded / in-game ready (set upon Channel 0 `0x1a` class `5` ready packet; cleared on map rotation; gates all `FUN_004cc440` broadcasts).
 - Bit `4` (`0x10`): Alternate active/pending connection flag.
 
 ### 3.4 PGCR State Machine (`0x16`), `sv_map_reset` (`0x17`) & Map Rotation
@@ -607,6 +621,17 @@ Numeric rejection codes are **not** placed inside GT2 close packets. Instead, th
   3. **Optional `num_fields` Presence Bitmask:** Present **only** when `header_flag == 1`. 1 bit per body field (read before the header table for each element in `FUN_004f0980`).
   4. **Optional Header Table:** Present **only** when the descriptor defines a non-empty header table (`H_OBJ`, `H_UNIT`, `H_VEH`, `H_0D`, `H_CTF`, `H_PSTAT`, `H_ACT`, `H_RPOS`, `H_RP`). Header fields are **always** packed/unpacked with `param_2 == 0` (no baseline) in `FUN_004f0510` / `FUN_004f0ba0`.
   5. **Body Fields:** Every field (when `header_flag == 0`, unpacked with `param_2 == 0` via `FUN_004efea0`) or only fields whose presence bit is `1` (when `header_flag == 1`, unpacked with `param_2 != 0` baseline via `FUN_004eff10` / `FUN_004f0ae0`), in descriptor order.
+- **`haloce.exe` GT2 `0x68` (`FUN_004dc740`) Disconnect Triggers During Join `[Verified: haloce.exe:0x004dc740, 0x004de3d0, 0x004de5d0, 0x004dea80, 0x004decc0, 0x004dd760, 0x004f0780, 0x004f0980, 0x004f0ae0]`:**
+  - `FUN_004dc740()` (which sets `client_state+0xf20 = 1` and closes GT2 with `0x68`) has **only 5 callers** in `haloce.exe`: **`FUN_004decc0` (`0x004deddb`)** for Channel 1 bitstream frames, and 4 legacy Channel 0 class `4` handlers (`FUN_004dd160` @ `0x004dd1de`, `FUN_004df5e0` @ `0x004df671`, `FUN_004df690` @ `0x004df710`, `FUN_004df730` @ `0x004df7d3`).
+  - **No Channel 1 message handler (`0x36`, `0x1d`, `0x20`, `0x08`, `0x23`, `0x26`, etc.) calls `FUN_004dc740()` directly.** A Channel 1 packet triggers `0x68` **only** when `FUN_004decc0` hits one of these exact failures:
+    1. **Source address mismatch** (`local_cc[0] != *param_3`).
+    2. **Base header failure (`FUN_004efda0` → `FUN_004f0780`):** Fewer than `10` bits remaining in the frame (`7`b header + `3`b lookahead, or `13`b if `DAT_006b8240 == 1`), `message_type > 0x38`, or `element_count` outside `1..max_count`.
+    3. **Presence mask / header table failure (`FUN_004efe20` → `FUN_004f0980` / `FUN_004f0ba0`):** Bitstream EOF before the presence mask or header table completes.
+    4. **Unhandled state/opcode or body-unpack failure (`local_98 != 1 || local_97 != 1` after `FUN_004dd760`):**
+       - **Pre-load timing (`DAT_006b47b0 != 1`):** Before the client finishes map load (`DAT_006b47b0 == 1`), `FUN_004dd760` only dispatches `{0x06, 0x0b, 0x0f, 0x1a, 0x21, 0x22, 0x35}`. Sending any in-game snapshot packet (`0x36`, `0x1c`–`0x20`, `0x07`, `0x08`, `0x10`–`0x15`, `0x23`, `0x26`, etc.) before `CH0 0x1a` leaves `local_97 == 0` and immediately triggers `0x68`.
+       - **Server-only opcodes (`0x0d`, `0x34`, `0x37`):** Hit `default:` in `FUN_004dd760`, leaving `local_97 == 0` → `0x68`.
+       - **Body codec returns `< 1` (`FUN_004f0ae0` → `FUN_004efea0`/`FUN_004eff10`):** Caused by bitstream EOF (`frame_len` too short or `DAT_00636a08` mode mismatch on Kind 21/22/26 codecs). Note: **`fixed_width_normal_8bit` (`0x004ee380`), `point3d` (`0x004ed930`), and `locality_reference_position` (`0x004ee7e0`) perform NO value-range rejection** and never trigger `0x68` on degenerate angles or coordinates (parallel `forward`/`up` in `0x1d`/`0x20` only degrades basis math in `FUN_004052c0`/`FUN_00401990`).
+    5. **Trailing-bytes trap (`FUN_004de5d0`, `while (remaining_bits > 7)`):** If `frame_len` is even 1 byte larger than `ceil((12 + msg_bits) / 8)` (or a `DAT_00636a08` mode mismatch / oversized `Kind 5` string length in `0x004ec7b0` leaves unread bytes), `FUN_004de5d0` starts another loop iteration on the trailing bytes, failing in `FUN_004f0780` (`< 10` bits) or `FUN_004deb00` and triggering `0x68`.
 - **`DAT_00636a08` (`haloce.exe`) / `DAT_005ac3e0` (`haloceded.exe`) Mode Switch Inventory (`[Verified: haloce.exe:0x00636a08, haloceded.exe:0x005ac3e0]`):**
   - **All Xrefs (`10` in `haloce.exe`, `11` in `haloceded.exe`):**
     - Writers (`2` each): client challenge `0x04` handler (`FUN_004df050` @ `0x004df0de` / `FUN_004c6460` @ `0x004c64ee`: `mode = (uint)(sv_public == 1)`) and host startup (`FUN_004e7730` @ `0x004e7799` / `FUN_004cf2e0` @ `0x004cf383`).
@@ -917,7 +942,9 @@ Numeric rejection codes are **not** placed inside GT2 close packets. Instead, th
 ### 5.4 Player, Roster & Vehicle Updates (`0x07`–`0x0a`, `0x0d`, `0x1a`, `0x21`–`0x2a`)
 
 - **`0x07` (Player Add / Sync, `77`b):** `[integer_small (machine slot), integer_large (player datum), player_index, integer_large (player info)]`
-- **`0x08` (Player Unit / Vehicle / Weapon Bind, `haloce.exe` `FUN_0047a7b0` / `0x00623e00`, `haloceded.exe` `FUN_00472020`):** `[player_index (5b), object_index (biped, 9b), integer_large (32b), object_index (parent/vehicle, 9b), integer_medium (seat_index, 16b), object_index × 4 (weapon slots, 36b), integer_medium (active weapon idx, 16b), integer_medium × 2 (32b)]` — In `haloceded.exe`, `FUN_00472020` has **only two callers**: player spawn (`FUN_00472440`) and late-join initial snapshot (`FUN_004ca2f0`, which populates `parent` and `seat_index` if the existing player is seated in a vehicle). **Never send `0x08` mid-life on vehicle enter or exit:** `FUN_0047a7b0` unconditionally writes `*(uint16 *)(biped + 0x2f2) = 0xffff` without calling `FUN_004f9f20` to detach an already-drawn weapon (`w0 + 0x11c == biped`), causing `FUN_0056fd40` -> `FUN_00570da0` -> `FUN_00570de0` -> `FUN_004f9540` on subsequent vehicle exit to set `w0->next_sibling (+0x114) = biped->first_child (+0x118) = w0` and hang/crash `haloce.exe` inside `FUN_004fbbc0`.
+- **`0x08` (Player Unit / Vehicle / Weapon Bind, `[Verified: haloce.exe:0x0047a7b0, 0x00623e00, haloceded.exe:0x00472020]`):** `[player_index (5b), object_index (biped, 9b), integer_large (32b), object_index (parent/vehicle, 9b), integer_medium (seat_index, 16b), object_index × 4 (weapon slots, 36b), integer_medium (active weapon idx, 16b), integer_medium × 2 (32b)]` — In `haloceded.exe`, `FUN_00472020` has **only two callers**: player spawn (`FUN_00472440`) and late-join initial snapshot (`FUN_004ca2f0`, which populates `parent` and `seat_index` if the existing player is seated in a vehicle).
+  - **Preconditions (`haloce.exe:0x0047a7b0`):** Requires `header_flag == 0` (`hf == 1` is silently discarded via `FUN_004eff80`). Both `player_index` (must already exist via `0x07`) and `biped` `object_index` (must already exist via `0x1d`/`0x1c` and pass `FUN_004fa7d0(biped, 3)`) must resolve or `FUN_0047a7b0` silently no-ops (no `0x68` disconnect). For each of the 4 carried weapon slots (`unit+0x2f8[0..3]`), if `weapon_index == 0` or unresolved, `FUN_0047a7b0` sets `unit+0x2f8[i] = -1` instead of calling `FUN_00570b00`; similarly, if `parent != 0 && parent != -1` resolves, it calls `FUN_00569e30(biped, vehicle, (int16)seat_index)`. Therefore, **`0x20` (weapons), `0x1c` (vehicle, if seated), `0x1d` (biped), and `0x07` (player) must precede `0x08`**, though missing objects never trigger `0x68`.
+  - **Never send `0x08` mid-life on vehicle enter or exit:** `FUN_0047a7b0` unconditionally writes `*(uint16 *)(biped + 0x2f2) = 0xffff` without calling `FUN_004f9f20` to detach an already-drawn weapon (`w0 + 0x11c == biped`), causing `FUN_0056fd40` -> `FUN_00570da0` -> `FUN_00570de0` -> `FUN_004f9540` on subsequent vehicle exit to set `w0->next_sibling (+0x114) = biped->first_child (+0x118) = w0` and hang/crash `haloce.exe` inside `FUN_004fbbc0`.
 - **`0x09` (Unit Vehicle Exit, `haloce.exe` `FUN_0056fb00` / `0x00636278`, `haloceded.exe` `FUN_0051e300`, `10`b body / `29`b framed = `4` bytes):** `[object_index (biped, 9b), boolean (immediate_exit, 1b)]` — **`0x09` is strictly vehicle EXIT and is NEVER sent on vehicle enter.** In `haloce.exe` `FUN_0056fb00`, looks up `pvVar1 = object_table[object_index]` and:
   - When `immediate_exit == 0` (`haloceded.exe` `FUN_0050b0c0` / `FUN_0051e400` voluntary exit): calls `FUN_0056fb70()` to play the `0x1b` exit animation (`FUN_005688e0` `case 0x1b` then calls `FUN_0056fd40(biped, 1, 1, 1)`), or falls back immediately to `FUN_0056fd40(pvVar1, 0, 1, 0)` if `FUN_0056fb70()` returns `0`.
   - When `immediate_exit == 1` (`haloceded.exe` `FUN_0051e5d0` / overturned ejection in `FUN_0050b0c0` / teleport `FUN_00470280` / death `FUN_00519430`): calls `FUN_0056fd40(pvVar1, 0, 1, 0)` directly, detaching `biped + 0x11c = 0xffffffff`, clearing `biped + 0x2f0 = 0xffff`, re-drawing the stowed weapon via `FUN_00570da0`, and flushing local prediction history via `FUN_004ea830`.
@@ -955,7 +982,7 @@ Numeric rejection codes are **not** placed inside GT2 close packets. Instead, th
     - For `d > 0`, `FUN_0050b5d0` applies upward spring-damper force `F_n = ((d / phys.ground_depth [+0x24]) * g - v_n * phys.ground_damp_fraction [+0x28]) * phys.mass [+0x08]` (with `g = _DAT_00637be4 = 0.003565177f` wu/tick²). At flat-ground equilibrium against `F_g = -phys.gravity_scale [+0x1c] * g * phys.mass` across `N` supporting points (`d_eq = (phys.gravity_scale / N) * phys.ground_depth`), `object+0x5c.z` rests at `floorZ + max_i(mp[i].radius - mp[i].position.z) + phys.center_of_mass.z - d_eq`. Clamping `object+0x5c.z` directly to `floorZ` places the center of mass on the floor plane, burying the wheels/chassis by `max_i(mp[i].radius - mp[i].position.z) + phys.center_of_mass.z`.
     - For hover/antigrav vehicles (`phys+0x68`/`0x6c` `powered_mass_points`, stride `0x80`, flag `0x40` at `pmp+0x20`, e.g. Ghost), `FUN_0050b5d0` casts a downward ray `(0, 0, -1)` of length `L = pmp.antigrav_height (+0x2c) + mp.radius (+0x68)` from `p_world`, computing clearance `h = hit_t * L - mp.radius` and applying upward force proportional to `((1 - h / antigrav_height)^2 * g - v_n * pmp.antigrav_damp_fraction (+0x30)) * pmp.antigrav_strength (+0x24) * phys.mass`, suspending `p_world.z` above `floorZ + mp.radius` by up to `pmp.antigrav_height`.
 - **`0x25` / `0x26` (`H_ACT` = **12 bits** `[player_index (5b), update_id (6b), remote_player_action_update_baseline_id (1b)]`; `0x26` has `max_count = 16`, `[Verified: haloce.exe:0x00635120, 0x00635210, haloceded.exe:0x005aaaf8, 0x005aabe8]`):** `[update_tick_count (5b), control_flags (10b), fixed_width_normal_8bit (40b PC / 16b public), digital_throttle (4b), fixed_width_1bit (1b), fixed_width_weapon_index (3b), fixed_width_grenade_index (2b)]` (`65`b PC / `41`b public body per element). Note that after the `12`b outer frame prefix + `7`b base header + `4`b `(element_count - 1)` + `12`b `H_ACT` (`5`b `player_index` + `6`b `update_id` + `1`b `baseline_id`), `update_tick_count` naturally begins at **bit `35` (`byte[4] >> 3`)** with **zero padding bits** (`12 + 7 + 4 + 12 = 35`; `N = 1` full sync is `35 + 65 = 100` bits = `13` bytes in PC mode, or `35 + 41 = 76` bits = `10` bytes in public mode).
-  - **Client movement gate (`haloce.exe`):** `FUN_00476c30()` (normal-tick local player movement → `FUN_00566eb0()`) is gated behind `FUN_00475c90()`, which returns `0` while `DAT_00692ea0` remains `-1`. Only the `0x26` handler (`FUN_004dd160`) calls `FUN_00476070()` to advance `DAT_00692ea0` to `update_id`. Note `element_count` on the wire is encoded as `N - 1` (`0` = 1 element); `FUN_004dd160` zero-pads any remaining slots up to `*(short *)(param_1 + 0xcf4)` before calling `FUN_00476070()`. During live play, `0x26` is sent unreliable at 30 Hz (`33.3 ms`) after an initial reliable `0x26` (`hf = 0`).
+  - **Client handler (`haloce.exe:0x004e9030` → `0x004e99d0`, `[Verified: haloce.exe:0x004dd760]`):** `case 0x26` dispatches to `FUN_004e9030` (not `FUN_004dd160`, which is a legacy Channel 0 class `4` handler called by `FUN_004df5e0`). On `hf == 0`, unpacks via `FUN_004efea0`; on `hf == 1`, unpacks directly via `FUN_004f0ae0` against `player+0xf0` and unconditionally sets `local_97 = 1`. Silently ignores unknown/local players (`player+0x02 != -1`) and never calls `FUN_004dc740` directly. During live play, `0x26` is batched in `haloceded.exe:0x004d4aa0` and flushed via `FUN_004d4af0` → `FUN_004cc440` (reliable on baseline rollover, unreliable otherwise).
 - **`0x27` (`H_RPOS` = **14 bits** `[player_index (5b), update_id (6b), remote_player_update_sequence_number (3b)]`, `[Verified: haloce.exe:0x006352b8, 0x00635300]`):** `[locality_reference_position]`
 - **`0x28` (`H_RPOS` = **14 bits**, `[Verified: haloce.exe:0x00635348, haloceded.exe:0x005aad20]`):** `[object_index, locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2 (40b PC / 16b public each)]`
 - **`0x29` (`H_RP` = **15 bits** `[player_index (5b), update_id (6b), remote_player_action_update_baseline_id (1b), remote_player_update_sequence_number (3b)]`, `[Verified: haloce.exe:0x006353e0, 0x00635438, haloceded.exe:0x005aadb8, 0x005aae10]`):** Same 7 leading action fields as `0x25` + `[locality_reference_position]` (`hf=0` framed: `192`b / `24`B in PC mode, `150`b / `19`B in public mode).
