@@ -16,7 +16,6 @@ import { parseBitstreamHeader } from "./net/bitstream.js";
 import {
   ACTION_EVENT_ENTER_VEHICLE_A,
   ACTION_EVENT_FLIP_VEHICLE,
-  ACTION_EVENT_GRENADE,
   ACTION_EVENT_MELEE,
   ACTION_EVENT_PICKUP,
   ACTION_EVENT_WEAPON_SWAP,
@@ -26,6 +25,8 @@ import {
   HUD_EVENT_KILLED,
   HUD_EVENT_NONE_HANDLE,
   HUD_EVENT_SUICIDE,
+  HUD_PICKUP_OFFSET_GRENADE,
+  HUD_PICKUP_OFFSET_STANDARD,
   MSG_CLIENT_INPUT,
   MSG_HUD_CHAT,
   MSG_PLAYER_TEAM_CHANGE,
@@ -51,25 +52,27 @@ import {
   encodePlayerStats15,
   encodePlayerTeamChange1a,
   encodePlayerUnitBind08,
+  encodeProjectileCreate1e,
+  encodeProjectileDetonate30,
   encodeRaceScoreboard14,
   encodeRemotePlayerActionUpdate26,
   encodeRemotePlayerState29,
   encodeRemotePlayerVehiclePos28,
   encodeRemotePlayerVehicleState2a,
   encodeSlayerScoreboard10,
-  encodeUnitActiveWeapon1b,
   encodeUnitCreate1d,
   encodeUnitStateUpdate0c,
   encodeUnitUpdate04,
   encodeUnitVehicleEnterExit09,
-  encodeVehicleCreate1e,
   encodeVehicleUpdate05,
   encodeWeaponCreate20,
   encodeWeaponReload2b,
+  encodeWeaponReloadComplete2d,
+  encodeWeaponReloadInterrupt2e,
+  encodeWeaponReloadScavenge2c,
 } from "./game/messages.js";
 import {
   buildInitialSnapshotPlan,
-  buildPlayerActiveWeaponPacket,
   buildPlayerWeaponCreatePackets,
   buildWeaponBindFields,
 } from "./game/snapshot.js";
@@ -368,7 +371,21 @@ function flushWorldEvents(): void {
   }
   for (const ev of events) {
     if (ev.type === "projectile_detonated") {
-      broadcastReliable(encodeObjectDelete00(ev.projectileId & 0x1ff));
+      // Broadcast reliable 0x30 (Projectile Detonate) — NOT 0x00 Object Delete —
+      // so haloce.exe plays the explosion effect/sound and deletes the projectile cleanly (§5.3).
+      const projObjIndex = ev.projectileId & 0x1ff;
+      if (ev.usesObjectIndex !== false && projObjIndex >= 1 && projObjIndex <= 510) {
+        const pkt30 = encodeProjectileDetonate30({
+          objectIndex: projObjIndex,
+          position: ev.position,
+        });
+        if (cli.verbose) {
+          console.log(
+            `[tx] 0x30 projectileDetonate type=${ev.grenadeType} obj=${projObjIndex} pos=(${ev.position.x.toFixed(2)},${ev.position.y.toFixed(2)},${ev.position.z.toFixed(2)}) len=${pkt30.length}`,
+          );
+        }
+        broadcastReliable(pkt30);
+      }
       continue;
     }
     if (ev.type === "item_spawned") {
@@ -482,12 +499,26 @@ function flushWorldEvents(): void {
       continue;
     }
     if (ev.type === "weapon_reloaded") {
+      // Broadcast reliable 0x2d (Reload Complete) followed by reliable full (hf=0) 0x03 weapon update (§4.2, §5.3).
+      const pkt2d = encodeWeaponReloadComplete2d({
+        objectIndex: ev.weaponObjectId,
+        magazineIndex: ev.magazineIndex ?? 0,
+        roundsUnloaded: ev.roundsReserve,
+        roundsLoaded: ev.roundsLoaded,
+      });
+      if (cli.verbose) {
+        console.log(
+          `[tx] 0x2d weaponReloadComplete obj=${ev.weaponObjectId} mag=${ev.magazineIndex ?? 0} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt2d.length}`,
+        );
+      }
+      broadcastReliable(pkt2d);
+
       const p = world.getPlayer(ev.playerIndex);
       const pkt03 = encodeObjectWeaponUpdate03({
         objectIndex: ev.weaponObjectId,
         headerField1: 0,
         headerField2: 0,
-        headerFlag: false,
+        headerFlag: true,
         position: p ? p.position : { x: 0, y: 0, z: 0 },
         velocity: { x: 0, y: 0, z: 0 },
         field2: ev.roundsReserve,
@@ -496,9 +527,57 @@ function flushWorldEvents(): void {
       });
       if (cli.verbose) {
         console.log(
-          `[tx] 0x03 weaponReload obj=${ev.weaponObjectId} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt03.length} hex=${pkt03.toString("hex")}`,
+          `[tx] 0x03 weaponUpdate (reload) obj=${ev.weaponObjectId} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt03.length}`,
         );
       }
+      broadcastReliable(pkt03);
+      continue;
+    }
+    if (ev.type === "weapon_reload_interrupted") {
+      const pkt2e = encodeWeaponReloadInterrupt2e({
+        objectIndex: ev.weaponObjectId,
+        magazineIndex: ev.magazineIndex,
+        roundsUnloaded: ev.roundsReserve,
+        roundsLoaded: ev.roundsLoaded,
+      });
+      if (cli.verbose) {
+        console.log(
+          `[tx] 0x2e weaponReloadInterrupt obj=${ev.weaponObjectId} mag=${ev.magazineIndex} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt2e.length}`,
+        );
+      }
+      broadcastReliable(pkt2e);
+      continue;
+    }
+    if (ev.type === "weapon_reload_scavenged") {
+      const pkt2c = encodeWeaponReloadScavenge2c({
+        objectIndex: ev.weaponObjectId,
+        magazineIndex: ev.magazineIndex,
+        roundsAdded: ev.roundsAdded,
+      });
+      if (cli.verbose) {
+        console.log(
+          `[tx] 0x2c weaponReloadScavenge obj=${ev.weaponObjectId} mag=${ev.magazineIndex} added=${ev.roundsAdded} len=${pkt2c.length}`,
+        );
+      }
+      broadcastReliable(pkt2c);
+      continue;
+    }
+    if (ev.type === "weapon_age_updated") {
+      // Always send reliable full (hf=0) 0x03 when plasma battery age updates,
+      // since haloce.exe ignores age on hf=1 delta 0x03 (§5.3).
+      const p = world.getPlayer(ev.playerIndex);
+      const depletion = Math.max(0, Math.min(1, 1 - ev.age));
+      const pkt03 = encodeObjectWeaponUpdate03({
+        objectIndex: ev.weaponObjectId,
+        headerField1: 0,
+        headerField2: 0,
+        headerFlag: true,
+        position: p ? p.position : { x: 0, y: 0, z: 0 },
+        velocity: { x: 0, y: 0, z: 0 },
+        field2: 0,
+        field3: 0,
+        field4: Math.max(0, Math.min(63, Math.round(depletion * 63))),
+      });
       broadcastReliable(pkt03);
       continue;
     }
@@ -562,10 +641,13 @@ function flushWorldEvents(): void {
         const pickerSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
         if (pickerSlot) {
           const pickerPeer = peers.get(pickerSlot.peerId);
+          const isGrenade = ev.kind === "frag_grenade" || ev.kind === "plasma_grenade";
           pickerPeer?.sendReliablePayload(
             encodeHudItemPickup06({
               definitionIndex: ev.definitionIndex,
-              pickupType: 0,
+              messageIndexOffset: isGrenade
+                ? HUD_PICKUP_OFFSET_GRENADE
+                : HUD_PICKUP_OFFSET_STANDARD,
               count: ev.count ?? 1,
             }),
           );
@@ -593,8 +675,8 @@ function flushWorldEvents(): void {
         }
       } else if (!ev.isSwap) {
         // Non-swap ground weapon pickup: do NOT delete the ground weapon object;
-        // tell haloce.exe to pick up the existing objectIndex (0x0a actionType=7),
-        // then bind updated weapon slots (0x08) and active weapon (0x1b).
+        // tell haloce.exe to pick up the existing objectIndex (0x0a actionType=7, subParam=1).
+        // Do NOT send 0x1b (Unit Drop Weapon).
         const picker = world.getPlayer(ev.playerIndex);
         const pkt0a = encodePlayerActionEvent0a({
           playerIndex: netPlayerIndex,
@@ -617,13 +699,6 @@ function flushWorldEvents(): void {
               bipedObjectIndex: picker.objectIndex,
               weaponObjectIndices: weaponBind.weaponObjectIndices,
               activeWeaponIndex: weaponBind.activeWeaponIndex,
-            }),
-          );
-          broadcastReliable(
-            encodeUnitActiveWeapon1b({
-              unitObjectIndex: picker.objectIndex,
-              weaponObjectIndex: ev.itemObjectId,
-              flag: true,
             }),
           );
         }
@@ -684,8 +759,8 @@ function flushWorldEvents(): void {
       );
     } else if (ev.type === "weapon_swapped") {
       // Do NOT emit a duplicate 0x20 Weapon Create: ground weapons already exist
-      // on the client at ev.weaponObjectId. Send 0x0a swap, 0x08 updated slots,
-      // and 0x1b active weapon so haloce.exe equips the picked-up weapon in-hand.
+      // on the client at ev.weaponObjectId. Send 0x0a swap and 0x08 updated slots.
+      // Never send 0x1b (Unit Drop Weapon) on passive weapon switch.
       const swapper = world.getPlayer(ev.playerIndex);
       const pkt0a = encodePlayerActionEvent0a({
         playerIndex: netPlayerIndex,
@@ -711,13 +786,6 @@ function flushWorldEvents(): void {
           }),
         );
       }
-      broadcastReliable(
-        encodeUnitActiveWeapon1b({
-          unitObjectIndex: ev.objectIndex,
-          weaponObjectIndex: ev.weaponObjectId,
-          flag: true,
-        }),
-      );
     } else if (ev.type === "melee_attack") {
       const pkt0a = encodePlayerActionEvent0a({
         playerIndex: netPlayerIndex,
@@ -738,7 +806,7 @@ function flushWorldEvents(): void {
       // Do NOT send 0x0a with actionType=13 (no-op default in `FUN_0047bee0`).
       const projObjIndex = ev.projectileId & 0x1ff;
       if (projObjIndex >= 1 && projObjIndex <= 510) {
-        const pkt1e = encodeVehicleCreate1e({
+        const pkt1e = encodeProjectileCreate1e({
           definitionIndex: ev.definitionIndex,
           objectIndex: projObjIndex,
           playerIndex: netPlayerIndex,
@@ -900,7 +968,7 @@ function flushWorldEvents(): void {
       }
       broadcastReliable(encodeObjectDelete00(ev.oldObjectIndex));
       // Create starting weapons (0x20) BEFORE biped (0x1d) and bind (0x08),
-      // matching §3.3 / FUN_00472440, then activate primary weapon via 0x1b.
+      // matching §3.3 / FUN_00472440. Never send 0x1b (Unit Drop Weapon) on respawn.
       if (respawned) {
         for (const pkt of buildPlayerWeaponCreatePackets(respawned)) {
           sendSnapshotPacket((b) => broadcastReliable(b), pkt.msgId, pkt.payload);
@@ -933,10 +1001,6 @@ function flushWorldEvents(): void {
       }
       broadcastReliable(pkt08);
       if (respawned) {
-        const pkt1b = buildPlayerActiveWeaponPacket(respawned);
-        if (pkt1b) {
-          sendSnapshotPacket((b) => broadcastReliable(b), pkt1b.msgId, pkt1b.payload);
-        }
         const respawnSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
         if (respawnSlot) {
           const respawnPeer = peers.get(respawnSlot.peerId);

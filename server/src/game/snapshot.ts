@@ -6,10 +6,10 @@
  * 1. `0x36` MOTD (unicast)
  * 2. Pass 1 (`0x20`): ALL server-owned weapons first (map spawners + existing players' weapons)
  * 3. Pass 2 (`0x1d` / `0x1c` / `0x1f` / `0x1e`): existing live bipeds, vehicles, equipment, projectiles
- * 4. Existing players: `0x07` -> `0x15` -> `0x08` (+ `0x1b` if unseated)
+ * 4. Existing players: `0x07` -> `0x15` -> `0x08`
  * 5. `0x10` Slayer scoreboard (field 0 = teamScores, field 1 = playerScores)
  * 6. New player registration (joining peer + broadcast): `0x07` + `0x15`
- * 7. New player spawn (joining peer + broadcast): `0x20` -> `0x1d` -> `0x08` (+ `0x1b`)
+ * 7. New player spawn (joining peer + broadcast): `0x20` -> `0x1d` -> `0x08`
  * 8. Initial `0x26` action baseline (unicast)
  */
 
@@ -22,7 +22,6 @@ import {
   encodePlayerUnitBind08,
   encodeRemotePlayerActionUpdate26,
   encodeSlayerScoreboard10,
-  encodeUnitActiveWeapon1b,
   encodeUnitCreate1d,
   encodeVehicleCreate1c,
   encodeVehicleCreate1e,
@@ -78,21 +77,6 @@ export function buildPlayerWeaponCreatePackets(p: PlayerWorldState): SnapshotPac
       roundsReserve: w.roundsReserve,
     }),
   }));
-}
-
-export function buildPlayerActiveWeaponPacket(p: PlayerWorldState): SnapshotPacket | null {
-  const active = p.weapons[p.weaponIndex];
-  if (!active) {
-    return null;
-  }
-  return {
-    msgId: 0x1b,
-    payload: encodeUnitActiveWeapon1b({
-      unitObjectIndex: p.objectIndex,
-      weaponObjectIndex: active.objectIndex,
-      flag: true,
-    }),
-  };
 }
 
 /**
@@ -221,7 +205,7 @@ export function buildInitialSnapshotPlan(
     });
   }
 
-  // 4. Existing ready players: `0x07` -> `0x15` -> `0x08` (+ `0x1b` if unseated)
+  // 4. Existing ready players: `0x07` -> `0x15` -> `0x08` (never send `0x1b` on spawn/snapshot — `0x1b` is Unit Drop Weapon)
   for (const existing of existingPlayers) {
     const netPlayerIndex = existing.playerIndex + 1;
     if (snapshotSteps >= 3) {
@@ -261,10 +245,6 @@ export function buildInitialSnapshotPlan(
           activeWeaponIndex: weaponBind.activeWeaponIndex,
         }),
       });
-      if (!seatedVeh) {
-        const pkt1b = buildPlayerActiveWeaponPacket(existing);
-        if (pkt1b) unicastPackets.push(pkt1b);
-      }
     }
   }
 
@@ -301,7 +281,7 @@ export function buildInitialSnapshotPlan(
     });
   }
 
-  // 7. New player spawn: `0x20` (weapons) -> `0x1d` (biped) -> `0x08` (bind) (+ `0x1b`)
+  // 7. New player spawn: `0x20` (weapons) -> `0x1d` (biped) -> `0x08` (bind)
   if (snapshotSteps >= 6) {
     broadcastPackets.push(...buildPlayerWeaponCreatePackets(spawned));
   }
@@ -330,8 +310,6 @@ export function buildInitialSnapshotPlan(
         activeWeaponIndex: weaponBind.activeWeaponIndex,
       }),
     });
-    const pkt1b = buildPlayerActiveWeaponPacket(spawned);
-    if (pkt1b) broadcastPackets.push(pkt1b);
   }
 
   // 8. Initial `0x26` action baseline (unicast)

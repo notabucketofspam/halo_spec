@@ -56,7 +56,9 @@ export const MSG_GAME_ENGINE_STATE = 0x16;
 export const MSG_MAP_RESET = 0x17;
 export const MSG_HUD_GAME_EVENT = 0x18;
 export const MSG_PLAYER_TEAM_CHANGE = 0x1a;
-export const MSG_UNIT_ACTIVE_WEAPON = 0x1b;
+export const MSG_UNIT_DROP_WEAPON = 0x1b;
+/** @deprecated Renamed to `MSG_UNIT_DROP_WEAPON` per §5.3 (`haloce.exe` `FUN_005714b0`). */
+export const MSG_UNIT_ACTIVE_WEAPON = MSG_UNIT_DROP_WEAPON;
 export const MSG_VEHICLE_CREATE_1C = 0x1c;
 export const MSG_UNIT_CREATE = 0x1d;
 export const MSG_VEHICLE_CREATE = 0x1e;
@@ -69,8 +71,19 @@ export const MSG_REMOTE_PLAYER_ACTION_UPDATE = 0x26;
 export const MSG_REMOTE_PLAYER_VEHICLE_POS = 0x28;
 export const MSG_REMOTE_PLAYER_STATE = 0x29;
 export const MSG_REMOTE_PLAYER_VEHICLE_STATE = 0x2a;
-export const MSG_WEAPON_RELOAD_EVENT = 0x2b;
+export const MSG_WEAPON_RELOAD_START = 0x2b;
+/** @deprecated Alias for `MSG_WEAPON_RELOAD_START`. */
+export const MSG_WEAPON_RELOAD_EVENT = MSG_WEAPON_RELOAD_START;
+export const MSG_WEAPON_RELOAD_SCAVENGE = 0x2c;
+export const MSG_WEAPON_RELOAD_COMPLETE = 0x2d;
+export const MSG_WEAPON_RELOAD_INTERRUPT = 0x2e;
+export const MSG_PROJECTILE_DETONATE = 0x30;
 export const MSG_MOTD = 0x36;
+
+/** `0x06` `message_index_offset` signed int8 values (spec §5.5). */
+export const HUD_PICKUP_OFFSET_STANDARD = 0;
+export const HUD_PICKUP_OFFSET_AMMO = 1;
+export const HUD_PICKUP_OFFSET_GRENADE = -1;
 
 /** `0x0a` `action_type` values (spec §5.4). */
 export const ACTION_EVENT_USE = 5;
@@ -385,22 +398,27 @@ export function decodeSlayerScoreboard10(buf: Uint8Array): SlayerScoreboard10 | 
 }
 
 export interface HudItemPickup06 {
-  definitionIndex: number; // 32b (+0x00: item/weapon tag datum, `this` in FUN_004b17f0)
-  pickupType: number; // 8b integer_small (+0x04: slot-match category/type `unaff_BL` in FUN_004b1870)
-  count: number; // 16b integer_medium (+0x06: `%d` count added to `piVar4+0x88` in FUN_004b17f0)
+  definitionIndex: number; // 32b (+0x00: item/weapon tag datum -> slot+0x84)
+  /** 8b signed int8 (+0x04: HUD string index offset: 0 = standard, 1 = ammo, -1 = grenade auto-plural). */
+  messageIndexOffset?: number;
+  /** @deprecated Alias for `messageIndexOffset`. */
+  pickupType?: number;
+  count: number; // 16b signed int16 (+0x06: `%d` count accumulated into slot+0x88)
 }
 
 /**
- * `0x06` (HUD Item / Pickup Notification, unicast, 56 bits):
- * `[definition_index (32b), integer_small (8b, pickupType), integer_medium (16b, count)]`.
- * Verified against `haloce.exe` `FUN_004b15f0` -> `FUN_004b17f0` -> `FUN_004b1870`:
- * field 1 (`+0x04`) is the slot-matching byte (`0` for standard pickups) and
- * field 2 (`+0x06`) is the `%d` quantity shown in `"Picked up %d frag grenades"`.
+ * `0x06` (HUD Item / Pickup Notification, unicast, 56b body / 75b = 10B framed, `hf=0`):
+ * `[definition_index (32b), message_index_offset (signed int8, 8b), count (signed int16, 16b)]`.
+ * Verified against `haloce.exe` `FUN_004b15f0` -> `FUN_004b17f0` -> `FUN_004b1870` -> `FUN_004b1940` (§5.5):
+ * - `messageIndexOffset = 0`: standard weapon/equipment pickup
+ * - `messageIndexOffset = 1`: ammo pickup
+ * - `messageIndexOffset = -1` (`0xff`): grenade pickup (auto-pluralizes `"Picked up %d frag grenades"`)
  */
 export function encodeHudItemPickup06(p: HudItemPickup06): Buffer {
+  const offset = p.messageIndexOffset ?? p.pickupType ?? HUD_PICKUP_OFFSET_STANDARD;
   return frameBitstreamPacket(MSG_HUD_ITEM_PICKUP, 0, (w) => {
     w.writeUint32(p.definitionIndex >>> 0);
-    w.writeUint8(p.pickupType & 0xff);
+    w.writeUint8(offset & 0xff);
     w.writeUint16(p.count & 0xffff);
   });
 }
@@ -412,10 +430,14 @@ export function decodeHudItemPickup06(buf: Uint8Array): HudItemPickup06 | null {
     return null;
   }
   const r = hdr.reader;
+  const definitionIndex = r.readUint32();
+  const messageIndexOffset = (r.readUint8() << 24) >> 24;
+  const count = (r.readUint16() << 16) >> 16;
   return {
-    definitionIndex: r.readUint32(),
-    pickupType: r.readUint8(),
-    count: r.readUint16(),
+    definitionIndex,
+    messageIndexOffset,
+    pickupType: messageIndexOffset,
+    count,
   };
 }
 
@@ -1042,8 +1064,11 @@ export interface ObjectWeaponUpdate03 {
 }
 
 /**
- * `0x03` (Headered Weapon / Item Update): `H_OBJ` (26b) + 5 body fields.
- * `[object_index (9b), u8, u8, bool] + [point3d, translational_velocity, u16, u16, fixed_width_6bits]`.
+ * `0x03` (Headered Weapon / Item Update, `hf=0` full sync): `H_OBJ` (26b) + 5 body fields.
+ * `[object_index (9b), baseline_id (u8), sequence_number (u8), update_baseline (bool)]`
+ * `+ [point3d, translational_velocity, primary_rounds_unloaded (u16), secondary_rounds_unloaded (u16), age (fixed_width_6bits)]`.
+ * Always uses `hf=0` so `haloce.exe` (`FUN_004c9430` @ `0x004c9586`) applies `age` (`weap+0x240`),
+ * which is ignored on `hf=1` delta `0x03` packets (§5.3).
  */
 export function encodeObjectWeaponUpdate03(u: ObjectWeaponUpdate03): Buffer {
   return frameBitstreamPacket(MSG_OBJECT_WEAPON_UPDATE, 0, (w) => {
@@ -1118,36 +1143,53 @@ export function decodePlayerActionEvent0a(buf: Uint8Array): PlayerActionEvent0a 
   };
 }
 
-export interface UnitActiveWeapon1b {
-  unitObjectIndex: number; // 9b
-  weaponObjectIndex: number; // 9b
-  flag?: boolean; // 1b
+export interface UnitDropWeapon1b {
+  unitObjectIndex: number; // 9b (+0x00: unit object_index)
+  weaponObjectIndex: number; // 9b (+0x04: weapon object_index)
+  forceDrop?: boolean; // 1b (+0x08: force_drop even if no other weapon slot exists)
+  /** @deprecated Alias for `forceDrop`. */
+  flag?: boolean;
 }
 
+/** @deprecated Renamed to `UnitDropWeapon1b` per §5.3. */
+export type UnitActiveWeapon1b = UnitDropWeapon1b;
+
 /**
- * `0x1b` (Unit Active-Weapon / Boolean State Update, 19 bits):
- * `[object_index (unit, 9b), object_index (weapon, 9b), boolean (1b)]`.
+ * `0x1b` (Unit Drop Weapon, 19b body / 38b = 5B framed, `hf=0` only):
+ * `[object_index (unit, 9b), object_index (weapon, 9b), boolean (force_drop, 1b)]`.
+ * Verified against `haloce.exe` `FUN_005714b0` -> `FUN_005715c0(unit, force_drop)` (§5.3):
+ * drops the weapon into the world. Must ONLY be sent when actually dropping a weapon
+ * (never on player spawn or passive weapon switch).
  */
-export function encodeUnitActiveWeapon1b(u: UnitActiveWeapon1b): Buffer {
-  return frameBitstreamPacket(MSG_UNIT_ACTIVE_WEAPON, 0, (w) => {
+export function encodeUnitDropWeapon1b(u: UnitDropWeapon1b): Buffer {
+  return frameBitstreamPacket(MSG_UNIT_DROP_WEAPON, 0, (w) => {
     w.writeBits(u.unitObjectIndex & 0x1ff, 9);
     w.writeBits(u.weaponObjectIndex & 0x1ff, 9);
-    w.writeBoolean(u.flag ?? false);
+    w.writeBoolean(u.forceDrop ?? u.flag ?? false);
   });
 }
 
-export function decodeUnitActiveWeapon1b(buf: Uint8Array): UnitActiveWeapon1b | null {
+export function decodeUnitDropWeapon1b(buf: Uint8Array): UnitDropWeapon1b | null {
   const hdr = parseBitstreamHeader(buf);
-  if (!hdr || hdr.messageType !== MSG_UNIT_ACTIVE_WEAPON || hdr.headerFlag !== 0) {
+  if (!hdr || hdr.messageType !== MSG_UNIT_DROP_WEAPON || hdr.headerFlag !== 0) {
     return null;
   }
   const r = hdr.reader;
+  const unitObjectIndex = r.readBits(9);
+  const weaponObjectIndex = r.readBits(9);
+  const forceDrop = r.readBoolean();
   return {
-    unitObjectIndex: r.readBits(9),
-    weaponObjectIndex: r.readBits(9),
-    flag: r.readBoolean(),
+    unitObjectIndex,
+    weaponObjectIndex,
+    forceDrop,
+    flag: forceDrop,
   };
 }
+
+/** @deprecated Renamed to `encodeUnitDropWeapon1b` per §5.3. */
+export const encodeUnitActiveWeapon1b = encodeUnitDropWeapon1b;
+/** @deprecated Renamed to `decodeUnitDropWeapon1b` per §5.3. */
+export const decodeUnitActiveWeapon1b = decodeUnitDropWeapon1b;
 
 export interface ItemCreate1f {
   definitionIndex: number; // 32b
@@ -1284,29 +1326,32 @@ export function decodeWeaponCreate20(buf: Uint8Array): WeaponCreate20 | null {
 
 export interface WeaponReload2b {
   objectIndex: number; // 9b (weapon object index)
-  magazineIndex?: number; // 16b (0 = primary magazine)
+  magazineIndex?: number; // 16b (0 = primary magazine, 1 = secondary)
   roundsReserve: number; // 16b (weap+0x2b6 rounds_unloaded)
+  /** Alias for `roundsReserve` (`rounds_unloaded`). */
+  roundsUnloaded?: number;
   roundsLoaded: number; // 16b (weap+0x2b8 rounds_loaded)
 }
 
 /**
- * `0x2b` (Weapon Reload Event, 57 bits):
- * `[object_index (9b), integer_medium (16b), integer_medium (16b), integer_medium (16b)]`.
+ * `0x2b` (Weapon Reload Start, 57b body / 76b = 10B framed, `hf=0` mandatory):
+ * `[object_index (9b), magazine_index (16b), rounds_unloaded (16b), rounds_loaded (16b)]`.
  * Verified against `haloce.exe` descriptor `0x00631818`, sender `FUN_004c6830`,
  * and handler `FUN_004c68f0` (sets `weap+0x2d4`, `weap+0x2d8`, and `weap+0x22c |= 8`).
  */
 export function encodeWeaponReload2b(e: WeaponReload2b): Buffer {
-  return frameBitstreamPacket(MSG_WEAPON_RELOAD_EVENT, 0, (w) => {
+  const unloaded = e.roundsUnloaded ?? e.roundsReserve ?? 0;
+  return frameBitstreamPacket(MSG_WEAPON_RELOAD_START, 0, (w) => {
     w.writeBits(e.objectIndex & 0x1ff, 9);
     w.writeUint16((e.magazineIndex ?? 0) & 0xffff);
-    w.writeUint16((e.roundsReserve ?? 0) & 0xffff);
+    w.writeUint16(unloaded & 0xffff);
     w.writeUint16((e.roundsLoaded ?? 0) & 0xffff);
   });
 }
 
 export function decodeWeaponReload2b(buf: Uint8Array): WeaponReload2b | null {
   const hdr = parseBitstreamHeader(buf);
-  if (!hdr || hdr.messageType !== MSG_WEAPON_RELOAD_EVENT || hdr.headerFlag !== 0) {
+  if (!hdr || hdr.messageType !== MSG_WEAPON_RELOAD_START || hdr.headerFlag !== 0) {
     return null;
   }
   const r = hdr.reader;
@@ -1315,6 +1360,138 @@ export function decodeWeaponReload2b(buf: Uint8Array): WeaponReload2b | null {
     magazineIndex: r.readUint16(),
     roundsReserve: r.readUint16(),
     roundsLoaded: r.readUint16(),
+  };
+}
+
+export interface WeaponReloadScavenge2c {
+  objectIndex: number; // 9b (weapon object index)
+  magazineIndex?: number; // 16b (0 = primary magazine)
+  roundsAdded: number; // 16b (added to weap+0x2b6 + mag*0x0c)
+}
+
+/**
+ * `0x2c` (Weapon Mid-Reload Scavenge, 41b body / 60b = 8B framed, `hf=0` mandatory):
+ * `[object_index (weapon, 9b), magazine_index (16b), rounds_added (16b)]`.
+ * Verified against `haloce.exe` `0x006317b0` / `FUN_004c5960`, `haloceded.exe` `FUN_004af300` (§5.3).
+ */
+export function encodeWeaponReloadScavenge2c(e: WeaponReloadScavenge2c): Buffer {
+  return frameBitstreamPacket(MSG_WEAPON_RELOAD_SCAVENGE, 0, (w) => {
+    w.writeBits(e.objectIndex & 0x1ff, 9);
+    w.writeUint16((e.magazineIndex ?? 0) & 0xffff);
+    w.writeUint16((e.roundsAdded ?? 0) & 0xffff);
+  });
+}
+
+export function decodeWeaponReloadScavenge2c(buf: Uint8Array): WeaponReloadScavenge2c | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_WEAPON_RELOAD_SCAVENGE || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  return {
+    objectIndex: r.readBits(9),
+    magazineIndex: r.readUint16(),
+    roundsAdded: r.readUint16(),
+  };
+}
+
+export interface WeaponReloadComplete2d {
+  objectIndex: number; // 9b (weapon object index)
+  magazineIndex?: number; // 16b (0 = primary magazine)
+  roundsUnloaded: number; // 16b (new_rounds_unloaded -> weap+0x2b6 + mag*0x0c)
+  roundsLoaded: number; // 16b (new_rounds_loaded -> weap+0x2b8 + mag*0x0c)
+}
+
+/**
+ * `0x2d` (Weapon Reload Complete, 57b body / 76b = 10B framed, `hf=0` mandatory):
+ * `[object_index (weapon, 9b), magazine_index (16b), new_rounds_unloaded (16b), new_rounds_loaded (16b)]`.
+ * Verified against `haloce.exe` `0x00631890` / `FUN_004c6c30`, `haloceded.exe` `FUN_004b05a0` (§5.3).
+ */
+export function encodeWeaponReloadComplete2d(e: WeaponReloadComplete2d): Buffer {
+  return frameBitstreamPacket(MSG_WEAPON_RELOAD_COMPLETE, 0, (w) => {
+    w.writeBits(e.objectIndex & 0x1ff, 9);
+    w.writeUint16((e.magazineIndex ?? 0) & 0xffff);
+    w.writeUint16((e.roundsUnloaded ?? 0) & 0xffff);
+    w.writeUint16((e.roundsLoaded ?? 0) & 0xffff);
+  });
+}
+
+export function decodeWeaponReloadComplete2d(buf: Uint8Array): WeaponReloadComplete2d | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_WEAPON_RELOAD_COMPLETE || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  return {
+    objectIndex: r.readBits(9),
+    magazineIndex: r.readUint16(),
+    roundsUnloaded: r.readUint16(),
+    roundsLoaded: r.readUint16(),
+  };
+}
+
+export interface WeaponReloadInterrupt2e {
+  objectIndex: number; // 9b (weapon object index)
+  magazineIndex?: number; // 16b (0 = primary magazine)
+  roundsUnloaded: number; // 16b (rounds_unloaded -> weap+0x2b6 + mag*0x0c)
+  roundsLoaded: number; // 16b (rounds_loaded -> weap+0x2b8 + mag*0x0c)
+}
+
+/**
+ * `0x2e` (Weapon Reload Interrupt / Cancel, 57b body / 76b = 10B framed, `hf=0` mandatory):
+ * `[object_index (weapon, 9b), magazine_index (16b), rounds_unloaded (16b), rounds_loaded (16b)]`.
+ * Verified against `haloce.exe` `0x00631908` / `FUN_004c7e80`, `haloceded.exe` `FUN_004b17f0` (§5.3).
+ */
+export function encodeWeaponReloadInterrupt2e(e: WeaponReloadInterrupt2e): Buffer {
+  return frameBitstreamPacket(MSG_WEAPON_RELOAD_INTERRUPT, 0, (w) => {
+    w.writeBits(e.objectIndex & 0x1ff, 9);
+    w.writeUint16((e.magazineIndex ?? 0) & 0xffff);
+    w.writeUint16((e.roundsUnloaded ?? 0) & 0xffff);
+    w.writeUint16((e.roundsLoaded ?? 0) & 0xffff);
+  });
+}
+
+export function decodeWeaponReloadInterrupt2e(buf: Uint8Array): WeaponReloadInterrupt2e | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_WEAPON_RELOAD_INTERRUPT || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  return {
+    objectIndex: r.readBits(9),
+    magazineIndex: r.readUint16(),
+    roundsUnloaded: r.readUint16(),
+    roundsLoaded: r.readUint16(),
+  };
+}
+
+export interface ProjectileDetonate30 {
+  objectIndex: number; // 9b (+0x00: projectile network object_index)
+  position: Vec3; // point3d (96b, +0x04: 3 × float32 detonation world position)
+}
+
+/**
+ * `0x30` (Projectile / Grenade Detonate, 105b body / 124b = 16B framed, `hf=0` mandatory):
+ * `[object_index (9b), point3d (96b)]`.
+ * Verified against `haloce.exe` `0x00631518` / `FUN_004c0f00` -> `FUN_004c3a30`,
+ * `haloceded.exe` `0x005a6eb8` / `FUN_004aa850` (§5.3).
+ */
+export function encodeProjectileDetonate30(d: ProjectileDetonate30): Buffer {
+  return frameBitstreamPacket(MSG_PROJECTILE_DETONATE, 0, (w) => {
+    w.writeBits(d.objectIndex & 0x1ff, 9);
+    writePoint3d(w, d.position);
+  });
+}
+
+export function decodeProjectileDetonate30(buf: Uint8Array): ProjectileDetonate30 | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_PROJECTILE_DETONATE || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  return {
+    objectIndex: r.readBits(9),
+    position: readPoint3d(r),
   };
 }
 
@@ -1488,36 +1665,41 @@ export function decodeVehicleCreate1c(buf: Uint8Array): VehicleCreate1c | null {
 }
 
 export interface VehicleCreate1e {
-  definitionIndex: number; // 32b
-  objectIndex: number; // 9b
-  field2?: number; // 16b (integer_medium)
-  playerIndex?: number; // 5b
-  parentObjectIndex?: number; // 9b
-  forward?: Vec3; // fixed_width_normal_8bit (40b PC)
-  up?: Vec3; // fixed_width_normal_8bit (40b PC)
-  angularVelocity?: Vec3; // angular_velocity (48b)
-  field8?: number; // 8b (integer_small)
-  position: Vec3; // locality_reference_position (75b abs)
-  velocity?: Vec3; // translational_velocity (1b/49b)
+  definitionIndex: number; // 32b (+0x00: 'proj' tag datum ID)
+  objectIndex: number; // 9b (+0x04: 1-based network object_index)
+  field2?: number; // 16b (+0x08: region_permutation)
+  regionPermutation?: number; // alias for field2
+  playerIndex?: number; // 5b (+0x0c: owner_player_index)
+  parentObjectIndex?: number; // 9b (+0x10: owner_object_index)
+  forward?: Vec3; // fixed_width_normal_8bit (40b PC, +0x20 before position)
+  up?: Vec3; // fixed_width_normal_8bit (40b PC, +0x2c before position)
+  angularVelocity?: Vec3; // angular_velocity (1b zero / 94b PC, +0x44)
+  field8?: number; // 8b (+0x50: baseline_id, before position)
+  baselineId?: number; // alias for field8
+  position: Vec3; // locality_reference_position (93b abs PC, +0x14)
+  velocity?: Vec3; // translational_velocity (1b zero / 94b PC, +0x38)
 }
 
+export type ProjectileCreate1e = VehicleCreate1e;
+
 /**
- * `0x1e` (Projectile / Object Creation, 11 fields; `haloce.exe` `FUN_004c3ed0` -> `FUN_004c4060`, descriptor `0x006315f0`):
- * `[definition_index, object_index, integer_medium, player_index, object_index, normal8 × 2, angular_velocity, integer_small, locality_reference_position, translational_velocity]`.
+ * `0x1e` (Projectile / Grenade Create, 11 fields; `haloce.exe` `FUN_004c3ed0` -> `FUN_004c4060`, descriptor `0x006315f0`):
+ * `[definition_index, object_index, region_permutation (u16), owner_player_index (5b), owner_object_index (9b), forward (normal8), up (normal8), angular_velocity, baseline_id (u8), position (locality_reference_position), translational_velocity]`.
+ * Framed length (LAN mode, `hf=0`): `273`b (`35`B) 0-vel / `366`b (`46`B) 1-vel / `459`b (`58`B) 2-vel.
  */
 export function encodeVehicleCreate1e(v: VehicleCreate1e): Buffer {
   const forward: Vec3 = v.forward ?? { x: 1, y: 0, z: 0 };
   const up: Vec3 = v.up ?? { x: 0, y: 0, z: 1 };
-  return frameBitstreamPacket(MSG_VEHICLE_CREATE, 0, (w) => {
+  return frameBitstreamPacket(MSG_PROJECTILE_CREATE, 0, (w) => {
     w.writeUint32(v.definitionIndex >>> 0);
     w.writeBits(v.objectIndex & 0x1ff, 9);
-    w.writeUint16((v.field2 ?? 0) & 0xffff);
+    w.writeUint16((v.regionPermutation ?? v.field2 ?? 0) & 0xffff);
     w.writeBits((v.playerIndex ?? 0) & 0x1f, 5);
     w.writeBits((v.parentObjectIndex ?? NETWORK_OBJECT_INDEX_NONE) & 0x1ff, 9);
     writeNormal8(w, forward);
     writeNormal8(w, up);
     writeAngularVelocity(w, v.angularVelocity ?? { x: 0, y: 0, z: 0 });
-    w.writeUint8((v.field8 ?? 0) & 0xff);
+    w.writeUint8((v.baselineId ?? v.field8 ?? 0) & 0xff);
     writeLocalityPosition(w, v.position, null);
     writeTranslationalVelocity(w, v.velocity ?? { x: 0, y: 0, z: 0 });
   });
@@ -1525,7 +1707,7 @@ export function encodeVehicleCreate1e(v: VehicleCreate1e): Buffer {
 
 export function decodeVehicleCreate1e(buf: Uint8Array): VehicleCreate1e | null {
   const hdr = parseBitstreamHeader(buf);
-  if (!hdr || hdr.messageType !== MSG_VEHICLE_CREATE || hdr.headerFlag !== 0) {
+  if (!hdr || hdr.messageType !== MSG_PROJECTILE_CREATE || hdr.headerFlag !== 0) {
     return null;
   }
   const r = hdr.reader;
@@ -1543,6 +1725,9 @@ export function decodeVehicleCreate1e(buf: Uint8Array): VehicleCreate1e | null {
     velocity: readTranslationalVelocity(r),
   };
 }
+
+export const encodeProjectileCreate1e = encodeVehicleCreate1e;
+export const decodeProjectileCreate1e = decodeVehicleCreate1e;
 
 export interface LocalPlayerVehicleUpdate24 {
   localSeq: number; // local_player_update_sequence_number (5b)

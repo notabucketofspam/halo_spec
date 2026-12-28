@@ -386,6 +386,7 @@ export interface WeaponRuntimeState {
   heat: number; // 0..1
   age: number; // 0..1
   reloadTimer: number; // ticks remaining
+  reloadTicksTotal?: number; // total ticks for current reload (for >50% interrupt check)
   fireCooldown: number; // ticks remaining
   chargeTicks?: number; // ticks holding primary_trigger on multi-trigger plasma weapons (e.g. Plasma Pistol trg[1])
 }
@@ -465,6 +466,7 @@ export interface ProjectileDetonatedEvent {
   projectileId: number;
   position: Vec3;
   grenadeType: "frag" | "plasma" | "rocket";
+  usesObjectIndex?: boolean;
 }
 
 export interface PlayerRespawnedEvent {
@@ -610,8 +612,36 @@ export interface WeaponReloadedEvent {
   playerIndex: number;
   objectIndex: number;
   weaponObjectId: number;
+  magazineIndex?: number;
   roundsLoaded: number;
   roundsReserve: number;
+  age: number;
+}
+
+export interface WeaponReloadInterruptedEvent {
+  type: "weapon_reload_interrupted";
+  playerIndex: number;
+  objectIndex: number;
+  weaponObjectId: number;
+  magazineIndex: number;
+  roundsReserve: number;
+  roundsLoaded: number;
+}
+
+export interface WeaponReloadScavengedEvent {
+  type: "weapon_reload_scavenged";
+  playerIndex: number;
+  objectIndex: number;
+  weaponObjectId: number;
+  magazineIndex: number;
+  roundsAdded: number;
+}
+
+export interface WeaponAgeUpdatedEvent {
+  type: "weapon_age_updated";
+  playerIndex: number;
+  objectIndex: number;
+  weaponObjectId: number;
   age: number;
 }
 
@@ -630,6 +660,9 @@ export type WorldLifecycleEvent =
   | WeaponSwappedEvent
   | WeaponReloadStartedEvent
   | WeaponReloadedEvent
+  | WeaponReloadInterruptedEvent
+  | WeaponReloadScavengedEvent
+  | WeaponAgeUpdatedEvent
   | MeleeAttackEvent
   | GrenadeThrownEvent
   | ProjectileDetonatedEvent
@@ -2142,6 +2175,46 @@ export class WorldState {
     );
   }
 
+  /**
+   * Interrupts an in-progress weapon reload (melee / grenade / swap / drop).
+   * Matches `haloceded.exe` `FUN_004b1940` (§4.2):
+   * - If `> 50%` elapsed (`reloadTimer * 2 < reloadTicksTotal`), completes the reload (`0x2d` + `0x03`).
+   * - Otherwise cancels the reload without transferring ammo (`0x2e`).
+   */
+  interruptWeaponReload(p: PlayerWorldState, w: WeaponRuntimeState | undefined): void {
+    if (!w || w.reloadTimer <= 0 || w.def.isBattery) return;
+    const total = Math.max(1, w.reloadTicksTotal ?? w.reloadTimer);
+    const pastHalfway = w.reloadTimer * 2 < total;
+    w.reloadTimer = 0;
+    w.reloadTicksTotal = 0;
+    if (pastHalfway) {
+      const needed = w.def.magSize - w.roundsLoaded;
+      const transfer = Math.min(needed, w.roundsReserve);
+      w.roundsLoaded += transfer;
+      w.roundsReserve -= transfer;
+      this.pendingEvents.push({
+        type: "weapon_reloaded",
+        playerIndex: p.playerIndex,
+        objectIndex: p.objectIndex,
+        weaponObjectId: w.objectIndex,
+        magazineIndex: 0,
+        roundsLoaded: w.roundsLoaded,
+        roundsReserve: w.roundsReserve,
+        age: w.age,
+      });
+    } else {
+      this.pendingEvents.push({
+        type: "weapon_reload_interrupted",
+        playerIndex: p.playerIndex,
+        objectIndex: p.objectIndex,
+        weaponObjectId: w.objectIndex,
+        magazineIndex: 0,
+        roundsReserve: w.roundsReserve,
+        roundsLoaded: w.roundsLoaded,
+      });
+    }
+  }
+
   stepPlayerCombat(p: PlayerWorldState, suppressExchangeWeapon = false): void {
     if (p.dead) return;
     const prev = p.prevControlFlags;
@@ -2158,6 +2231,7 @@ export class WorldState {
       if (w.reloadTimer > 0) {
         w.reloadTimer -= 1;
         if (w.reloadTimer === 0 && !w.def.isBattery) {
+          w.reloadTicksTotal = 0;
           const needed = w.def.magSize - w.roundsLoaded;
           const transfer = Math.min(needed, w.roundsReserve);
           w.roundsLoaded += transfer;
@@ -2168,6 +2242,7 @@ export class WorldState {
               playerIndex: p.playerIndex,
               objectIndex: p.objectIndex,
               weaponObjectId: w.objectIndex,
+              magazineIndex: 0,
               roundsLoaded: w.roundsLoaded,
               roundsReserve: w.roundsReserve,
               age: w.age,
@@ -2177,12 +2252,12 @@ export class WorldState {
       }
     }
 
-    // Exchange weapon (rising edge) — cancels any in-progress reload.
+    // Exchange weapon (rising edge) — interrupts any in-progress reload (>50% completes 0x2d, else 0x2e).
     // Suppressed on the same tick that 0x0040 handled vehicle enter/exit
     // (pressing E sends flags=0x4040 = ACTION | EXCHANGE_WEAPON).
     if (!suppressExchangeWeapon && rising(CONTROL_FLAG_EXCHANGE_WEAPON) && p.weapons.length > 1) {
       const curWeapon = p.weapons[p.weaponIndex];
-      if (curWeapon) curWeapon.reloadTimer = 0;
+      this.interruptWeaponReload(p, curWeapon);
       p.weaponIndex = (p.weaponIndex + 1) % p.weapons.length;
       const nextWeapon = p.weapons[p.weaponIndex];
       if (nextWeapon) {
@@ -2211,7 +2286,9 @@ export class WorldState {
         active.roundsReserve > 0
       ) {
         const reloadSec = active.def.chamberTimeSec > 0 ? active.def.chamberTimeSec : 1.0;
-        active.reloadTimer = Math.max(1, Math.round(reloadSec * 30));
+        const totalTicks = Math.max(1, Math.round(reloadSec * 30));
+        active.reloadTicksTotal = totalTicks;
+        active.reloadTimer = totalTicks;
         this.pendingEvents.push({
           type: "weapon_reload_started",
           playerIndex: p.playerIndex,
@@ -2256,8 +2333,9 @@ export class WorldState {
       }
     }
 
-    // Melee (rising edge)
+    // Melee (rising edge) — interrupts any in-progress reload
     if (rising(CONTROL_FLAG_MELEE) && p.meleeCooldown <= 0) {
+      this.interruptWeaponReload(p, active);
       this.performMelee(p, active);
     }
 
@@ -2288,8 +2366,18 @@ export class WorldState {
     if (def.isBattery) {
       const heatCost = triggerIndex > 0 ? 0.5 : 0.08;
       const ageCost = triggerIndex > 0 ? 0.1 : 0.005;
+      const prevAge = w.age;
       w.heat = Math.min(1.0, w.heat + heatCost);
       w.age = Math.max(0, w.age - ageCost);
+      if (w.age !== prevAge) {
+        this.pendingEvents.push({
+          type: "weapon_age_updated",
+          playerIndex: p.playerIndex,
+          objectIndex: p.objectIndex,
+          weaponObjectId: w.objectIndex,
+          age: w.age,
+        });
+      }
     } else {
       w.roundsLoaded = Math.max(0, w.roundsLoaded - 1);
     }
@@ -2426,6 +2514,9 @@ export class WorldState {
         p.grenadeCounts.frag = Math.max(0, p.grenadeCounts.frag - 1);
       }
     }
+
+    // Throwing a grenade interrupts any in-progress reload (§4.2).
+    this.interruptWeaponReload(p, p.weapons[p.weaponIndex]);
 
     const eye = this.getPlayerEyePosition(p);
     const dir = this.aimNormal(p);
@@ -2646,6 +2737,7 @@ export class WorldState {
         projectileId: other.id,
         position: { x: other.position.x, y: other.position.y, z: other.position.z },
         grenadeType: otherIsPlasma ? "plasma" : "frag",
+        usesObjectIndex: Boolean(other.usesObjectIndex),
       });
       if (other.usesObjectIndex) {
         this.freeObjectIndex(other.id);
@@ -2821,6 +2913,7 @@ export class WorldState {
             projectileId: proj.id,
             position: { x: proj.position.x, y: proj.position.y, z: proj.position.z },
             grenadeType: "plasma",
+            usesObjectIndex: Boolean(proj.usesObjectIndex),
           });
           if (proj.usesObjectIndex) {
             this.freeObjectIndex(proj.id);
@@ -2856,6 +2949,7 @@ export class WorldState {
             projectileId: proj.id,
             position: { x: proj.position.x, y: proj.position.y, z: proj.position.z },
             grenadeType: "plasma",
+            usesObjectIndex: Boolean(proj.usesObjectIndex),
           });
           if (proj.usesObjectIndex) {
             this.freeObjectIndex(proj.id);
@@ -2874,6 +2968,7 @@ export class WorldState {
             projectileId: proj.id,
             position: { x: proj.position.x, y: proj.position.y, z: proj.position.z },
             grenadeType: isPlasma ? "plasma" : "frag",
+            usesObjectIndex: Boolean(proj.usesObjectIndex),
           });
           if (proj.usesObjectIndex) {
             this.freeObjectIndex(proj.id);
@@ -4644,6 +4739,7 @@ export class WorldState {
         fireCooldown: 0,
       };
       if (p.weapons.length < 2) {
+        this.interruptWeaponReload(p, p.weapons[p.weaponIndex]);
         p.weapons.push(newWeaponState);
         p.weaponIndex = p.weapons.length - 1;
         this.pendingEvents.push({
@@ -4658,6 +4754,7 @@ export class WorldState {
       } else {
         const slot = Math.min(Math.max(p.weaponIndex, 0), p.weapons.length - 1);
         const prevWeapon = p.weapons[slot];
+        this.interruptWeaponReload(p, prevWeapon);
         p.weapons[slot] = newWeaponState;
         if (prevWeapon) {
           this.trackDroppedWeapon({
