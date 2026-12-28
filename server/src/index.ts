@@ -31,6 +31,7 @@ import {
   MSG_HUD_CHAT,
   MSG_PLAYER_TEAM_CHANGE,
   NETWORK_OBJECT_INDEX_NONE,
+  buildPlayerDeathPackets,
   decodeChat0fFromReader,
   decodeClientInput0dFromReader,
   decodePlayerTeamChange1a,
@@ -61,7 +62,6 @@ import {
   encodeRemotePlayerVehicleState2a,
   encodeSlayerScoreboard10,
   encodeUnitCreate1d,
-  encodeUnitStateUpdate0c,
   encodeUnitUpdate04,
   encodeUnitVehicleEnterExit09,
   encodeVehicleUpdate05,
@@ -339,7 +339,9 @@ function cleanupPeerSlot(id: string): void {
     slots[slot.index] = null;
     updateNumPlayers();
     if (removed) {
-      broadcastReliable(encodeObjectDelete00(removed.objectIndex));
+      if (!removed.dead) {
+        broadcastReliable(encodeObjectDelete00(removed.objectIndex));
+      }
       for (const w of removed.weapons) {
         broadcastReliable(encodeObjectDelete00(w.objectIndex));
       }
@@ -369,6 +371,7 @@ function flushWorldEvents(): void {
   if (events.length === 0) {
     return;
   }
+  const sentDamage0bPlayers = new Set<number>();
   for (const ev of events) {
     if (ev.type === "projectile_detonated") {
       // Broadcast reliable 0x30 (Projectile Detonate) — NOT 0x00 Object Delete —
@@ -480,7 +483,11 @@ function flushWorldEvents(): void {
       continue;
     }
     if (ev.type === "entity_despawned") {
-      broadcastReliable(encodeObjectDelete00(ev.objectIndex));
+      // Never send 0x00 Object Delete for a dead player corpse: 0x0c already
+      // unregistered its network index and handed corpse ownership to the client (§5.5).
+      if (ev.kind !== "corpse") {
+        broadcastReliable(encodeObjectDelete00(ev.objectIndex));
+      }
       continue;
     }
     if (ev.type === "weapon_reload_started") {
@@ -719,35 +726,33 @@ function flushWorldEvents(): void {
         }),
       );
     } else if (ev.type === "damaged") {
-      const damageDefinition =
+      const damageEffectTag =
         ev.damageDefinition ??
         (ev.cause === "distance"
           ? DEFAULT_DISTANCE_DAMAGE_DEF_ID
           : DEFAULT_FALLING_DAMAGE_DEF_ID);
-      broadcastReliable(
-        encodeDamageEvent0b({
-          damageDefinition,
-          objectIndex: ev.objectIndex,
-          flags: ev.damageFlags & 0xff,
-          direction: { x: 0, y: 0, z: -1 },
-          scale: 1.0,
-          amount: ev.rawDamage,
-        }),
-      );
-      broadcastReliable(
-        encodeUnitStateUpdate0c({
-          objectIndex: ev.objectIndex,
-          hasReaction: true,
-          isDead: false,
-          shieldDepleted: (ev.damageFlags & 0x08) !== 0,
-          bodyVitality: ev.bodyVitality,
-          shieldVitality: ev.shieldVitality,
-          damageFlags: ev.damageFlags,
-        }),
-      );
+      const causerObjectIndex =
+        ev.attackerId !== null
+          ? (world.getPlayer(ev.attackerId)?.objectIndex ?? NETWORK_OBJECT_INDEX_NONE)
+          : NETWORK_OBJECT_INDEX_NONE;
+      const victimSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
+      if (victimSlot) {
+        const victimPeer = peers.get(victimSlot.peerId);
+        victimPeer?.sendReliablePayload(
+          encodeDamageEvent0b({
+            damageEffectTag,
+            causerObjectIndex,
+            damageDataFlags: ev.damageFlags & 0xff,
+            damageDirection: { x: 0, y: 0, z: -1 },
+            damageScale: 1.0,
+            damageAmount: ev.rawDamage,
+          }),
+        );
+        sentDamage0bPlayers.add(ev.playerIndex);
+      }
       if (ev.applyShield || ev.shieldStunned) {
         const victim = world.getPlayer(ev.playerIndex);
-        if (victim) {
+        if (victim && !victim.dead) {
           const healthQ = Math.max(0, Math.min(7, Math.round(ev.bodyVitality * 7)));
           const shieldQ = Math.max(0, Math.min(63, Math.round(ev.shieldVitality * 0x15)));
           broadcastReliable(
@@ -763,19 +768,8 @@ function flushWorldEvents(): void {
         }
       }
     } else if (ev.type === "vitality") {
-      broadcastReliable(
-        encodeUnitStateUpdate0c({
-          objectIndex: ev.objectIndex,
-          hasReaction: false,
-          isDead: false,
-          shieldDepleted: (ev.damageFlags & 0x08) !== 0,
-          bodyVitality: ev.bodyVitality,
-          shieldVitality: ev.shieldVitality,
-          damageFlags: ev.damageFlags,
-        }),
-      );
       const vitalityUnit = world.getPlayer(ev.playerIndex);
-      if (vitalityUnit) {
+      if (vitalityUnit && !vitalityUnit.dead) {
         const healthQ = Math.max(0, Math.min(7, Math.round(ev.bodyVitality * 7)));
         const shieldQ = Math.max(0, Math.min(63, Math.round(ev.shieldVitality * 0x15)));
         broadcastReliable(
@@ -873,24 +867,14 @@ function flushWorldEvents(): void {
         broadcastReliable(pkt04);
       }
     } else if (ev.type === "died") {
+      const deadPlayer = world.getPlayer(ev.playerIndex);
       if (cli.verbose) {
-        const deadPlayer = world.getPlayer(ev.playerIndex);
         console.log(
           `[death] p=${netPlayerIndex} obj=${ev.objectIndex} cause=${ev.cause} respawnTimer=${deadPlayer?.respawnTimer ?? "?"}`,
         );
       }
-      broadcastReliable(
-        encodeUnitStateUpdate0c({
-          objectIndex: ev.objectIndex,
-          hasReaction: true,
-          isDead: true,
-          shieldDepleted: true,
-          bodyVitality: 0,
-          shieldVitality: 0,
-          damageFlags: 0x04 | 0x08,
-        }),
-      );
       const isAttackerKill = ev.attackerId !== null && ev.attackerId !== ev.playerIndex;
+      const attacker = isAttackerKill ? world.getPlayer(ev.attackerId as number) : undefined;
       const eventId = isAttackerKill
         ? ev.isBetrayal
           ? HUD_EVENT_BETRAYED
@@ -899,40 +883,43 @@ function flushWorldEvents(): void {
       const targetHandle = isAttackerKill
         ? ((ev.attackerId as number) + 1) >>> 0
         : HUD_EVENT_NONE_HANDLE;
-      for (const recipient of getReadySlots()) {
-        const peer = peers.get(recipient.peerId);
-        if (!peer) continue;
-        peer.sendReliablePayload(
-          encodeHudGameEvent18({
-            playerIndex: netPlayerIndex,
-            eventId,
-            targetHandle,
-          }),
-        );
-      }
-      const victimStats = new Array<number>(14).fill(0);
-      victimStats[0] = ev.kills;
-      victimStats[2] = ev.deaths;
-      victimStats[3] = ev.suicides;
-      broadcastReliable(
-        encodePlayerStats15({
-          playerIndex: netPlayerIndex,
-          stats14: victimStats,
-        }),
-      );
-      if (isAttackerKill) {
-        const attacker = world.getPlayer(ev.attackerId as number);
-        if (attacker) {
-          const attackerStats = new Array<number>(14).fill(0);
-          attackerStats[0] = attacker.kills;
-          attackerStats[2] = attacker.deaths;
-          attackerStats[3] = attacker.suicides;
-          broadcastReliable(
-            encodePlayerStats15({
-              playerIndex: attacker.playerIndex + 1,
-              stats14: attackerStats,
-            }),
-          );
+      const deathPackets = buildPlayerDeathPackets({
+        victimNetPlayerIndex: netPlayerIndex,
+        victimObjectIndex: ev.objectIndex,
+        victimKills: ev.kills,
+        victimDeaths: ev.deaths,
+        victimSuicides: ev.suicides,
+        respawnTimerTicks: deadPlayer?.respawnTimer ?? 0,
+        eventId,
+        targetHandle,
+        damage0bAlreadySent: sentDamage0bPlayers.has(ev.playerIndex),
+        damageEffectTag:
+          ev.cause === "distance"
+            ? DEFAULT_DISTANCE_DAMAGE_DEF_ID
+            : DEFAULT_FALLING_DAMAGE_DEF_ID,
+        causerObjectIndex: attacker?.objectIndex ?? NETWORK_OBJECT_INDEX_NONE,
+        isViolent: ev.cause === "headshot" || ev.cause === "splatter",
+        attackerStats: attacker
+          ? {
+              netPlayerIndex: attacker.playerIndex + 1,
+              kills: attacker.kills,
+              deaths: attacker.deaths,
+              suicides: attacker.suicides,
+            }
+          : undefined,
+      });
+      const victimSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
+      for (const pkt of deathPackets) {
+        if (pkt.scope === "unicast_victim") {
+          if (victimSlot) {
+            peers.get(victimSlot.peerId)?.sendReliablePayload(pkt.payload);
+          }
+        } else if (pkt.scope === "unicast_all") {
+          for (const recipient of getReadySlots()) {
+            peers.get(recipient.peerId)?.sendReliablePayload(pkt.payload);
+          }
+        } else {
+          broadcastReliable(pkt.payload);
         }
       }
     } else if (ev.type === "vehicle_entered") {
@@ -998,7 +985,8 @@ function flushWorldEvents(): void {
           `[respawn] p=${netPlayerIndex} oldObj=${ev.oldObjectIndex} newObj=${ev.newObjectIndex} pos=(${ev.spawnPoint.x.toFixed(3)},${ev.spawnPoint.y.toFixed(3)},${ev.spawnPoint.z.toFixed(3)})`,
         );
       }
-      broadcastReliable(encodeObjectDelete00(ev.oldObjectIndex));
+      // Never send 0x00 Object Delete for ev.oldObjectIndex: 0x0c already unregistered
+      // the dead biped's network index and transferred corpse ownership to haloce.exe (§5.5).
       // Create starting weapons (0x20) BEFORE biped (0x1d) and bind (0x08),
       // matching §3.3 / FUN_00472440. Never send 0x1b (Unit Drop Weapon) on respawn.
       if (respawned) {
@@ -1098,7 +1086,7 @@ function handleBitstreamGamePayload(peer: Gt2PeerSession, payload: Buffer): void
     const playerState = world.getPlayer(slot.index);
     const self = playerState && !playerState.dead ? world.stepPlayer(slot.index) : playerState;
     flushWorldEvents();
-    if (self && cli.snapshotSteps >= 7) {
+    if (self && !self.dead && cli.snapshotSteps >= 7) {
       const pos23 = world.consumeLocalPos23Update(slot.index);
       if (pos23) {
         if (cli.verbose) {

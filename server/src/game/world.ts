@@ -115,6 +115,7 @@ export const VEHICLE_INTERACT_RADIUS = Math.fround(1.5);
 export const VEHICLE_FLIP_MAX_TICKS = 30;
 export const VEHICLE_FLIP_UPRIGHT_Z = Math.fround(0.9);
 export const VEHICLE_SPLATTER_NO_DMG_VEH_SPEED = Math.fround(2.0 / 30.0); // 0.06666667f (FUN_004f24b0)
+export const VEHICLE_SPLATTER_MIN_VEH_SPEED = Math.fround(0.08); // ~2.4 wu/s minimum vehicle speed to splatter
 export const VEHICLE_SPLATTER_NO_DMG_REL_SPEED_SQ = Math.fround((1.0 / 30.0) * (1.0 / 30.0)); // 0.0011111111f (FUN_004f24b0)
 export const VEHICLE_SPLATTER_COOLDOWN_TICKS = 90; // 3.0s same-vehicle anti-splatter cooldown
 export const VEHICLE_CONTACT_TIMER_TICKS = 60;
@@ -3909,7 +3910,7 @@ export class WorldState {
     playerIndex: number,
   ): { localSeq: number; updateId: number; position: Vec3 } | null {
     const p = this.players.get(playerIndex);
-    if (!p || this.isPlayerDrivingVehicle(p)) {
+    if (!p || p.dead || this.isPlayerDrivingVehicle(p)) {
       return null;
     }
     if (
@@ -4496,11 +4497,16 @@ export class WorldState {
         const rvz = victim.vz - v.velocity.z;
         const relSpeedSq = rvx * rvx + rvy * rvy + rvz * rvz;
 
-        // Pre-damage push impulse: (normalize(normalize(biped - veh) + (0, 0, 0.8f)) * max(||v_veh||, 0.1f) + v_veh) * 0.5f
         const diffLen = Math.hypot(dx, dy, dz);
         const ndx = diffLen > 1e-6 ? dx / diffLen : 1;
         const ndy = diffLen > 1e-6 ? dy / diffLen : 0;
         const ndz = diffLen > 1e-6 ? dz / diffLen : 0;
+        const closingSpeed =
+          diffLen > 1e-6
+            ? v.velocity.x * ndx + v.velocity.y * ndy + v.velocity.z * ndz
+            : vehSpeed;
+
+        // Pre-damage push impulse: (normalize(normalize(biped - veh) + (0, 0, 0.8f)) * max(||v_veh||, 0.1f) + v_veh) * 0.5f
         const px = ndx;
         const py = ndy;
         const pz = Math.fround(ndz + 0.8);
@@ -4516,9 +4522,12 @@ export class WorldState {
           continue;
         }
 
-        // Skip splatter damage when BOTH ||v_veh|| <= 2/30 AND ||v_biped - v_veh||^2 <= (1/30)^2
+        // Require the vehicle to be moving at >= VEHICLE_SPLATTER_MIN_VEH_SPEED (~2.4 wu/s)
+        // toward the player with non-trivial relative speed so walking into a parked or
+        // slow-moving Ghost/Warthog never splatters the player.
         if (
-          vehSpeed <= VEHICLE_SPLATTER_NO_DMG_VEH_SPEED &&
+          vehSpeed < VEHICLE_SPLATTER_MIN_VEH_SPEED ||
+          closingSpeed <= 0 ||
           relSpeedSq <= VEHICLE_SPLATTER_NO_DMG_REL_SPEED_SQ
         ) {
           continue;

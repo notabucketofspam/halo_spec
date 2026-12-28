@@ -347,6 +347,48 @@ describe("Vehicle runtime simulation", () => {
     assert.equal(driver.kills, 1);
   });
 
+  it("walking into a parked Ghost does not splatter or kill the player", () => {
+    const world = new WorldState();
+    const ghostDef = makeVehicleDef({
+      name: "vehicles\\ghost\\ghost_mp",
+      type: VEHICLE_TYPE_GHOST,
+    });
+    const ghost = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: ghostDef.datum,
+      def: ghostDef,
+    });
+    const walker = world.spawnPlayer(0, "Walker", 0);
+
+    // Player walks into parked Ghost at normal walk speed (~0.075 wu/tick)
+    walker.position = { x: 0.5, y: 0, z: 0 };
+    walker.vx = -0.075;
+    walker.vy = 0;
+    walker.vz = 0;
+    ghost.velocity = { x: 0, y: 0, z: 0 };
+
+    world.stepVehicles();
+    assert.equal(walker.dead, false, "walking into a parked Ghost must not kill the player");
+    assert.equal(walker.bodyVitality, 1.0);
+    assert.equal(walker.shieldVitality, 1.0);
+    assert.equal(
+      world.drainEvents().some((e) => e.type === "damaged" || e.type === "died"),
+      false,
+    );
+
+    // Fast Ghost moving AWAY from the player also must not splatter
+    ghost.velocity = { x: -0.25, y: 0, z: 0 };
+    ghost.throttle = -0.25;
+    walker.position = { x: 0.5, y: 0, z: 0 };
+    walker.vx = 0;
+    world.stepVehicles();
+    assert.equal(walker.dead, false, "vehicle moving away from player must not splatter");
+  });
+
   it("rests ground vehicles at floorZ + groundClearance without sinking", () => {
     const floorZ = 1.5;
     const fakeSampler = {

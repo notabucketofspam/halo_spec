@@ -265,67 +265,197 @@ export function encodePlayerUnitBind08(b: PlayerUnitBind08): Buffer {
   });
 }
 
+export interface Vec2 {
+  x: number;
+  y: number;
+}
+
 export interface DamageEvent0b {
-  damageDefinition?: number; // integer_large (32b)
-  objectIndex: number; // object_index (9b)
-  flags?: number; // damage_data_flags (8b)
-  direction?: Vec3; // vector3d (96b: 3 × float32)
-  scale?: number; // real (32b)
-  amount?: number; // real (32b)
+  damageEffectTag?: number; // integer_large (32b, +0x00: jpt! tag datum ID)
+  causerObjectIndex?: number; // object_index (9b, +0x04: attacker/causer network object index, 0 = NONE)
+  damageDataFlags?: number; // damage_data_flags (8b, +0x08: s_damage_data+0x04 bitmask)
+  damageDirection?: Vec3; // vector3d (96b: 3 × float32, +0x0c)
+  damageScale?: number; // real (32b float, +0x18)
+  damageAmount?: number; // real (32b float, +0x1c)
 }
 
 /**
- * `0x0b` (Damage / Hit Event, 209 bits):
- * `[integer_large (32b), object_index (9b), damage_data_flags (8b), vector3d (96b), real (32b), real (32b)]`.
+ * `0x0b` (Local Player Damage Feedback / HUD Indicator, unicast, 209b body / 228b = 29B framed, `hf=0`):
+ * `[damage_effect_tag (32b), causer_object_index (9b), damage_data_flags (8b), damage_direction (96b), damage_scale (32b), damage_amount (32b)]`.
+ * Verified against `haloce.exe:0x00622878` / `0x00457440` and `haloceded.exe:0x00598230` / `0x004557e0` (§5.5).
  */
 export function encodeDamageEvent0b(d: DamageEvent0b): Buffer {
-  const dir: Vec3 = d.direction ?? { x: 0, y: 0, z: -1 };
+  const dir: Vec3 = d.damageDirection ?? { x: 0, y: 0, z: -1 };
   return frameBitstreamPacket(MSG_DAMAGE_EVENT, 0, (w) => {
-    w.writeUint32(d.damageDefinition ?? DEFAULT_FALLING_DAMAGE_DEF_ID);
-    w.writeBits(d.objectIndex & 0x1ff, 9);
-    w.writeUint8((d.flags ?? 0) & 0xff);
+    w.writeUint32((d.damageEffectTag ?? DEFAULT_FALLING_DAMAGE_DEF_ID) >>> 0);
+    w.writeBits((d.causerObjectIndex ?? NETWORK_OBJECT_INDEX_NONE) & 0x1ff, 9);
+    w.writeUint8((d.damageDataFlags ?? 0) & 0xff);
     writePoint3d(w, dir);
-    w.writeFloat32(d.scale ?? 1.0);
-    w.writeFloat32(d.amount ?? 0.0);
+    w.writeFloat32(d.damageScale ?? 1.0);
+    w.writeFloat32(d.damageAmount ?? 0.0);
   });
 }
 
 export interface UnitStateUpdate0c {
-  objectIndex: number; // object_index (9b)
-  hasReaction?: boolean; // boolean (1b) - FUN_00519430 local_64
-  isDead?: boolean; // boolean (1b) - FUN_00519430 local_63
-  isStaggered?: boolean; // boolean (1b) - FUN_00519430 local_62
-  isHeavyHit?: boolean; // boolean (1b) - FUN_00519430 local_61
-  flag4?: boolean; // boolean (1b) - FUN_00519430 local_60
-  shieldDepleted?: boolean; // boolean (1b) - FUN_00519430 local_5f
-  noDirection?: boolean; // boolean (1b) - FUN_00519430 local_5e
-  regionIndex?: number; // integer_medium (16b) - FUN_00519430 local_5c
-  bodyVitality?: number; // real (32b) - FUN_00519430 local_58
-  shieldVitality?: number; // vector2d.x (32b) - FUN_00519430 local_54
-  dirY?: number; // vector2d.y (32b) - FUN_00519430 local_50
-  damageFlags?: number; // integer_large (32b) - FUN_00519430 local_4c
+  unitObjectIndex: number; // object_index (9b, +0x00)
+  playDeathAnimation?: boolean; // boolean (1b, +0x04, default true)
+  isDead?: boolean; // boolean (1b, +0x05, default true)
+  isFeigningDeath?: boolean; // boolean (1b, +0x06, default false)
+  dropWeaponImmediately?: boolean; // boolean (1b, +0x07, default false)
+  hardPingAllowed?: boolean; // boolean (1b, +0x08, default false)
+  isViolent?: boolean; // boolean (1b, +0x09, default false)
+  ignoreFacingVector?: boolean; // boolean (1b, +0x0a; forced true when damageDirection2d is zero/unavailable)
+  damageRegionIndex?: number; // integer_medium (16b, +0x0c, default 0)
+  damageYawAngle?: number; // real (32b float radians, +0x10, default 0.0)
+  damageDirection2d?: Vec2; // vector2d (2 × 32b float, +0x14)
+  respawnTimerTicks?: number; // integer_large (32b uint, +0x1c, default 0)
 }
 
 /**
- * `0x0c` (Unit Health / Shield / State Update, 160 bits):
- * `[object_index (9b), boolean × 7 (7b), integer_medium (16b), real (32b), vector2d (64b), integer_large (32b)]`.
+ * `0x0c` (Unit Kill / Death Event, broadcast, 160b body / 179b = 23B framed, `hf=0`):
+ * `[unit_object_index (9b), boolean × 7 (7b), damage_region_index (16b), damage_yaw_angle (32b), damage_direction_2d (64b), respawn_timer_ticks (32b)]`.
+ * Verified against `haloce.exe:0x006362d0` / `0x0056a150` and `haloceded.exe:0x005abca8` / `0x00518b90` (§5.5).
  */
 export function encodeUnitStateUpdate0c(u: UnitStateUpdate0c): Buffer {
+  const dir2d = u.damageDirection2d;
+  const hasValidDir2d =
+    dir2d !== undefined &&
+    Number.isFinite(dir2d.x) &&
+    Number.isFinite(dir2d.y) &&
+    Math.hypot(dir2d.x, dir2d.y) > 1e-6;
+  // Never emit ignoreFacingVector = false with a zero/unavailable 2D vector,
+  // or haloce.exe:0x00573bd0 overwrites unit.forward with (0, 0, 0).
+  const ignoreFacingVector = hasValidDir2d ? (u.ignoreFacingVector ?? false) : true;
   return frameBitstreamPacket(MSG_UNIT_STATE_UPDATE, 0, (w) => {
-    w.writeBits(u.objectIndex & 0x1ff, 9);
-    w.writeBoolean(u.hasReaction ?? true);
-    w.writeBoolean(u.isDead ?? false);
-    w.writeBoolean(u.isStaggered ?? false);
-    w.writeBoolean(u.isHeavyHit ?? false);
-    w.writeBoolean(u.flag4 ?? false);
-    w.writeBoolean(u.shieldDepleted ?? false);
-    w.writeBoolean(u.noDirection ?? true);
-    w.writeUint16((u.regionIndex ?? 0) & 0xffff);
-    w.writeFloat32(u.bodyVitality ?? 1.0);
-    w.writeFloat32(u.shieldVitality ?? 1.0);
-    w.writeFloat32(u.dirY ?? 0.0);
-    w.writeUint32((u.damageFlags ?? 0) >>> 0);
+    w.writeBits(u.unitObjectIndex & 0x1ff, 9);
+    w.writeBoolean(u.playDeathAnimation ?? true);
+    w.writeBoolean(u.isDead ?? true);
+    w.writeBoolean(u.isFeigningDeath ?? false);
+    w.writeBoolean(u.dropWeaponImmediately ?? false);
+    w.writeBoolean(u.hardPingAllowed ?? false);
+    w.writeBoolean(u.isViolent ?? false);
+    w.writeBoolean(ignoreFacingVector);
+    w.writeUint16((u.damageRegionIndex ?? 0) & 0xffff);
+    w.writeFloat32(u.damageYawAngle ?? 0.0);
+    w.writeFloat32(hasValidDir2d ? dir2d.x : 0.0);
+    w.writeFloat32(hasValidDir2d ? dir2d.y : 0.0);
+    w.writeUint32((u.respawnTimerTicks ?? 0) >>> 0);
   });
+}
+
+export interface DeathSequencePacket {
+  msgId: number;
+  scope: "unicast_victim" | "unicast_all" | "broadcast";
+  payload: Buffer;
+}
+
+export interface PlayerDeathPacketParams {
+  victimNetPlayerIndex: number; // 1-based network player index
+  victimObjectIndex: number; // 9-bit network object index of dying biped
+  victimKills: number;
+  victimDeaths: number; // >= 1
+  victimSuicides: number;
+  respawnTimerTicks: number;
+  eventId: number; // 0x18 HUD event ID
+  targetHandle: number; // 0x18 target handle
+  damage0bAlreadySent: boolean;
+  damageEffectTag?: number;
+  causerObjectIndex?: number;
+  isViolent?: boolean;
+  damageDirection2d?: Vec2;
+  damageYawAngle?: number;
+  attackerStats?: {
+    netPlayerIndex: number;
+    kills: number;
+    deaths: number;
+    suicides: number;
+  };
+}
+
+/**
+ * Builds `haloceded.exe`'s exact player-death packet sequence (§5.5):
+ * 1. Unicast `0x0b` to victim (if not already sent for the lethal hit)
+ * 2. Broadcast `0x15` (victim stats with `deaths >= 1`, plus optional attacker stats) BEFORE `0x0c`
+ * 3. Unicast `0x18` (killfeed HUD event)
+ * 4. Broadcast `0x0c` (unit kill with `respawnTimerTicks` and safe `ignoreFacingVector`)
+ * Never emits `0x00` (Object Delete) or `0x04` for the dead biped.
+ */
+export function buildPlayerDeathPackets(p: PlayerDeathPacketParams): DeathSequencePacket[] {
+  const out: DeathSequencePacket[] = [];
+
+  if (!p.damage0bAlreadySent) {
+    out.push({
+      msgId: MSG_DAMAGE_EVENT,
+      scope: "unicast_victim",
+      payload: encodeDamageEvent0b({
+        damageEffectTag: p.damageEffectTag ?? DEFAULT_FALLING_DAMAGE_DEF_ID,
+        causerObjectIndex: p.causerObjectIndex ?? NETWORK_OBJECT_INDEX_NONE,
+        damageDataFlags: 0x04, // kill_instantly
+        damageDirection: { x: 0, y: 0, z: -1 },
+        damageScale: 1.0,
+        damageAmount: 1.0,
+      }),
+    });
+  }
+
+  const victimStats = new Array<number>(14).fill(0);
+  victimStats[0] = p.victimKills;
+  victimStats[2] = Math.max(1, p.victimDeaths);
+  victimStats[3] = p.victimSuicides;
+  out.push({
+    msgId: MSG_PLAYER_STATS,
+    scope: "broadcast",
+    payload: encodePlayerStats15({
+      playerIndex: p.victimNetPlayerIndex,
+      stats14: victimStats,
+    }),
+  });
+
+  if (p.attackerStats) {
+    const attackerStats = new Array<number>(14).fill(0);
+    attackerStats[0] = p.attackerStats.kills;
+    attackerStats[2] = p.attackerStats.deaths;
+    attackerStats[3] = p.attackerStats.suicides;
+    out.push({
+      msgId: MSG_PLAYER_STATS,
+      scope: "broadcast",
+      payload: encodePlayerStats15({
+        playerIndex: p.attackerStats.netPlayerIndex,
+        stats14: attackerStats,
+      }),
+    });
+  }
+
+  out.push({
+    msgId: MSG_HUD_GAME_EVENT,
+    scope: "unicast_all",
+    payload: encodeHudGameEvent18({
+      playerIndex: p.victimNetPlayerIndex,
+      eventId: p.eventId,
+      targetHandle: p.targetHandle,
+    }),
+  });
+
+  out.push({
+    msgId: MSG_UNIT_STATE_UPDATE,
+    scope: "broadcast",
+    payload: encodeUnitStateUpdate0c({
+      unitObjectIndex: p.victimObjectIndex,
+      playDeathAnimation: true,
+      isDead: true,
+      isFeigningDeath: false,
+      dropWeaponImmediately: false,
+      hardPingAllowed: false,
+      isViolent: p.isViolent ?? false,
+      ignoreFacingVector: p.damageDirection2d ? false : true,
+      damageRegionIndex: 0,
+      damageYawAngle: p.damageYawAngle ?? 0,
+      damageDirection2d: p.damageDirection2d,
+      respawnTimerTicks: p.respawnTimerTicks,
+    }),
+  });
+
+  return out;
 }
 
 export interface HudGameEvent18 {
@@ -936,15 +1066,15 @@ export function decodeChat0fFromReader(r: BitReader): DecodedChat0f {
 }
 
 export interface DecodedDamageEvent0b {
-  damageDefinition: number;
-  objectIndex: number;
-  flags: number;
-  direction: Vec3;
-  scale: number;
-  amount: number;
+  damageEffectTag: number;
+  causerObjectIndex: number;
+  damageDataFlags: number;
+  damageDirection: Vec3;
+  damageScale: number;
+  damageAmount: number;
 }
 
-/** Decodes `0x0b` (Damage / Hit Event, 209 bits). */
+/** Decodes `0x0b` (Local Player Damage Feedback / HUD Indicator, 209 bits). */
 export function decodeDamageEvent0b(buf: Uint8Array): DecodedDamageEvent0b | null {
   const hdr = parseBitstreamHeader(buf);
   if (!hdr || hdr.messageType !== MSG_DAMAGE_EVENT || hdr.headerFlag !== 0) {
@@ -954,36 +1084,42 @@ export function decodeDamageEvent0b(buf: Uint8Array): DecodedDamageEvent0b | nul
 }
 
 export function decodeDamageEvent0bFromReader(r: BitReader): DecodedDamageEvent0b {
-  const damageDefinition = r.readUint32();
-  const objectIndex = r.readBits(9);
-  const flags = r.readUint8();
-  const direction: Vec3 = {
+  const damageEffectTag = r.readUint32();
+  const causerObjectIndex = r.readBits(9);
+  const damageDataFlags = r.readUint8();
+  const damageDirection: Vec3 = {
     x: r.readFloat32(),
     y: r.readFloat32(),
     z: r.readFloat32(),
   };
-  const scale = r.readFloat32();
-  const amount = r.readFloat32();
-  return { damageDefinition, objectIndex, flags, direction, scale, amount };
+  const damageScale = r.readFloat32();
+  const damageAmount = r.readFloat32();
+  return {
+    damageEffectTag,
+    causerObjectIndex,
+    damageDataFlags,
+    damageDirection,
+    damageScale,
+    damageAmount,
+  };
 }
 
 export interface DecodedUnitStateUpdate0c {
-  objectIndex: number;
-  hasReaction: boolean;
+  unitObjectIndex: number;
+  playDeathAnimation: boolean;
   isDead: boolean;
-  isStaggered: boolean;
-  isHeavyHit: boolean;
-  flag4: boolean;
-  shieldDepleted: boolean;
-  noDirection: boolean;
-  regionIndex: number;
-  bodyVitality: number;
-  shieldVitality: number;
-  dirY: number;
-  damageFlags: number;
+  isFeigningDeath: boolean;
+  dropWeaponImmediately: boolean;
+  hardPingAllowed: boolean;
+  isViolent: boolean;
+  ignoreFacingVector: boolean;
+  damageRegionIndex: number;
+  damageYawAngle: number;
+  damageDirection2d: Vec2;
+  respawnTimerTicks: number;
 }
 
-/** Decodes `0x0c` (Unit Health / Shield / State Update, 160 bits). */
+/** Decodes `0x0c` (Unit Kill / Death Event, 160 bits). */
 export function decodeUnitStateUpdate0c(buf: Uint8Array): DecodedUnitStateUpdate0c | null {
   const hdr = parseBitstreamHeader(buf);
   if (!hdr || hdr.messageType !== MSG_UNIT_STATE_UPDATE || hdr.headerFlag !== 0) {
@@ -993,33 +1129,34 @@ export function decodeUnitStateUpdate0c(buf: Uint8Array): DecodedUnitStateUpdate
 }
 
 export function decodeUnitStateUpdate0cFromReader(r: BitReader): DecodedUnitStateUpdate0c {
-  const objectIndex = r.readBits(9);
-  const hasReaction = r.readBoolean();
+  const unitObjectIndex = r.readBits(9);
+  const playDeathAnimation = r.readBoolean();
   const isDead = r.readBoolean();
-  const isStaggered = r.readBoolean();
-  const isHeavyHit = r.readBoolean();
-  const flag4 = r.readBoolean();
-  const shieldDepleted = r.readBoolean();
-  const noDirection = r.readBoolean();
-  const regionIndex = r.readUint16();
-  const bodyVitality = r.readFloat32();
-  const shieldVitality = r.readFloat32();
-  const dirY = r.readFloat32();
-  const damageFlags = r.readUint32();
+  const isFeigningDeath = r.readBoolean();
+  const dropWeaponImmediately = r.readBoolean();
+  const hardPingAllowed = r.readBoolean();
+  const isViolent = r.readBoolean();
+  const ignoreFacingVector = r.readBoolean();
+  const damageRegionIndex = r.readUint16();
+  const damageYawAngle = r.readFloat32();
+  const damageDirection2d: Vec2 = {
+    x: r.readFloat32(),
+    y: r.readFloat32(),
+  };
+  const respawnTimerTicks = r.readUint32();
   return {
-    objectIndex,
-    hasReaction,
+    unitObjectIndex,
+    playDeathAnimation,
     isDead,
-    isStaggered,
-    isHeavyHit,
-    flag4,
-    shieldDepleted,
-    noDirection,
-    regionIndex,
-    bodyVitality,
-    shieldVitality,
-    dirY,
-    damageFlags,
+    isFeigningDeath,
+    dropWeaponImmediately,
+    hardPingAllowed,
+    isViolent,
+    ignoreFacingVector,
+    damageRegionIndex,
+    damageYawAngle,
+    damageDirection2d,
+    respawnTimerTicks,
   };
 }
 

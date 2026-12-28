@@ -4,13 +4,19 @@ import { parseBitstreamHeader } from "../src/net/bitstream.js";
 import {
   DEFAULT_DISTANCE_DAMAGE_DEF_ID,
   DEFAULT_FALLING_DAMAGE_DEF_ID,
+  HUD_EVENT_KILLED,
   HUD_EVENT_NONE_HANDLE,
   HUD_EVENT_SUICIDE,
   MSG_DAMAGE_EVENT,
   MSG_HUD_GAME_EVENT,
+  MSG_OBJECT_DELETE,
+  MSG_PLAYER_STATS,
   MSG_UNIT_STATE_UPDATE,
+  MSG_UNIT_UPDATE,
+  buildPlayerDeathPackets,
   decodeDamageEvent0b,
   decodeHudGameEvent18,
+  decodePlayerStats15,
   decodeUnitStateUpdate0c,
   decodeUnitUpdate04,
   encodeDamageEvent0b,
@@ -39,14 +45,14 @@ import {
 import { CONTROL_FLAG_CROUCH, CONTROL_FLAG_JUMP } from "../src/net/codecs.js";
 
 describe("Damage, Vitality & HUD Event Bitstream Codecs", () => {
-  it("0x0b (damage event) round-trips all 6 fields (209 body bits -> 29 bytes)", () => {
+  it("0x0b (damage event) round-trips all 6 verified fields (209 body bits -> 29 bytes)", () => {
     const pkt = encodeDamageEvent0b({
-      damageDefinition: DEFAULT_FALLING_DAMAGE_DEF_ID,
-      objectIndex: 42,
-      flags: 0xa5,
-      direction: { x: 0.25, y: -0.5, z: -0.75 },
-      scale: 0.625,
-      amount: 72.5,
+      damageEffectTag: DEFAULT_FALLING_DAMAGE_DEF_ID,
+      causerObjectIndex: 42,
+      damageDataFlags: 0xa5,
+      damageDirection: { x: 0.25, y: -0.5, z: -0.75 },
+      damageScale: 0.625,
+      damageAmount: 72.5,
     });
     // 12 (frame hdr) + 7 (msg hdr) + 209 (body) = 228 bits -> ceil(228/8) = 29 bytes
     assert.equal(pkt.length, 29);
@@ -57,41 +63,40 @@ describe("Damage, Vitality & HUD Event Bitstream Codecs", () => {
 
     const decoded = decodeDamageEvent0b(pkt);
     assert.ok(decoded);
-    assert.equal(decoded.damageDefinition, DEFAULT_FALLING_DAMAGE_DEF_ID);
-    assert.equal(decoded.objectIndex, 42);
-    assert.equal(decoded.flags, 0xa5);
-    assert.ok(Math.abs(decoded.direction.x - 0.25) < 1e-6);
-    assert.ok(Math.abs(decoded.direction.y - -0.5) < 1e-6);
-    assert.ok(Math.abs(decoded.direction.z - -0.75) < 1e-6);
-    assert.ok(Math.abs(decoded.scale - 0.625) < 1e-6);
-    assert.ok(Math.abs(decoded.amount - 72.5) < 1e-6);
+    assert.equal(decoded.damageEffectTag, DEFAULT_FALLING_DAMAGE_DEF_ID);
+    assert.equal(decoded.causerObjectIndex, 42);
+    assert.equal(decoded.damageDataFlags, 0xa5);
+    assert.ok(Math.abs(decoded.damageDirection.x - 0.25) < 1e-6);
+    assert.ok(Math.abs(decoded.damageDirection.y - -0.5) < 1e-6);
+    assert.ok(Math.abs(decoded.damageDirection.z - -0.75) < 1e-6);
+    assert.ok(Math.abs(decoded.damageScale - 0.625) < 1e-6);
+    assert.ok(Math.abs(decoded.damageAmount - 72.5) < 1e-6);
 
-    // Distance damage default check
+    // Distance damage default check (causerObjectIndex defaults to 0 = NONE)
     const pkt2 = encodeDamageEvent0b({
-      damageDefinition: DEFAULT_DISTANCE_DAMAGE_DEF_ID,
-      objectIndex: 511,
+      damageEffectTag: DEFAULT_DISTANCE_DAMAGE_DEF_ID,
+      causerObjectIndex: 511,
     });
     const decoded2 = decodeDamageEvent0b(pkt2);
     assert.ok(decoded2);
-    assert.equal(decoded2.damageDefinition, DEFAULT_DISTANCE_DAMAGE_DEF_ID);
-    assert.equal(decoded2.objectIndex, 511);
+    assert.equal(decoded2.damageEffectTag, DEFAULT_DISTANCE_DAMAGE_DEF_ID);
+    assert.equal(decoded2.causerObjectIndex, 511);
   });
 
-  it("0x0c (unit state update) round-trips all 12 fields (160 body bits -> 23 bytes)", () => {
+  it("0x0c (unit kill) round-trips all 12 verified fields (160 body bits -> 23 bytes)", () => {
     const pkt = encodeUnitStateUpdate0c({
-      objectIndex: 17,
-      hasReaction: true,
-      isDead: false,
-      isStaggered: true,
-      isHeavyHit: false,
-      flag4: true,
-      shieldDepleted: true,
-      noDirection: false,
-      regionIndex: 0x1234,
-      bodyVitality: 0.75,
-      shieldVitality: 0.125,
-      dirY: -0.25,
-      damageFlags: 0x0000000c,
+      unitObjectIndex: 17,
+      playDeathAnimation: true,
+      isDead: true,
+      isFeigningDeath: false,
+      dropWeaponImmediately: true,
+      hardPingAllowed: false,
+      isViolent: true,
+      ignoreFacingVector: false,
+      damageRegionIndex: 3,
+      damageYawAngle: 1.25,
+      damageDirection2d: { x: 0.6, y: -0.8 },
+      respawnTimerTicks: 150,
     });
     // 12 (frame hdr) + 7 (msg hdr) + 160 (body) = 179 bits -> ceil(179/8) = 23 bytes
     assert.equal(pkt.length, 23);
@@ -102,19 +107,117 @@ describe("Damage, Vitality & HUD Event Bitstream Codecs", () => {
 
     const decoded = decodeUnitStateUpdate0c(pkt);
     assert.ok(decoded);
-    assert.equal(decoded.objectIndex, 17);
-    assert.equal(decoded.hasReaction, true);
-    assert.equal(decoded.isDead, false);
-    assert.equal(decoded.isStaggered, true);
-    assert.equal(decoded.isHeavyHit, false);
-    assert.equal(decoded.flag4, true);
-    assert.equal(decoded.shieldDepleted, true);
-    assert.equal(decoded.noDirection, false);
-    assert.equal(decoded.regionIndex, 0x1234);
-    assert.ok(Math.abs(decoded.bodyVitality - 0.75) < 1e-6);
-    assert.ok(Math.abs(decoded.shieldVitality - 0.125) < 1e-6);
-    assert.ok(Math.abs(decoded.dirY - -0.25) < 1e-6);
-    assert.equal(decoded.damageFlags, 0x0000000c);
+    assert.equal(decoded.unitObjectIndex, 17);
+    assert.equal(decoded.playDeathAnimation, true);
+    assert.equal(decoded.isDead, true);
+    assert.equal(decoded.isFeigningDeath, false);
+    assert.equal(decoded.dropWeaponImmediately, true);
+    assert.equal(decoded.hardPingAllowed, false);
+    assert.equal(decoded.isViolent, true);
+    assert.equal(decoded.ignoreFacingVector, false);
+    assert.equal(decoded.damageRegionIndex, 3);
+    assert.ok(Math.abs(decoded.damageYawAngle - 1.25) < 1e-6);
+    assert.ok(Math.abs(decoded.damageDirection2d.x - 0.6) < 1e-6);
+    assert.ok(Math.abs(decoded.damageDirection2d.y - -0.8) < 1e-6);
+    assert.equal(decoded.respawnTimerTicks, 150);
+
+    // Zero / omitted damageDirection2d MUST force ignoreFacingVector = true
+    const zeroDirPkt = encodeUnitStateUpdate0c({
+      unitObjectIndex: 17,
+      ignoreFacingVector: false,
+      damageDirection2d: { x: 0, y: 0 },
+      respawnTimerTicks: 90,
+    });
+    assert.equal(zeroDirPkt.length, 23);
+    const zeroDirDecoded = decodeUnitStateUpdate0c(zeroDirPkt);
+    assert.ok(zeroDirDecoded);
+    assert.equal(zeroDirDecoded.ignoreFacingVector, true);
+    assert.equal(zeroDirDecoded.respawnTimerTicks, 90);
+  });
+
+  it("buildPlayerDeathPackets enforces 0x0b -> 0x15 (deaths>=1) -> 0x18 -> 0x0c and never emits 0x00 or 0x04", () => {
+    const pkts = buildPlayerDeathPackets({
+      victimNetPlayerIndex: 2,
+      victimObjectIndex: 25,
+      victimKills: 1,
+      victimDeaths: 1,
+      victimSuicides: 0,
+      respawnTimerTicks: 150,
+      eventId: HUD_EVENT_KILLED,
+      targetHandle: 1,
+      damage0bAlreadySent: false,
+      causerObjectIndex: 12,
+      isViolent: true,
+      attackerStats: {
+        netPlayerIndex: 1,
+        kills: 3,
+        deaths: 0,
+        suicides: 0,
+      },
+    });
+
+    const msgIds = pkts.map((p) => p.msgId);
+    assert.deepEqual(msgIds, [
+      MSG_DAMAGE_EVENT,
+      MSG_PLAYER_STATS,
+      MSG_PLAYER_STATS,
+      MSG_HUD_GAME_EVENT,
+      MSG_UNIT_STATE_UPDATE,
+    ]);
+    assert.equal(pkts[0].scope, "unicast_victim");
+    assert.equal(msgIds.includes(MSG_OBJECT_DELETE), false, "must never emit 0x00 on player death");
+    assert.equal(msgIds.includes(MSG_UNIT_UPDATE), false, "must never emit 0x04 on player death");
+
+    const idx15 = msgIds.indexOf(MSG_PLAYER_STATS);
+    const idx18 = msgIds.indexOf(MSG_HUD_GAME_EVENT);
+    const idx0c = msgIds.indexOf(MSG_UNIT_STATE_UPDATE);
+    assert.ok(idx15 >= 0 && idx15 < idx0c, "0x15 must arrive BEFORE 0x0c");
+    assert.ok(idx18 > idx15 && idx18 < idx0c, "0x18 must arrive between 0x15 and 0x0c");
+
+    const stats15 = decodePlayerStats15(pkts[idx15].payload);
+    assert.ok(stats15);
+    assert.equal(stats15.playerIndex, 2);
+    assert.ok((stats15.stats14?.[2] ?? 0) >= 1, "victim deaths must be >= 1 before 0x0c");
+
+    const kill0c = decodeUnitStateUpdate0c(pkts[idx0c].payload);
+    assert.ok(kill0c);
+    assert.equal(pkts[idx0c].payload.length, 23);
+    assert.equal(kill0c.unitObjectIndex, 25);
+    assert.equal(kill0c.isDead, true);
+    assert.equal(kill0c.playDeathAnimation, true);
+    assert.equal(kill0c.isFeigningDeath, false);
+    assert.equal(kill0c.isViolent, true);
+    assert.equal(kill0c.ignoreFacingVector, true);
+    assert.equal(kill0c.respawnTimerTicks, 150);
+
+    // When 0x0b was already sent for the lethal hit, do not duplicate 0x0b
+    const pktsNoDup0b = buildPlayerDeathPackets({
+      victimNetPlayerIndex: 2,
+      victimObjectIndex: 25,
+      victimKills: 1,
+      victimDeaths: 2,
+      victimSuicides: 0,
+      respawnTimerTicks: 90,
+      eventId: HUD_EVENT_SUICIDE,
+      targetHandle: HUD_EVENT_NONE_HANDLE,
+      damage0bAlreadySent: true,
+    });
+    assert.deepEqual(
+      pktsNoDup0b.map((p) => p.msgId),
+      [MSG_PLAYER_STATS, MSG_HUD_GAME_EVENT, MSG_UNIT_STATE_UPDATE],
+    );
+  });
+
+  it("consumeLocalPos23Update returns null while the player is dead", () => {
+    const world = new WorldState(null, { respawnDelayTicks: 90 });
+    const p = world.spawnPlayer(0, "Chief", 0);
+    world.applyDamage(p, 500, { cause: "fall", instantKill: true });
+    assert.equal(p.dead, true);
+
+    for (let i = 0; i < 30; i++) {
+      world.stepRespawns();
+      assert.equal(world.consumeLocalPos23Update(0), null, "0x23 must not emit while dead");
+    }
   });
 
   it("0x18 (HUD game event) round-trips all 3 fields (69 body bits -> 11 bytes)", () => {
