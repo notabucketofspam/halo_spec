@@ -353,11 +353,13 @@ export interface PlayerDeathPacketParams {
   victimNetPlayerIndex: number; // 1-based network player index
   victimObjectIndex: number; // 9-bit network object index of dying biped
   victimKills: number;
+  victimAssists?: number;
+  victimBetrayals?: number;
   victimDeaths: number; // >= 1
   victimSuicides: number;
   respawnTimerTicks: number;
   eventId: number; // 0x18 HUD event ID
-  targetHandle: number; // 0x18 target handle
+  targetHandle: number; // 0x18 target handle (0-based player slot for player-datum events)
   damage0bAlreadySent: boolean;
   damageEffectTag?: number;
   causerObjectIndex?: number;
@@ -367,6 +369,8 @@ export interface PlayerDeathPacketParams {
   attackerStats?: {
     netPlayerIndex: number;
     kills: number;
+    assists?: number;
+    betrayals?: number;
     deaths: number;
     suicides: number;
   };
@@ -375,7 +379,7 @@ export interface PlayerDeathPacketParams {
 /**
  * Builds `haloceded.exe`'s exact player-death packet sequence (§5.5):
  * 1. Unicast `0x0b` to victim (if not already sent for the lethal hit)
- * 2. Broadcast `0x15` (victim stats with `deaths >= 1`, plus optional attacker stats) BEFORE `0x0c`
+ * 2. Broadcast `0x15` (victim stats with `deaths >= 1` at `stats14[9]`, plus optional attacker stats) BEFORE `0x0c`
  * 3. Unicast `0x18` (killfeed HUD event)
  * 4. Broadcast `0x0c` (unit kill with `respawnTimerTicks` and safe `ignoreFacingVector`)
  * Never emits `0x00` (Object Delete) or `0x04` for the dead biped.
@@ -398,10 +402,14 @@ export function buildPlayerDeathPackets(p: PlayerDeathPacketParams): DeathSequen
     });
   }
 
+  // Verified haloce.exe:0x00469840 stats14 layout (§5.6):
+  // [0]=kills (+0x9c), [4]=assists (+0xa4), [8]=betrayals (+0xac), [9]=deaths (+0xae), [10]=suicides (+0xb0)
   const victimStats = new Array<number>(14).fill(0);
   victimStats[0] = p.victimKills;
-  victimStats[2] = Math.max(1, p.victimDeaths);
-  victimStats[3] = p.victimSuicides;
+  victimStats[4] = p.victimAssists ?? 0;
+  victimStats[8] = p.victimBetrayals ?? 0;
+  victimStats[9] = Math.max(1, p.victimDeaths);
+  victimStats[10] = p.victimSuicides;
   out.push({
     msgId: MSG_PLAYER_STATS,
     scope: "broadcast",
@@ -414,8 +422,10 @@ export function buildPlayerDeathPackets(p: PlayerDeathPacketParams): DeathSequen
   if (p.attackerStats) {
     const attackerStats = new Array<number>(14).fill(0);
     attackerStats[0] = p.attackerStats.kills;
-    attackerStats[2] = p.attackerStats.deaths;
-    attackerStats[3] = p.attackerStats.suicides;
+    attackerStats[4] = p.attackerStats.assists ?? 0;
+    attackerStats[8] = p.attackerStats.betrayals ?? 0;
+    attackerStats[9] = p.attackerStats.deaths;
+    attackerStats[10] = p.attackerStats.suicides;
     out.push({
       msgId: MSG_PLAYER_STATS,
       scope: "broadcast",

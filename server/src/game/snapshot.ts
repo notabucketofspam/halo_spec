@@ -125,6 +125,21 @@ export function buildInitialSnapshotPlan(
       }),
     });
   }
+  for (const dw of world.droppedWeapons) {
+    if (dw.held) continue;
+    unicastPackets.push({
+      msgId: 0x20,
+      payload: encodeWeaponCreate20({
+        definitionIndex: dw.definitionIndex,
+        objectIndex: dw.objectIndex,
+        playerIndex: 0,
+        parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+        position: dw.position,
+        roundsLoaded: dw.roundsLoaded ?? 0,
+        roundsReserve: dw.roundsReserve ?? 0,
+      }),
+    });
+  }
   if (snapshotSteps >= 6) {
     for (const existing of existingPlayers) {
       if (existing.dead) continue;
@@ -238,10 +253,16 @@ export function buildInitialSnapshotPlan(
       });
     }
     if (snapshotSteps >= 4) {
+      const existingStats14 = new Array<number>(14).fill(0);
+      existingStats14[0] = existing.kills;
+      existingStats14[8] = existing.betrayals;
+      existingStats14[9] = existing.deaths;
+      existingStats14[10] = existing.suicides;
       unicastPackets.push({
         msgId: 0x15,
         payload: encodePlayerStats15({
           playerIndex: netPlayerIndex,
+          stats14: existingStats14,
           realVal: existing.speedMultiplier,
         }),
       });

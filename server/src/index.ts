@@ -417,14 +417,17 @@ function flushWorldEvents(): void {
             parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
             facing,
             position: ev.position,
+            roundsLoaded: ev.roundsLoaded,
+            roundsReserve: ev.roundsReserve,
           }),
         );
       }
       continue;
     }
     if (ev.type === "gametype_event") {
+      // 0x18 targetHandle is a raw 32-bit player datum / 0-based slot (not 1-based network index, §5.5).
       const targetHandle =
-        ev.playerId >= 0 ? (ev.playerId + 1) >>> 0 : HUD_EVENT_NONE_HANDLE;
+        ev.playerId >= 0 ? ev.playerId >>> 0 : HUD_EVENT_NONE_HANDLE;
       for (const recipient of getReadySlots()) {
         const peer = peers.get(recipient.peerId);
         if (!peer) continue;
@@ -521,6 +524,13 @@ function flushWorldEvents(): void {
       broadcastReliable(pkt2d);
 
       const p = world.getPlayer(ev.playerIndex);
+      const reloadedWeapon = p?.weapons.find((w) => w.objectIndex === ev.weaponObjectId);
+      // 0x03 age (weap+0x240) is depletion in [0.0=fresh, 1.0=depleted]; hf=0 overwrites weap+0x240
+      // and age >= 1.0 blocks FUN_004c72d0 firing sounds. Ballistic weapons must always send 0 (fresh).
+      const ageDepletion = reloadedWeapon?.def.isBattery
+        ? Math.max(0, Math.min(1, 1 - ev.age))
+        : 0;
+      const ageQuantized = Math.max(0, Math.min(63, Math.round(ageDepletion * 63)));
       const pkt03 = encodeObjectWeaponUpdate03({
         objectIndex: ev.weaponObjectId,
         headerField1: 0,
@@ -530,11 +540,11 @@ function flushWorldEvents(): void {
         velocity: { x: 0, y: 0, z: 0 },
         field2: ev.roundsReserve,
         field3: 0,
-        field4: Math.max(0, Math.min(63, Math.round(ev.age * 63))),
+        field4: ageQuantized,
       });
       if (cli.verbose) {
         console.log(
-          `[tx] 0x03 weaponUpdate (reload) obj=${ev.weaponObjectId} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt03.length}`,
+          `[tx] 0x03 weaponUpdate (reload) obj=${ev.weaponObjectId} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} age=${ageQuantized} len=${pkt03.length}`,
         );
       }
       broadcastReliable(pkt03);
@@ -703,8 +713,10 @@ function flushWorldEvents(): void {
       const stats14 = new Array<number>(14).fill(0);
       if (p) {
         stats14[0] = p.kills;
-        stats14[2] = p.deaths;
-        stats14[3] = p.suicides;
+        stats14[4] = 0;
+        stats14[8] = p.betrayals;
+        stats14[9] = p.deaths;
+        stats14[10] = p.suicides;
       }
       broadcastReliable(
         encodePlayerStats15({
@@ -870,13 +882,15 @@ function flushWorldEvents(): void {
           ? HUD_EVENT_BETRAYED
           : HUD_EVENT_KILLED
         : HUD_EVENT_SUICIDE;
+      // 0x18 targetHandle is a raw 32-bit player datum / 0-based slot (not 1-based network index, §5.5).
       const targetHandle = isAttackerKill
-        ? ((ev.attackerId as number) + 1) >>> 0
+        ? (ev.attackerId as number) >>> 0
         : HUD_EVENT_NONE_HANDLE;
       const deathPackets = buildPlayerDeathPackets({
         victimNetPlayerIndex: netPlayerIndex,
         victimObjectIndex: ev.objectIndex,
         victimKills: ev.kills,
+        victimBetrayals: ev.betrayals,
         victimDeaths: ev.deaths,
         victimSuicides: ev.suicides,
         respawnTimerTicks: deadPlayer?.respawnTimer ?? 0,
@@ -893,6 +907,7 @@ function flushWorldEvents(): void {
           ? {
               netPlayerIndex: attacker.playerIndex + 1,
               kills: attacker.kills,
+              betrayals: attacker.betrayals,
               deaths: attacker.deaths,
               suicides: attacker.suicides,
             }

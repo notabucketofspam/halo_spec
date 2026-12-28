@@ -286,6 +286,9 @@ export interface DroppedWeaponEntity {
   isNetgameManaged: boolean;
   isObjective: boolean;
   droppedTick: number;
+  roundsLoaded?: number;
+  roundsReserve?: number;
+  age?: number;
 }
 
 export interface DeadCorpseEntity {
@@ -536,6 +539,8 @@ export interface ItemSpawnedEvent {
   definitionIndex: number;
   position: Vec3;
   facing: number;
+  roundsLoaded?: number;
+  roundsReserve?: number;
 }
 
 export interface ItemPickedUpEvent {
@@ -2310,16 +2315,28 @@ export class WorldState {
       const transfer = Math.min(needed, w.roundsReserve);
       w.roundsLoaded += transfer;
       w.roundsReserve -= transfer;
-      this.pendingEvents.push({
-        type: "weapon_reloaded",
-        playerIndex: p.playerIndex,
-        objectIndex: p.objectIndex,
-        weaponObjectId: w.objectIndex,
-        magazineIndex: 0,
-        roundsLoaded: w.roundsLoaded,
-        roundsReserve: w.roundsReserve,
-        age: w.age,
-      });
+      if (w.roundsLoaded > 0) {
+        this.pendingEvents.push({
+          type: "weapon_reloaded",
+          playerIndex: p.playerIndex,
+          objectIndex: p.objectIndex,
+          weaponObjectId: w.objectIndex,
+          magazineIndex: 0,
+          roundsLoaded: w.roundsLoaded,
+          roundsReserve: w.roundsReserve,
+          age: w.def.isBattery ? w.age : 0,
+        });
+      } else {
+        this.pendingEvents.push({
+          type: "weapon_reload_interrupted",
+          playerIndex: p.playerIndex,
+          objectIndex: p.objectIndex,
+          weaponObjectId: w.objectIndex,
+          magazineIndex: 0,
+          roundsReserve: w.roundsReserve,
+          roundsLoaded: w.roundsLoaded,
+        });
+      }
     } else {
       this.pendingEvents.push({
         type: "weapon_reload_interrupted",
@@ -2351,24 +2368,36 @@ export class WorldState {
       if (w.fireCooldown > 0) w.fireCooldown -= 1;
       if (w.heat > 0) w.heat = Math.max(0, w.heat - 0.015);
       if (w.reloadTimer > 0) {
-        w.reloadTimer -= 1;
-        if (w.reloadTimer === 0 && !w.def.isBattery) {
-          w.reloadTicksTotal = 0;
-          const needed = w.def.magSize - w.roundsLoaded;
-          const transfer = Math.min(needed, w.roundsReserve);
-          w.roundsLoaded += transfer;
-          w.roundsReserve -= transfer;
-          if (transfer > 0) {
-            this.pendingEvents.push({
-              type: "weapon_reloaded",
-              playerIndex: p.playerIndex,
-              objectIndex: p.objectIndex,
-              weaponObjectId: w.objectIndex,
-              magazineIndex: 0,
-              roundsLoaded: w.roundsLoaded,
-              roundsReserve: w.roundsReserve,
-              age: w.age,
-            });
+        // Per haloce.exe:0x004c48f0 / 0x004c6c30 (§5.3), 0x2d sets mag.state = 2 and
+        // only advances 2 -> 3 -> 0 when trigger states (weap+0x261 / +0x289) are 0.
+        // Do not complete reload prematurely while the active weapon's trigger or fire
+        // cooldown is still non-idle, or mag.state stays stuck at 2 and suppresses firing sounds.
+        const activeTriggerBusy =
+          i === p.weaponIndex &&
+          (w.fireCooldown > 0 ||
+            (cur & (CONTROL_FLAG_PRIMARY_TRIGGER | CONTROL_FLAG_SECONDARY_TRIGGER)) !== 0);
+        if (w.reloadTimer === 1 && activeTriggerBusy) {
+          // Hold at 1 tick until trigger/cooldown is idle
+        } else {
+          w.reloadTimer -= 1;
+          if (w.reloadTimer === 0 && !w.def.isBattery) {
+            w.reloadTicksTotal = 0;
+            const needed = w.def.magSize - w.roundsLoaded;
+            const transfer = Math.min(needed, w.roundsReserve);
+            w.roundsLoaded += transfer;
+            w.roundsReserve -= transfer;
+            if (transfer > 0 && w.roundsLoaded > 0) {
+              this.pendingEvents.push({
+                type: "weapon_reloaded",
+                playerIndex: p.playerIndex,
+                objectIndex: p.objectIndex,
+                weaponObjectId: w.objectIndex,
+                magazineIndex: 0,
+                roundsLoaded: w.roundsLoaded,
+                roundsReserve: w.roundsReserve,
+                age: 0,
+              });
+            }
           }
         }
       }
@@ -2413,14 +2442,14 @@ export class WorldState {
       const wantsManualReload =
         ((cur & CONTROL_FLAG_RELOAD) !== 0 || actionReloadFallback) &&
         active.roundsLoaded < active.def.magSize;
-      const needsAutoReload = active.roundsLoaded <= 0;
+      const needsAutoReload = active.roundsLoaded <= 0 && active.fireCooldown <= 0;
       if (
         (wantsManualReload || needsAutoReload) &&
         !active.def.isBattery &&
         active.reloadTimer <= 0 &&
         active.roundsReserve > 0
       ) {
-        const reloadSec = active.def.chamberTimeSec > 0 ? active.def.chamberTimeSec : 1.0;
+        const reloadSec = active.def.chamberTimeSec > 0 ? active.def.chamberTimeSec : 2.2;
         const totalTicks = Math.max(1, Math.round(reloadSec * 30));
         active.reloadTicksTotal = totalTicks;
         active.reloadTimer = totalTicks;
@@ -3842,21 +3871,21 @@ export class WorldState {
               type: "hud_event",
               playerIndex: attackerObj.playerIndex,
               eventId: isTeamGame ? 0x10 : 0x07,
-              targetHandle: (attackerObj.playerIndex + 1) >>> 0,
+              targetHandle: attackerObj.playerIndex >>> 0,
             });
           } else if (attackerObj.multikillCount === 3) {
             this.pendingEvents.push({
               type: "hud_event",
               playerIndex: attackerObj.playerIndex,
               eventId: isTeamGame ? 0x0f : 0x09,
-              targetHandle: (attackerObj.playerIndex + 1) >>> 0,
+              targetHandle: attackerObj.playerIndex >>> 0,
             });
           } else if (attackerObj.multikillCount >= 4) {
             this.pendingEvents.push({
               type: "hud_event",
               playerIndex: attackerObj.playerIndex,
               eventId: isTeamGame ? 0x0e : 0x0a,
-              targetHandle: (attackerObj.playerIndex + 1) >>> 0,
+              targetHandle: attackerObj.playerIndex >>> 0,
             });
           }
           // Killing sprees (`5`, `10`, multiples of `5`, `FUN_0045bba0`)
@@ -3866,14 +3895,14 @@ export class WorldState {
               type: "hud_event",
               playerIndex: attackerObj.playerIndex,
               eventId: isTeamGame ? 0x12 : 0x0b,
-              targetHandle: (attackerObj.playerIndex + 1) >>> 0,
+              targetHandle: attackerObj.playerIndex >>> 0,
             });
           } else if (attackerObj.killingSpree >= 10 && attackerObj.killingSpree % 5 === 0) {
             this.pendingEvents.push({
               type: "hud_event",
               playerIndex: attackerObj.playerIndex,
               eventId: isTeamGame ? 0x11 : 0x0c,
-              targetHandle: (attackerObj.playerIndex + 1) >>> 0,
+              targetHandle: attackerObj.playerIndex >>> 0,
             });
           }
           // Assists (`180`-tick window, `> 40%` of top attacker's damage, `FUN_0046a4b0`)
@@ -3890,7 +3919,7 @@ export class WorldState {
                   type: "hud_event",
                   playerIndex: r.attackerIndex,
                   eventId: 0x08,
-                  targetHandle: (p.playerIndex + 1) >>> 0,
+                  targetHandle: p.playerIndex >>> 0,
                 });
               }
             }
@@ -5367,15 +5396,24 @@ export class WorldState {
 
   trySwapGroundWeapon(p: PlayerWorldState): boolean {
     const r2 = EQUIPMENT_PICKUP_RADIUS * EQUIPMENT_PICKUP_RADIUS;
+
+    type GroundCandidate =
+      | { kind: "spawner"; sp: EquipmentSpawnerState; dist2: number }
+      | { kind: "dropped"; index: number; dw: DroppedWeaponEntity; def: WeaponDef; dist2: number };
+
+    let best: GroundCandidate | null = null;
+
+    // 1. Check active scenario weapon spawners
     for (const sp of this.equipmentSpawners) {
       if (!sp.active || !sp.activePermutation || sp.activePermutation.itemClass !== "weap") {
         continue;
       }
+      if (!sp.activeWeaponDef) continue;
       const dx = p.position.x - sp.spawn.position.x;
       const dy = p.position.y - sp.spawn.position.y;
       const dz = p.position.z - sp.spawn.position.z;
-      if (dx * dx + dy * dy + dz * dz > r2) continue;
-      if (!sp.activeWeaponDef) continue;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 > r2) continue;
 
       // Never pick up or swap a weapon the player is already holding (same objectIndex or definitionIndex).
       const alreadyHeld = p.weapons.some(
@@ -5383,80 +5421,137 @@ export class WorldState {
           w.objectIndex === sp.objectIndex ||
           w.definitionIndex === sp.activeWeaponDef!.datum,
       );
-      if (alreadyHeld) {
-        continue;
-      }
+      if (alreadyHeld) continue;
 
-      // Bind the EXISTING ground weapon's objectIndex into the player's inventory
-      // instead of allocating a duplicate 0x20 weapon object.
-      const groundObjIdx = sp.objectIndex;
-      const newWeaponState: WeaponRuntimeState = {
+      if (!best || d2 < best.dist2) {
+        best = { kind: "spawner", sp, dist2: d2 };
+      }
+    }
+
+    // 2. Check unheld dropped weapons on the ground
+    for (let i = 0; i < this.droppedWeapons.length; i++) {
+      const dw = this.droppedWeapons[i];
+      if (dw.held) continue;
+      const dx = p.position.x - dw.position.x;
+      const dy = p.position.y - dw.position.y;
+      const dz = p.position.z - dw.position.z;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 > r2) continue;
+
+      const wDef =
+        this.combatConfig.weaponsByDatum.get(dw.definitionIndex) ??
+        DEFAULT_COMBAT_CONFIG.weaponsByDatum.get(dw.definitionIndex);
+      if (!wDef) continue;
+
+      const alreadyHeld = p.weapons.some(
+        (w) => w.objectIndex === dw.objectIndex || w.definitionIndex === dw.definitionIndex,
+      );
+      if (alreadyHeld) continue;
+
+      if (!best || d2 < best.dist2) {
+        best = { kind: "dropped", index: i, dw, def: wDef, dist2: d2 };
+      }
+    }
+
+    if (!best) return false;
+
+    // Remove the picked-up weapon from the ground list and bind its EXISTING
+    // objectIndex into the player's inventory (no duplicate 0x20 weapon object).
+    let groundObjIdx: number;
+    let definitionIndex: number;
+    let newWeaponState: WeaponRuntimeState;
+
+    if (best.kind === "spawner") {
+      const sp = best.sp;
+      const wDef = sp.activeWeaponDef!;
+      groundObjIdx = sp.objectIndex;
+      definitionIndex = sp.activePermutation!.itemDatum;
+      newWeaponState = {
         objectIndex: groundObjIdx,
-        definitionIndex: sp.activeWeaponDef.datum,
-        def: sp.activeWeaponDef,
+        definitionIndex: wDef.datum,
+        def: wDef,
         roundsLoaded: sp.activeWeaponAmmoLoaded,
         roundsReserve: sp.activeWeaponAmmoReserve,
         heat: 0,
-        age: sp.activeWeaponDef.isBattery ? 1 : 0,
+        age: wDef.isBattery ? 1 : 0,
         reloadTimer: 0,
         fireCooldown: 0,
       };
-      if (p.weapons.length < 2) {
-        this.interruptWeaponReload(p, p.weapons[p.weaponIndex]);
-        p.weapons.push(newWeaponState);
-        p.weaponIndex = p.weapons.length - 1;
-        this.pendingEvents.push({
-          type: "item_picked_up",
-          playerIndex: p.playerIndex,
-          playerObjectIndex: p.objectIndex,
-          itemObjectId: groundObjIdx,
-          itemClass: "weap",
-          definitionIndex: sp.activePermutation.itemDatum,
-          isSwap: false,
-        });
-      } else {
-        const slot = Math.min(Math.max(p.weaponIndex, 0), p.weapons.length - 1);
-        const prevWeapon = p.weapons[slot];
-        this.interruptWeaponReload(p, prevWeapon);
-        p.weapons[slot] = newWeaponState;
-        if (prevWeapon) {
-          this.trackDroppedWeapon({
-            objectIndex: prevWeapon.objectIndex,
-            definitionIndex: prevWeapon.definitionIndex,
-            position: { x: p.position.x, y: p.position.y, z: p.position.z },
-            held: false,
-            isNetgameManaged: false,
-            isObjective: false,
-          });
-          this.pendingEvents.push({
-            type: "weapon_swapped",
-            playerIndex: p.playerIndex,
-            objectIndex: p.objectIndex,
-            activeSlot: slot,
-            weaponObjectId: groundObjIdx,
-            replacedWeaponObjectId: prevWeapon.objectIndex,
-            isGroundSwap: true,
-          });
-        }
-        this.pendingEvents.push({
-          type: "item_picked_up",
-          playerIndex: p.playerIndex,
-          playerObjectIndex: p.objectIndex,
-          itemObjectId: groundObjIdx,
-          itemClass: "weap",
-          definitionIndex: sp.activePermutation.itemDatum,
-          isSwap: !!prevWeapon,
-          replacedWeaponObjectId: prevWeapon?.objectIndex,
-        });
-      }
       // Allocate a fresh objectIndex for the spawner when it respawns so it
       // never collides with the weapon now held by the player.
       sp.objectIndex = this.allocateObjectIndex();
       sp.active = false;
       sp.respawnTicks = sp.spawn.effectiveSpawnTimeSeconds * 30;
-      return true;
+    } else {
+      const { index, dw, def } = best;
+      groundObjIdx = dw.objectIndex;
+      definitionIndex = dw.definitionIndex;
+      this.droppedWeapons.splice(index, 1);
+      newWeaponState = {
+        objectIndex: groundObjIdx,
+        definitionIndex: dw.definitionIndex,
+        def,
+        roundsLoaded: dw.roundsLoaded ?? (def.isBattery ? 0 : def.magSize),
+        roundsReserve: dw.roundsReserve ?? (def.isBattery ? 0 : Math.max(0, def.magInitial - def.magSize)),
+        heat: 0,
+        age: dw.age ?? (def.isBattery ? 1 : 0),
+        reloadTimer: 0,
+        fireCooldown: 0,
+      };
     }
-    return false;
+
+    if (p.weapons.length < 2) {
+      this.interruptWeaponReload(p, p.weapons[p.weaponIndex]);
+      p.weapons.push(newWeaponState);
+      p.weaponIndex = p.weapons.length - 1;
+      this.pendingEvents.push({
+        type: "item_picked_up",
+        playerIndex: p.playerIndex,
+        playerObjectIndex: p.objectIndex,
+        itemObjectId: groundObjIdx,
+        itemClass: "weap",
+        definitionIndex,
+        isSwap: false,
+      });
+    } else {
+      const slot = Math.min(Math.max(p.weaponIndex, 0), p.weapons.length - 1);
+      const prevWeapon = p.weapons[slot];
+      this.interruptWeaponReload(p, prevWeapon);
+      p.weapons[slot] = newWeaponState;
+      if (prevWeapon) {
+        this.trackDroppedWeapon({
+          objectIndex: prevWeapon.objectIndex,
+          definitionIndex: prevWeapon.definitionIndex,
+          position: { x: p.position.x, y: p.position.y, z: p.position.z },
+          held: false,
+          isNetgameManaged: false,
+          isObjective: false,
+          roundsLoaded: prevWeapon.roundsLoaded,
+          roundsReserve: prevWeapon.roundsReserve,
+          age: prevWeapon.age,
+        });
+        this.pendingEvents.push({
+          type: "weapon_swapped",
+          playerIndex: p.playerIndex,
+          objectIndex: p.objectIndex,
+          activeSlot: slot,
+          weaponObjectId: groundObjIdx,
+          replacedWeaponObjectId: prevWeapon.objectIndex,
+          isGroundSwap: true,
+        });
+      }
+      this.pendingEvents.push({
+        type: "item_picked_up",
+        playerIndex: p.playerIndex,
+        playerObjectIndex: p.objectIndex,
+        itemObjectId: groundObjIdx,
+        itemClass: "weap",
+        definitionIndex,
+        isSwap: !!prevWeapon,
+        replacedWeaponObjectId: prevWeapon?.objectIndex,
+      });
+    }
+    return true;
   }
 
   stepEquipmentSpawners(): void {
@@ -5486,6 +5581,8 @@ export class WorldState {
             definitionIndex: perm.itemDatum,
             position: { ...sp.spawn.position },
             facing: sp.spawn.facing,
+            roundsLoaded: perm.itemClass === "weap" ? sp.activeWeaponAmmoLoaded : undefined,
+            roundsReserve: perm.itemClass === "weap" ? sp.activeWeaponAmmoReserve : undefined,
           });
         }
       }

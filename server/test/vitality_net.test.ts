@@ -177,7 +177,9 @@ describe("Damage, Vitality & HUD Event Bitstream Codecs", () => {
     const stats15 = decodePlayerStats15(pkts[idx15].payload);
     assert.ok(stats15);
     assert.equal(stats15.playerIndex, 2);
-    assert.ok((stats15.stats14?.[2] ?? 0) >= 1, "victim deaths must be >= 1 before 0x0c");
+    assert.equal(stats15.stats14?.[0], 1, "victim kills must be at stats14[0]");
+    assert.ok((stats15.stats14?.[9] ?? 0) >= 1, "victim deaths must be >= 1 at stats14[9] before 0x0c");
+    assert.equal(stats15.stats14?.[10], 0, "victim suicides must be at stats14[10]");
 
     const kill0c = decodeUnitStateUpdate0c(pkts[idx0c].payload);
     assert.ok(kill0c);
