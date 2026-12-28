@@ -136,7 +136,7 @@ describe("Grenade throw encoding, NaN guards, decrement & chain detonation", () 
       grenades: { frag: 1, plasma: 3 },
       healthQuantized: 7,
       shieldQuantized: 0x15,
-      flag: true,
+      shieldStunned: true,
     });
     assert.equal(pkt.length, 8);
     const hdr = parseBitstreamHeader(pkt);
@@ -154,6 +154,7 @@ describe("Grenade throw encoding, NaN guards, decrement & chain detonation", () 
     assert.deepEqual(decoded.grenades, { frag: 1, plasma: 3 });
     assert.equal(decoded.healthQuantized, 7);
     assert.equal(decoded.shieldQuantized, 0x15);
+    assert.equal(decoded.shieldStunned, true);
     assert.equal(decoded.flag, true);
   });
 

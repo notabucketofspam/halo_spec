@@ -111,18 +111,18 @@ describe("Pickup & Gametype Bitstream Codecs (0x06, 0x10-0x13, 0x15, 0x18)", () 
     assert.equal(dec.count, 2);
   });
 
-  it("0x10 (Slayer scoreboard) round-trips 2 x 16 u32 arrays", () => {
-    const a = Array.from({ length: 16 }, (_, i) => i * 2);
-    const b = Array.from({ length: 16 }, (_, i) => i * 3);
-    const pkt = encodeSlayerScoreboard10(a, b);
+  it("0x10 (Slayer scoreboard) round-trips field 0 teamScores (+0x40) and field 1 playerScores (+0x00)", () => {
+    const teamScores = Array.from({ length: 16 }, (_, i) => i * 2);
+    const playerScores = Array.from({ length: 16 }, (_, i) => i * 3);
+    const pkt = encodeSlayerScoreboard10(teamScores, playerScores);
     const hdr = parseBitstreamHeader(pkt);
     assert.ok(hdr);
     assert.equal(hdr.messageType, MSG_SLAYER_SCOREBOARD);
 
     const dec = decodeSlayerScoreboard10(pkt);
     assert.ok(dec);
-    assert.deepEqual(dec.scoresA, a);
-    assert.deepEqual(dec.scoresB, b);
+    assert.deepEqual(dec.teamScores, teamScores);
+    assert.deepEqual(dec.playerScores, playerScores);
   });
 
   it("0x11 (CTF scoreboard) round-trips 2 x u32 teamScores + u8 flagState", () => {

@@ -1,0 +1,360 @@
+/**
+ * Two-pass initial world snapshot builder matching `haloceded.exe` `FUN_004cd230` -> `FUN_004ca570`
+ * -> `FUN_004ca2f0` -> `FUN_004ca230` (HALO_CE_NETWORK_SPEC.md §3.3).
+ *
+ * Exact post-`CH0 0x1a` order:
+ * 1. `0x36` MOTD (unicast)
+ * 2. Pass 1 (`0x20`): ALL server-owned weapons first (map spawners + existing players' weapons)
+ * 3. Pass 2 (`0x1d` / `0x1c` / `0x1f` / `0x1e`): existing live bipeds, vehicles, equipment, projectiles
+ * 4. Existing players: `0x07` -> `0x15` -> `0x08` (+ `0x1b` if unseated)
+ * 5. `0x10` Slayer scoreboard (field 0 = teamScores, field 1 = playerScores)
+ * 6. New player registration (joining peer + broadcast): `0x07` + `0x15`
+ * 7. New player spawn (joining peer + broadcast): `0x20` -> `0x1d` -> `0x08` (+ `0x1b`)
+ * 8. Initial `0x26` action baseline (unicast)
+ */
+
+import {
+  NETWORK_OBJECT_INDEX_NONE,
+  encodeItemCreate1f,
+  encodeMotd36,
+  encodePlayerAdd07,
+  encodePlayerStats15,
+  encodePlayerUnitBind08,
+  encodeRemotePlayerActionUpdate26,
+  encodeSlayerScoreboard10,
+  encodeUnitActiveWeapon1b,
+  encodeUnitCreate1d,
+  encodeVehicleCreate1c,
+  encodeVehicleCreate1e,
+  encodeWeaponCreate20,
+} from "./messages.js";
+import type { PlayerWorldState, WorldState } from "./world.js";
+
+export interface SnapshotPacket {
+  msgId: number;
+  payload: Buffer;
+}
+
+export interface InitialSnapshotPlan {
+  /** Unicast packets sent only to the joining peer (steps 1–5). */
+  unicastPackets: SnapshotPacket[];
+  /** New-player registration & spawn packets sent to joining peer AND all existing ready peers (steps 6–7). */
+  broadcastPackets: SnapshotPacket[];
+  /** Optional initial `0x26` action baseline sent unicast to the joining peer (step 8). */
+  initialAction26?: SnapshotPacket;
+  /** Newly spawned player state. */
+  spawned: PlayerWorldState;
+}
+
+export function buildWeaponBindFields(p: PlayerWorldState): {
+  weaponObjectIndices: [number, number, number, number];
+  activeWeaponIndex: number;
+} {
+  const weaponObjectIndices: [number, number, number, number] = [
+    NETWORK_OBJECT_INDEX_NONE,
+    NETWORK_OBJECT_INDEX_NONE,
+    NETWORK_OBJECT_INDEX_NONE,
+    NETWORK_OBJECT_INDEX_NONE,
+  ];
+  for (let i = 0; i < Math.min(4, p.weapons.length); i++) {
+    weaponObjectIndices[i] = p.weapons[i]?.objectIndex ?? NETWORK_OBJECT_INDEX_NONE;
+  }
+  const activeWeaponIndex = p.weapons[p.weaponIndex] ? p.weaponIndex : 0xffff;
+  return { weaponObjectIndices, activeWeaponIndex };
+}
+
+export function buildPlayerWeaponCreatePackets(p: PlayerWorldState): SnapshotPacket[] {
+  const netPlayerIndex = p.playerIndex + 1;
+  return p.weapons.map((w) => ({
+    msgId: 0x20,
+    payload: encodeWeaponCreate20({
+      definitionIndex: w.definitionIndex,
+      objectIndex: w.objectIndex,
+      playerIndex: netPlayerIndex,
+      parentObjectIndex: p.objectIndex,
+      position: p.position,
+      velocity: { x: 0, y: 0, z: 0 },
+      roundsLoaded: w.roundsLoaded,
+      roundsReserve: w.roundsReserve,
+    }),
+  }));
+}
+
+export function buildPlayerActiveWeaponPacket(p: PlayerWorldState): SnapshotPacket | null {
+  const active = p.weapons[p.weaponIndex];
+  if (!active) {
+    return null;
+  }
+  return {
+    msgId: 0x1b,
+    payload: encodeUnitActiveWeapon1b({
+      unitObjectIndex: p.objectIndex,
+      weaponObjectIndex: active.objectIndex,
+      flag: true,
+    }),
+  };
+}
+
+/**
+ * Builds the complete two-pass initial world snapshot for a newly ready client (`CH0 0x1a`).
+ */
+export function buildInitialSnapshotPlan(
+  world: WorldState,
+  joiningSlotIndex: number,
+  playerName: string,
+  playerTeam: number,
+  motdText: string,
+  snapshotSteps = 7,
+): InitialSnapshotPlan {
+  const unicastPackets: SnapshotPacket[] = [];
+  const broadcastPackets: SnapshotPacket[] = [];
+
+  // Snapshot existing players BEFORE spawning the joining player.
+  const existingPlayers = world.getAllPlayers();
+
+  // 1. MOTD (0x36)
+  if (snapshotSteps >= 1) {
+    unicastPackets.push({ msgId: 0x36, payload: encodeMotd36(motdText) });
+  }
+
+  // 2. Pass 1 (`object_type_mask = 0x04`): ALL server-owned weapons (`0x20`) FIRST
+  for (const sp of world.equipmentSpawners) {
+    if (!sp.active || !sp.activePermutation || sp.activePermutation.itemClass !== "weap") {
+      continue;
+    }
+    const facing = {
+      x: Math.cos(sp.spawn.facing),
+      y: Math.sin(sp.spawn.facing),
+      z: 0,
+    };
+    unicastPackets.push({
+      msgId: 0x20,
+      payload: encodeWeaponCreate20({
+        definitionIndex: sp.activePermutation.itemDatum,
+        objectIndex: sp.objectIndex,
+        playerIndex: 0,
+        parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+        facing,
+        position: sp.spawn.position,
+        roundsLoaded: sp.activeWeaponAmmoLoaded,
+        roundsReserve: sp.activeWeaponAmmoReserve,
+      }),
+    });
+  }
+  if (snapshotSteps >= 6) {
+    for (const existing of existingPlayers) {
+      if (existing.dead) continue;
+      unicastPackets.push(...buildPlayerWeaponCreatePackets(existing));
+    }
+  }
+
+  // 3. Pass 2 (`object_type_mask = 0x2b`): `0x1d` bipeds, `0x1c` vehicles, `0x1f` equipment, `0x1e` projectiles
+  if (snapshotSteps >= 5) {
+    for (const existing of existingPlayers) {
+      if (existing.dead) continue;
+      unicastPackets.push({
+        msgId: 0x1d,
+        payload: encodeUnitCreate1d({
+          objectIndex: existing.objectIndex,
+          playerIndex: existing.playerIndex + 1,
+          position: existing.position,
+          velocity: { x: 0, y: 0, z: 0 },
+          grenades: existing.grenadeCounts,
+        }),
+      });
+    }
+  }
+
+  for (const veh of world.getAllVehicles()) {
+    unicastPackets.push({
+      msgId: 0x1c,
+      payload: encodeVehicleCreate1c({
+        definitionIndex: veh.def.datum,
+        objectIndex: veh.objectIndex,
+        playerIndex: 0,
+        parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+        forward: veh.forward,
+        up: veh.up,
+        angularVelocity: veh.angularVelocity,
+        position: veh.position,
+        velocity: veh.velocity,
+      }),
+    });
+  }
+
+  for (const sp of world.equipmentSpawners) {
+    if (!sp.active || !sp.activePermutation || sp.activePermutation.itemClass !== "eqip") {
+      continue;
+    }
+    const facing = {
+      x: Math.cos(sp.spawn.facing),
+      y: Math.sin(sp.spawn.facing),
+      z: 0,
+    };
+    unicastPackets.push({
+      msgId: 0x1f,
+      payload: encodeItemCreate1f({
+        definitionIndex: sp.activePermutation.itemDatum,
+        objectIndex: sp.objectIndex,
+        playerIndex: 0,
+        parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+        facing,
+        position: sp.spawn.position,
+      }),
+    });
+  }
+
+  for (const proj of world.activeProjectiles) {
+    if (proj.dead || !proj.usesObjectIndex) continue;
+    const projObjIndex = proj.id & 0x1ff;
+    if (projObjIndex < 1 || projObjIndex > 510) continue;
+    unicastPackets.push({
+      msgId: 0x1e,
+      payload: encodeVehicleCreate1e({
+        definitionIndex: proj.def.datum,
+        objectIndex: projObjIndex,
+        playerIndex: proj.ownerIndex + 1,
+        parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+        position: proj.position,
+        velocity: proj.velocity,
+      }),
+    });
+  }
+
+  // 4. Existing ready players: `0x07` -> `0x15` -> `0x08` (+ `0x1b` if unseated)
+  for (const existing of existingPlayers) {
+    const netPlayerIndex = existing.playerIndex + 1;
+    if (snapshotSteps >= 3) {
+      unicastPackets.push({
+        msgId: 0x07,
+        payload: encodePlayerAdd07({
+          machineSlot: existing.playerIndex,
+          playerDatum: (0xe1000000 + existing.playerIndex) >>> 0,
+          playerIndex: netPlayerIndex,
+          playerInfo: 0,
+        }),
+      });
+    }
+    if (snapshotSteps >= 4) {
+      unicastPackets.push({
+        msgId: 0x15,
+        payload: encodePlayerStats15({
+          playerIndex: netPlayerIndex,
+          realVal: existing.speedMultiplier,
+        }),
+      });
+    }
+    if (snapshotSteps >= 6 && !existing.dead) {
+      const weaponBind = buildWeaponBindFields(existing);
+      const seatedVeh =
+        existing.vehicleId !== null ? world.getVehicle(existing.vehicleId) : undefined;
+      const parentObjIdx = seatedVeh ? seatedVeh.objectIndex : NETWORK_OBJECT_INDEX_NONE;
+      const seatIdx = seatedVeh && existing.seatIndex >= 0 ? existing.seatIndex : 0xffff;
+      unicastPackets.push({
+        msgId: 0x08,
+        payload: encodePlayerUnitBind08({
+          playerIndex: netPlayerIndex,
+          bipedObjectIndex: existing.objectIndex,
+          parentObjectIndex: parentObjIdx,
+          field4: seatIdx,
+          weaponObjectIndices: weaponBind.weaponObjectIndices,
+          activeWeaponIndex: weaponBind.activeWeaponIndex,
+        }),
+      });
+      if (!seatedVeh) {
+        const pkt1b = buildPlayerActiveWeaponPacket(existing);
+        if (pkt1b) unicastPackets.push(pkt1b);
+      }
+    }
+  }
+
+  // 5. Gametype scoreboard (`0x10`: field 0 = teamScores, field 1 = playerScores)
+  if (snapshotSteps >= 2) {
+    const { teamScores, playerScores } = world.getSlayerScores();
+    unicastPackets.push({
+      msgId: 0x10,
+      payload: encodeSlayerScoreboard10(teamScores, playerScores),
+    });
+  }
+
+  // 6. New player registration (`0x07` + `0x15`)
+  const spawned = world.spawnPlayer(joiningSlotIndex, playerName, playerTeam);
+  const newNetPlayerIndex = spawned.playerIndex + 1;
+  if (snapshotSteps >= 3) {
+    broadcastPackets.push({
+      msgId: 0x07,
+      payload: encodePlayerAdd07({
+        machineSlot: spawned.playerIndex,
+        playerDatum: (0xe1000000 + spawned.playerIndex) >>> 0,
+        playerIndex: newNetPlayerIndex,
+        playerInfo: 0,
+      }),
+    });
+  }
+  if (snapshotSteps >= 4) {
+    broadcastPackets.push({
+      msgId: 0x15,
+      payload: encodePlayerStats15({
+        playerIndex: newNetPlayerIndex,
+        realVal: spawned.speedMultiplier,
+      }),
+    });
+  }
+
+  // 7. New player spawn: `0x20` (weapons) -> `0x1d` (biped) -> `0x08` (bind) (+ `0x1b`)
+  if (snapshotSteps >= 6) {
+    broadcastPackets.push(...buildPlayerWeaponCreatePackets(spawned));
+  }
+  if (snapshotSteps >= 5) {
+    broadcastPackets.push({
+      msgId: 0x1d,
+      payload: encodeUnitCreate1d({
+        objectIndex: spawned.objectIndex,
+        playerIndex: newNetPlayerIndex,
+        position: spawned.position,
+        velocity: { x: 0, y: 0, z: 0 },
+        grenades: spawned.grenadeCounts,
+      }),
+    });
+  }
+  if (snapshotSteps >= 6) {
+    const weaponBind = buildWeaponBindFields(spawned);
+    broadcastPackets.push({
+      msgId: 0x08,
+      payload: encodePlayerUnitBind08({
+        playerIndex: newNetPlayerIndex,
+        bipedObjectIndex: spawned.objectIndex,
+        parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+        field4: 0xffff,
+        weaponObjectIndices: weaponBind.weaponObjectIndices,
+        activeWeaponIndex: weaponBind.activeWeaponIndex,
+      }),
+    });
+    const pkt1b = buildPlayerActiveWeaponPacket(spawned);
+    if (pkt1b) broadcastPackets.push(pkt1b);
+  }
+
+  // 8. Initial `0x26` action baseline (unicast)
+  const initialAction26: SnapshotPacket | undefined =
+    snapshotSteps >= 7
+      ? {
+          msgId: 0x26,
+          payload: encodeRemotePlayerActionUpdate26(0, 0, 0, {
+            playerIndex: newNetPlayerIndex,
+            updateTickCount: 1,
+            controlFlags: spawned.controlFlags,
+            aimNormal: world.aimNormal(spawned),
+            digitalThrottle: spawned.digitalThrottle,
+            weaponIndex: spawned.weaponIndex,
+            grenadeIndex: spawned.grenadeIndex,
+          }),
+        }
+      : undefined;
+
+  return {
+    unicastPackets,
+    broadcastPackets,
+    initialAction26,
+    spawned,
+  };
+}

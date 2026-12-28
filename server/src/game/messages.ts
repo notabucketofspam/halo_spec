@@ -140,18 +140,21 @@ export interface UnitUpdate04 {
   grenades: GrenadeCounts; // 6b: (frag << 3) | plasma
   healthQuantized?: number; // 3b (0x7 = 100%)
   shieldQuantized?: number; // 6b (0x15 = 100%)
-  flag?: boolean; // 1b
+  /** 1b (`unit+0x104 > 0`): `true` (`1`) = shield stunned / recharge delayed, `false` (`0`) = not stunned. */
+  shieldStunned?: boolean;
+  /** @deprecated Alias for `shieldStunned` (`1` = shield stunned, `0` = not stunned). */
+  flag?: boolean;
 }
 
 /**
  * `0x04` (Headered Unit Vitality / Grenade Count Update, `H_UNIT` 27b + 16b body):
  * `[object_index (9b), u8 (baseline_id), u8 (seq), bool (update_baseline), bool (apply_shield)]`
- * `+ [grenade_counts (6b), health (3b), shield (6b), bool (shield_recharging)]`.
+ * `+ [grenade_counts (6b), health (3b), shield (6b), bool (shield_stunned)]`.
  * Matches `haloce.exe` `FUN_0055eab0` (`0x00636498`, `H_UNIT` at `0x00636430`):
  * - `grenades` is always written to `unit+0x31e`.
  * - `healthQuantized` is always written to `unit+0xe0`.
  * - `shieldQuantized` is written to `unit+0xe4` (`val * 3.0`) only when `headerFlag2 == true`.
- * - `flag` is written to `unit+0x104` (recharge timer active).
+ * - `shieldStunned` is written to `unit+0x104` (`1` = stunned / recharge delayed, `0` = not stunned).
  */
 export function encodeUnitUpdate04(u: UnitUpdate04): Buffer {
   return frameBitstreamPacket(MSG_UNIT_UPDATE, 0, (w) => {
@@ -163,7 +166,7 @@ export function encodeUnitUpdate04(u: UnitUpdate04): Buffer {
     writeGrenadeCounts(w, u.grenades);
     w.writeBits((u.healthQuantized ?? 0x7) & 0x7, 3);
     w.writeBits((u.shieldQuantized ?? 0x15) & 0x3f, 6);
-    w.writeBoolean(u.flag ?? false);
+    w.writeBoolean(u.shieldStunned ?? u.flag ?? false);
   });
 }
 
@@ -174,16 +177,26 @@ export function decodeUnitUpdate04(buf: Uint8Array): UnitUpdate04 | null {
     return null;
   }
   const r = hdr.reader;
+  const objectIndex = r.readBits(9);
+  const headerField1 = r.readUint8();
+  const headerField2 = r.readUint8();
+  const headerFlag1 = r.readBoolean();
+  const headerFlag2 = r.readBoolean();
+  const grenades = readGrenadeCounts(r);
+  const healthQuantized = r.readBits(3);
+  const shieldQuantized = r.readBits(6);
+  const shieldStunned = r.readBoolean();
   return {
-    objectIndex: r.readBits(9),
-    headerField1: r.readUint8(),
-    headerField2: r.readUint8(),
-    headerFlag1: r.readBoolean(),
-    headerFlag2: r.readBoolean(),
-    grenades: readGrenadeCounts(r),
-    healthQuantized: r.readBits(3),
-    shieldQuantized: r.readBits(6),
-    flag: r.readBoolean(),
+    objectIndex,
+    headerField1,
+    headerField2,
+    headerFlag1,
+    headerFlag2,
+    grenades,
+    healthQuantized,
+    shieldQuantized,
+    shieldStunned,
+    flag: shieldStunned,
   };
 }
 
@@ -333,24 +346,28 @@ export function encodeChat0f(
   });
 }
 
-/** `0x10` (Slayer Scoreboard): `[16 × u32 scores, 16 × u32 scores]`. */
+/**
+ * `0x10` (Slayer Scoreboard, `haloce.exe:0x00623c30`, `haloceded.exe:0x005995f0`):
+ * - Field 0 (`+0x40`): **team scores** (`16 × u32`)
+ * - Field 1 (`+0x00`): **player scores** (`16 × u32`)
+ */
 export function encodeSlayerScoreboard10(
-  scoresA?: readonly number[],
-  scoresB?: readonly number[],
+  teamScores?: readonly number[],
+  playerScores?: readonly number[],
 ): Buffer {
   return frameBitstreamPacket(MSG_SLAYER_SCOREBOARD, 0, (w) => {
     for (let i = 0; i < 16; i++) {
-      w.writeUint32(scoresA && i < scoresA.length ? scoresA[i] : 0);
+      w.writeUint32(teamScores && i < teamScores.length ? teamScores[i] : 0);
     }
     for (let i = 0; i < 16; i++) {
-      w.writeUint32(scoresB && i < scoresB.length ? scoresB[i] : 0);
+      w.writeUint32(playerScores && i < playerScores.length ? playerScores[i] : 0);
     }
   });
 }
 
 export interface SlayerScoreboard10 {
-  scoresA: number[]; // 16 × u32
-  scoresB: number[]; // 16 × u32
+  teamScores: number[]; // Field 0 (+0x40): 16 × u32
+  playerScores: number[]; // Field 1 (+0x00): 16 × u32
 }
 
 /** Decodes `0x10` (Slayer Scoreboard). */
@@ -360,11 +377,11 @@ export function decodeSlayerScoreboard10(buf: Uint8Array): SlayerScoreboard10 | 
     return null;
   }
   const r = hdr.reader;
-  const scoresA: number[] = [];
-  const scoresB: number[] = [];
-  for (let i = 0; i < 16; i++) scoresA.push(r.readUint32());
-  for (let i = 0; i < 16; i++) scoresB.push(r.readUint32());
-  return { scoresA, scoresB };
+  const teamScores: number[] = [];
+  const playerScores: number[] = [];
+  for (let i = 0; i < 16; i++) teamScores.push(r.readUint32());
+  for (let i = 0; i < 16; i++) playerScores.push(r.readUint32());
+  return { teamScores, playerScores };
 }
 
 export interface HudItemPickup06 {
@@ -725,7 +742,8 @@ export function encodeMotd36(text: string): Buffer {
 // ---------------------------------------------------------------------------
 
 export interface RemotePlayerActionUpdate26Body {
-  updateTickCount?: number; // 5b (placed at bits 35..39, byte[4] >> 3)
+  playerIndex?: number; // H_ACT player_index (5b, 1..16; 0 = NONE)
+  updateTickCount?: number; // 5b (naturally lands at bits 35..39, byte[4] >> 3)
   controlFlags?: number; // 10b
   aimNormal?: Vec3; // fixed_width_normal_8bit (40b PC mode)
   digitalThrottle?: DigitalThrottle; // 4b
@@ -735,26 +753,28 @@ export interface RemotePlayerActionUpdate26Body {
 }
 
 /**
- * `0x26` (Remote Player Action Update, descriptor `0x005aabe8`).
- * Header (after 7-bit base header): `element_count` (4b, max 16),
- * `update_id` (6b), `baseline_id` (3b).
- *
- * When `header_flag = 0`, all 7 body fields (65 bits total) are always serialized
- * even when `element_count = 0` (matching `haloceded.exe` frame 19, 13 bytes).
- * `update_tick_count` (5b) lands at bits 35..39 (`byte[4] >> 3`), matching
- * `haloceded.exe` (`0x08` for 1 in f=19; `0x20, 0x28, 0x30, 0x38` for 4..7 in f=101..108).
+ * `0x26` (Remote Player Action Update, descriptor `0x005aabe8`, `max_count = 16`).
+ * After 12b outer prefix + 7b base header:
+ * - `element_count - 1` (4b: `0` for `N = 1` element)
+ * - `H_ACT` (12b): `player_index` (5b) + `update_id` (6b) + `baseline_id` (1b)
+ * - 7 body fields (65b PC LAN mode): `update_tick_count` (5b, naturally at bits 35..39 = `byte[4] >> 3`),
+ *   `control_flags` (10b), `aim_normal` (40b), `digital_throttle` (4b), `fixed_width_1bit` (1b),
+ *   `weapon_index` (3b), `grenade_index` (2b).
+ * Total for `N = 1`, `hf = 0`: `12 + 7 + 4 + 12 + 65 = 100` bits (`13` bytes).
  */
 export function encodeRemotePlayerActionUpdate26(
   updateId: number,
   baselineId = 0,
-  elementCount = 0,
+  elementCountMinusOne = 0,
   body: RemotePlayerActionUpdate26Body = {},
 ): Buffer {
   return frameBitstreamPacket(MSG_REMOTE_PLAYER_ACTION_UPDATE, 0, (w) => {
-    w.writeBits(elementCount & 0xf, 4);
+    w.writeBits(elementCountMinusOne & 0xf, 4);
+    // H_ACT header table (12 bits)
+    w.writeBits((body.playerIndex ?? 0) & 0x1f, 5);
     w.writeBits(updateId & 0x3f, 6);
-    w.writeBits(baselineId & 0x7, 3);
-    w.writeBits(0, 3); // align update_tick_count to bits 35..39 (byte[4] >> 3)
+    w.writeBits(baselineId & 0x1, 1);
+    // 7 body fields (65 bits PC LAN)
     w.writeBits((body.updateTickCount ?? 0) & 0x1f, 5);
     writeControlFlags(w, body.controlFlags ?? 0);
     writeNormal8(w, body.aimNormal ?? { x: 1, y: 0, z: 0 });
@@ -785,8 +805,8 @@ export function encodeLocalPlayerPos23(
 export interface RemotePlayerState29 {
   playerIndex: number; // H_RP (5b)
   updateId: number; // H_RP (6b)
-  baselineId: number; // H_RP (3b)
-  remoteSeq: number; // H_RP (4b)
+  baselineId: number; // H_RP (1b)
+  remoteSeq: number; // H_RP (3b)
   updateTickCount: number; // 5b
   controlFlags: number; // 10b
   aimNormal: Vec3; // fixed_width_normal_8bit (40b PC)
@@ -797,14 +817,14 @@ export interface RemotePlayerState29 {
   position: Vec3; // locality_reference_position (93b abs PC)
 }
 
-/** `0x29` (Remote Player State Update, `H_RP` 18b + 8 body fields). */
+/** `0x29` (Remote Player State Update, `H_RP` 15b + 8 body fields = 192b / 24B PC LAN). */
 export function encodeRemotePlayerState29(s: RemotePlayerState29): Buffer {
   return frameBitstreamPacket(MSG_REMOTE_PLAYER_STATE, 0, (w) => {
-    // H_RP header table (18 bits)
+    // H_RP header table (15 bits)
     w.writeBits(s.playerIndex & 0x1f, 5);
     w.writeBits(s.updateId & 0x3f, 6);
-    w.writeBits(s.baselineId & 0x7, 3);
-    w.writeBits(s.remoteSeq & 0xf, 4);
+    w.writeBits(s.baselineId & 0x1, 1);
+    w.writeBits(s.remoteSeq & 0x7, 3);
     // Body fields
     w.writeBits(s.updateTickCount & 0x1f, 5);
     writeControlFlags(w, s.controlFlags);
@@ -1575,31 +1595,31 @@ export function decodeLocalPlayerVehicleUpdate24(
 }
 
 export interface RemotePlayerVehiclePos28 {
-  // H_RPOS header (15b)
+  // H_RPOS header (14b)
   playerIndex: number; // 5b
   updateId: number; // 6b
-  remoteSeq: number; // 4b
+  remoteSeq: number; // 3b
   // Body (6 fields)
   objectIndex: number; // vehicle object_index (9b)
-  position: Vec3; // locality_reference_position (75b abs)
-  velocity?: Vec3; // translational_velocity (1b/49b)
-  angularVelocity?: Vec3; // angular_velocity (48b)
+  position: Vec3; // locality_reference_position (93b abs PC)
+  velocity?: Vec3; // translational_velocity (1b zero / 94b PC)
+  angularVelocity?: Vec3; // angular_velocity (1b zero / 94b PC)
   forward?: Vec3; // fixed_width_normal_8bit (40b PC)
   up?: Vec3; // fixed_width_normal_8bit (40b PC)
 }
 
 /**
- * `0x28` (Remote Player Vehicle Position & Physics Update): `H_RPOS` (15b) + 6 body fields.
+ * `0x28` (Remote Player Vehicle Position & Physics Update): `H_RPOS` (14b) + 6 body fields.
  * `[object_index, locality_reference_position, translational_velocity, angular_velocity, normal8 × 2]`.
  */
 export function encodeRemotePlayerVehiclePos28(v: RemotePlayerVehiclePos28): Buffer {
   const forward: Vec3 = v.forward ?? { x: 1, y: 0, z: 0 };
   const up: Vec3 = v.up ?? { x: 0, y: 0, z: 1 };
   return frameBitstreamPacket(MSG_REMOTE_PLAYER_VEHICLE_POS, 0, (w) => {
-    // H_RPOS header table (15 bits)
+    // H_RPOS header table (14 bits)
     w.writeBits(v.playerIndex & 0x1f, 5);
     w.writeBits(v.updateId & 0x3f, 6);
-    w.writeBits(v.remoteSeq & 0x0f, 4);
+    w.writeBits(v.remoteSeq & 0x07, 3);
     // Body fields
     w.writeBits(v.objectIndex & 0x1ff, 9);
     writeLocalityPosition(w, v.position, null);
@@ -1619,7 +1639,7 @@ export function decodeRemotePlayerVehiclePos28(buf: Uint8Array): RemotePlayerVeh
   return {
     playerIndex: r.readBits(5),
     updateId: r.readBits(6),
-    remoteSeq: r.readBits(4),
+    remoteSeq: r.readBits(3),
     objectIndex: r.readBits(9),
     position: readLocalityPosition(r, null),
     velocity: readTranslationalVelocity(r),
@@ -1630,11 +1650,11 @@ export function decodeRemotePlayerVehiclePos28(buf: Uint8Array): RemotePlayerVeh
 }
 
 export interface RemotePlayerVehicleState2a {
-  // H_RP header (18b)
+  // H_RP header (15b)
   playerIndex: number; // 5b
   updateId: number; // 6b
-  baselineId: number; // 3b
-  remoteSeq: number; // 4b
+  baselineId: number; // 1b
+  remoteSeq: number; // 3b
   // 7 action fields (same as 0x25 / 0x29)
   updateTickCount: number; // 5b
   controlFlags: number; // 10b
@@ -1645,25 +1665,26 @@ export interface RemotePlayerVehicleState2a {
   grenadeIndex: number; // 2b
   // 6 vehicle physics fields
   objectIndex: number; // vehicle object_index (9b)
-  position: Vec3; // locality_reference_position (75b abs)
-  velocity?: Vec3; // translational_velocity (1b/49b)
-  angularVelocity?: Vec3; // angular_velocity (48b)
+  position: Vec3; // locality_reference_position (93b abs PC)
+  velocity?: Vec3; // translational_velocity (1b zero / 94b PC)
+  angularVelocity?: Vec3; // angular_velocity (1b zero / 94b PC)
   forward?: Vec3; // fixed_width_normal_8bit (40b PC)
   up?: Vec3; // fixed_width_normal_8bit (40b PC)
 }
 
 /**
- * `0x2a` (Vehicle-Seated Remote Player Update): `H_RP` (18b) + 7 action fields + 6 vehicle fields.
+ * `0x2a` (Vehicle-Seated Remote Player Update): `H_RP` (15b) + 7 action fields + 6 vehicle fields
+ * (`283`b / `36`B stationary in PC LAN mode).
  */
 export function encodeRemotePlayerVehicleState2a(v: RemotePlayerVehicleState2a): Buffer {
   const forward: Vec3 = v.forward ?? { x: 1, y: 0, z: 0 };
   const up: Vec3 = v.up ?? { x: 0, y: 0, z: 1 };
   return frameBitstreamPacket(MSG_REMOTE_PLAYER_VEHICLE_STATE, 0, (w) => {
-    // H_RP header table (18 bits)
+    // H_RP header table (15 bits)
     w.writeBits(v.playerIndex & 0x1f, 5);
     w.writeBits(v.updateId & 0x3f, 6);
-    w.writeBits(v.baselineId & 0x07, 3);
-    w.writeBits(v.remoteSeq & 0x0f, 4);
+    w.writeBits(v.baselineId & 0x01, 1);
+    w.writeBits(v.remoteSeq & 0x07, 3);
     // 7 action fields
     w.writeBits(v.updateTickCount & 0x1f, 5);
     writeControlFlags(w, v.controlFlags);
@@ -1693,8 +1714,8 @@ export function decodeRemotePlayerVehicleState2a(
   return {
     playerIndex: r.readBits(5),
     updateId: r.readBits(6),
-    baselineId: r.readBits(3),
-    remoteSeq: r.readBits(4),
+    baselineId: r.readBits(1),
+    remoteSeq: r.readBits(3),
     updateTickCount: r.readBits(5),
     controlFlags: readControlFlags(r),
     aimNormal: readNormal8(r),

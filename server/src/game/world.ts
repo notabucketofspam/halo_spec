@@ -11,7 +11,6 @@ import {
   CONTROL_FLAG_MELEE,
   CONTROL_FLAG_PRIMARY_TRIGGER,
   CONTROL_FLAG_RELOAD,
-  CONTROL_FLAG_SECONDARY_TRIGGER,
   type DigitalThrottle,
   type Vec3,
 } from "../net/codecs.js";
@@ -790,8 +789,8 @@ export interface PlayerWorldState {
   prevUpdateId: number; // 6-bit (previous tick's updateId = N - 1)
   prevPosition: Vec3; // authoritative position from tick N - 1
   inputTickCounter: number; // processed 0x0d tick counter
-  remoteSeq: number; // 4-bit
-  baselineId: number; // 3-bit
+  remoteSeq: number; // 3-bit (remote_player_update_sequence_number)
+  baselineId: number; // 1-bit (remote_player_action_update_baseline_id)
 }
 
 export interface WorldStateOptions {
@@ -1306,8 +1305,19 @@ export class WorldState {
     return Array.from(this.players.values());
   }
 
-  getSlayerScores(): { scoresA: readonly number[]; scoresB: readonly number[] } {
-    return { scoresA: this.slayerScoresA, scoresB: this.slayerScoresB };
+  /**
+   * Returns `0x10` Slayer scoreboard arrays in verified wire order:
+   * field 0 (`+0x40`) = team scores (`16 × u32`), field 1 (`+0x00`) = player scores (`16 × u32`).
+   */
+  getSlayerScores(): { teamScores: number[]; playerScores: number[] } {
+    const teamScores = new Array<number>(16).fill(0);
+    for (let i = 0; i < Math.min(16, this.teamScores.length); i++) {
+      teamScores[i] = this.teamScores[i] ?? 0;
+    }
+    return {
+      teamScores,
+      playerScores: this.getPlayerScoresSnapshot(),
+    };
   }
 
   applyInput(playerIndex: number, input: DecodedClientInput0d): void {
@@ -1354,7 +1364,7 @@ export class WorldState {
         this.respawnPlayer(p);
       }
       p.inputTickCounter += 1;
-      p.remoteSeq = (p.remoteSeq + 1) & 0x0f;
+      p.remoteSeq = (p.remoteSeq + 1) & 0x07;
       return p;
     }
 
@@ -1387,7 +1397,7 @@ export class WorldState {
         p.airborne = false;
         p.prevControlFlags = p.controlFlags;
         p.inputTickCounter += 1;
-        p.remoteSeq = (p.remoteSeq + 1) & 0x0f;
+        p.remoteSeq = (p.remoteSeq + 1) & 0x07;
         return p;
       }
       p.vehicleId = null;
@@ -1831,7 +1841,7 @@ export class WorldState {
 
     if (p.dead) {
       p.inputTickCounter += 1;
-      p.remoteSeq = (p.remoteSeq + 1) & 0x0f;
+      p.remoteSeq = (p.remoteSeq + 1) & 0x07;
       return p;
     }
 
@@ -1937,7 +1947,7 @@ export class WorldState {
     p.prevControlFlags = p.controlFlags;
 
     p.inputTickCounter += 1;
-    p.remoteSeq = (p.remoteSeq + 1) & 0x0f;
+    p.remoteSeq = (p.remoteSeq + 1) & 0x07;
 
     if (process.env.DEBUG_COLLISION === "1") {
       const floorSrc = lastFloorSample?.source ?? "none";
@@ -2251,8 +2261,9 @@ export class WorldState {
       this.performMelee(p, active);
     }
 
-    // Grenade throw (rising edge on secondary_trigger or grenade)
-    if (rising(CONTROL_FLAG_SECONDARY_TRIGGER) || rising(CONTROL_FLAG_GRENADE)) {
+    // Grenade throw (rising edge on bit 13 / 0x2000 throw_grenade only;
+    // bit 12 / 0x1000 secondary_trigger is weapon secondary trigger, NOT grenade throw).
+    if (rising(CONTROL_FLAG_GRENADE)) {
       this.throwGrenade(p);
     }
   }
@@ -4197,7 +4208,7 @@ export class WorldState {
         this.respawnPlayer(p);
       }
       p.inputTickCounter += 1;
-      p.remoteSeq = (p.remoteSeq + 1) & 0x0f;
+      p.remoteSeq = (p.remoteSeq + 1) & 0x07;
     }
   }
 

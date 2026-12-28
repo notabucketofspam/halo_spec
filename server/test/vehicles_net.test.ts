@@ -461,7 +461,7 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     const pkt = encodeRemotePlayerVehiclePos28({
       playerIndex: 4,
       updateId: 21,
-      remoteSeq: 11,
+      remoteSeq: 6,
       objectIndex: 60,
       position: { x: 12.0, y: 34.0, z: 5.0 },
       velocity: { x: -1.0, y: 2.0, z: 0.0 },
@@ -477,7 +477,7 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     assert.ok(dec);
     assert.equal(dec.playerIndex, 4);
     assert.equal(dec.updateId, 21);
-    assert.equal(dec.remoteSeq, 11);
+    assert.equal(dec.remoteSeq, 6);
     assert.equal(dec.objectIndex, 60);
     assertClose(dec.position.x, 12.0, 1e-3);
     assertClose(dec.position.y, 34.0, 1e-3);
@@ -491,8 +491,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     const pkt = encodeRemotePlayerVehicleState2a({
       playerIndex: 5,
       updateId: 33,
-      baselineId: 6,
-      remoteSeq: 9,
+      baselineId: 1,
+      remoteSeq: 5,
       updateTickCount: 15,
       controlFlags: CONTROL_FLAG_PRIMARY_TRIGGER,
       aimNormal: { x: 1, y: 0, z: 0 },
@@ -515,8 +515,8 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     assert.ok(dec);
     assert.equal(dec.playerIndex, 5);
     assert.equal(dec.updateId, 33);
-    assert.equal(dec.baselineId, 6);
-    assert.equal(dec.remoteSeq, 9);
+    assert.equal(dec.baselineId, 1);
+    assert.equal(dec.remoteSeq, 5);
     assert.equal(dec.updateTickCount, 15);
     assert.equal(dec.controlFlags, CONTROL_FLAG_PRIMARY_TRIGGER);
     assert.deepEqual(dec.digitalThrottle, {

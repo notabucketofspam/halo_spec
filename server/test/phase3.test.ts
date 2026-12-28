@@ -102,11 +102,11 @@ describe("Phase 3: Bitstream Field Codecs", () => {
     assert.equal(rUp.readBits(20), 0);
     assert.equal(rUp.readBits(20), 0);
 
-    // Verify forward = (1, 0, 0) has low 20 bits = 0x7ffff (elevation = pi/2)
+    // Verify forward = (1, 0, 0) has low 20 bits = 0x80000 (elevation = pi/2, +0.5f rounding per §4.2)
     const wFwd = new BitWriter();
     writeNormal8(wFwd, { x: 1, y: 0, z: 0 });
     const rFwd = new BitReader(wFwd.toBuffer());
-    assert.equal(rFwd.readBits(20), 0x7ffff);
+    assert.equal(rFwd.readBits(20), 0x80000);
   });
 
   it("round-trips translational_velocity (1b zero preset and 1+93b PC non-zero)", () => {
@@ -296,8 +296,8 @@ describe("Phase 3: Bitstream Messages", () => {
     const r29 = encodeRemotePlayerState29({
       playerIndex: 1,
       updateId: 12,
-      baselineId: 0,
-      remoteSeq: 9,
+      baselineId: 1,
+      remoteSeq: 5,
       updateTickCount: 4,
       controlFlags: CONTROL_FLAG_CROUCH,
       aimNormal: { x: 1, y: 0, z: 0 },
@@ -306,13 +306,14 @@ describe("Phase 3: Bitstream Messages", () => {
       grenadeIndex: 0,
       position: { x: 68.0, y: -120.0, z: 2.0 },
     });
+    assert.equal(r29.length, 24); // 192 bits exact in PC LAN mode (15b H_RP)
     const h29 = parseBitstreamHeader(r29);
     assert.ok(h29);
     assert.equal(h29.messageType, MSG_REMOTE_PLAYER_STATE);
     assert.equal(h29.reader.readBits(5), 1);
     assert.equal(h29.reader.readBits(6), 12);
-    assert.equal(h29.reader.readBits(3), 0);
-    assert.equal(h29.reader.readBits(4), 9);
+    assert.equal(h29.reader.readBits(1), 1);
+    assert.equal(h29.reader.readBits(3), 5);
   });
 
   it("sets frameLength equal to framed buffer length for 0x07, 0x08, 0x10, 0x15, 0x1d, 0x23, and 0x36", () => {
@@ -874,8 +875,9 @@ describe("Phase 3: WorldState 0x0d -> 0x23 movement", () => {
     assert.equal(pos23.z, Math.fround(p.prevPosition.z));
   });
 
-  it("encodes 0x26 as 13 bytes (hf=0) with updateTickCount at byte[4] >> 3 and live action fields", () => {
+  it("encodes 0x26 as 13 bytes (hf=0) with 12b H_ACT and updateTickCount naturally at byte[4] >> 3", () => {
     const pkt1 = encodeRemotePlayerActionUpdate26(0, 0, 0, {
+      playerIndex: 1,
       updateTickCount: 1,
       controlFlags: CONTROL_FLAG_JUMP,
       digitalThrottle: { forward: true, back: false, left: false, right: false },
@@ -890,21 +892,28 @@ describe("Phase 3: WorldState 0x0d -> 0x23 movement", () => {
     assert.equal(h1.outerMode, 1);
     assert.equal(h1.headerFlag, 0);
     assert.equal(h1.messageType, MSG_REMOTE_PLAYER_ACTION_UPDATE);
-    assert.equal(h1.reader.readBits(4), 0); // element_count
-    assert.equal(h1.reader.readBits(6), 0); // update_id
-    assert.equal(h1.reader.readBits(3), 0); // baseline_id
-    assert.equal(h1.reader.readBits(3), 0); // alignment pad before byte[4] >> 3
+    assert.equal(h1.reader.readBits(4), 0); // element_count - 1
+    assert.equal(h1.reader.readBits(5), 1); // H_ACT: player_index (5b)
+    assert.equal(h1.reader.readBits(6), 0); // H_ACT: update_id (6b)
+    assert.equal(h1.reader.readBits(1), 0); // H_ACT: baseline_id (1b)
     assert.equal(h1.reader.readBits(5), 1); // update_tick_count
     assert.equal(readControlFlags(h1.reader), CONTROL_FLAG_JUMP);
 
-    const pkt4 = encodeRemotePlayerActionUpdate26(4, 0, 0, {
+    const pkt4 = encodeRemotePlayerActionUpdate26(4, 1, 0, {
+      playerIndex: 12,
       updateTickCount: 4,
       controlFlags: CONTROL_FLAG_CROUCH,
       digitalThrottle: { forward: true, back: false, left: false, right: false },
     });
     assert.equal(pkt4.length, 13);
-    assert.equal(pkt4[4], 0x20);
     assert.equal(pkt4[4] >> 3, 4);
+    const h4 = parseBitstreamHeader(pkt4);
+    assert.ok(h4);
+    assert.equal(h4.reader.readBits(4), 0);
+    assert.equal(h4.reader.readBits(5), 12);
+    assert.equal(h4.reader.readBits(6), 4);
+    assert.equal(h4.reader.readBits(1), 1);
+    assert.equal(h4.reader.readBits(5), 4);
   });
 
   it("applies haloce.exe FUN_00562490 grounded slope math (flat vs uphill vs downhill vs unwalkable)", () => {

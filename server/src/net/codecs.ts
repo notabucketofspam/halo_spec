@@ -37,8 +37,9 @@ export const CONTROL_FLAG_ACTION = 0x0040;
 export const CONTROL_FLAG_MELEE = 0x0080;
 export const CONTROL_FLAG_RELOAD = 0x0400;
 export const CONTROL_FLAG_PRIMARY_TRIGGER = 0x0800;
-export const CONTROL_FLAG_SECONDARY_TRIGGER = 0x1000;
-export const CONTROL_FLAG_GRENADE = 0x2000;
+export const CONTROL_FLAG_SECONDARY_TRIGGER = 0x1000; // bit 12: secondary_trigger (not grenade throw)
+export const CONTROL_FLAG_GRENADE = 0x2000; // bit 13: throw_grenade
+export const CONTROL_FLAG_THROW_GRENADE = CONTROL_FLAG_GRENADE;
 export const CONTROL_FLAG_EXCHANGE_WEAPON = 0x4000;
 
 const LOCALITY_MIN = -5000.0;
@@ -78,11 +79,15 @@ export function writeNormal8(w: BitWriter, n: Vec3): void {
     ang2 += 2 * Math.PI;
   }
 
-  const q1 = clamp(Math.floor((ang1 / Math.PI) * NORMAL_20_MAX_Q), 0, NORMAL_20_MAX_Q);
+  const q1 = clamp(Math.floor((ang1 / Math.PI) * NORMAL_20_MAX_Q + 0.5), 0, NORMAL_20_MAX_Q);
   const q2 =
     q1 === 0 || q1 === NORMAL_20_MAX_Q
       ? 0
-      : clamp(Math.floor(((ang2 + Math.PI / 2) / (2 * Math.PI)) * NORMAL_20_MAX_Q), 0, NORMAL_20_MAX_Q);
+      : clamp(
+          Math.floor(((ang2 + Math.PI / 2) / (2 * Math.PI)) * NORMAL_20_MAX_Q + 0.5),
+          0,
+          NORMAL_20_MAX_Q,
+        );
   w.writeBits(q1, 20);
   w.writeBits(q2, 20);
 }
@@ -103,26 +108,62 @@ export function readNormal8(r: BitReader): Vec3 {
   };
 }
 
-const VELOCITY_BITS = 31;
-const VELOCITY_31_MAX_Q = 0x7fffffff; // (1 << 31) - 1 = 2147483647 (PC mode DAT_00636a08 == 0)
+const VELOCITY_BITS_LAN = 31;
+const VELOCITY_MAX_Q_LAN = 0x7fffffff; // (1 << 31) - 1 = 2147483647 (PC LAN mode DAT_00636a08 == 0)
+const VELOCITY_BITS_PUBLIC = 16;
+const VELOCITY_MAX_Q_PUBLIC = 0xffff; // (1 << 16) - 1 = 65535 (Public mode DAT_00636a08 == 1)
+
+export interface VelocityCodecOptions {
+  /** `param_2 != 0` (delta body): omits the 1-bit zero-preset flag (raw 93b LAN / 48b public). */
+  hasBaseline?: boolean;
+  /** `DAT_00636a08 == 1` (public mode): 16 bits/axis instead of 31 bits/axis. */
+  publicMode?: boolean;
+}
+
+function resolveVelocityOptions(
+  hasBaselineOrOptions: boolean | VelocityCodecOptions = false,
+): { hasBaseline: boolean; bits: number; maxQ: number } {
+  const hasBaseline =
+    typeof hasBaselineOrOptions === "boolean"
+      ? hasBaselineOrOptions
+      : Boolean(hasBaselineOrOptions.hasBaseline);
+  const publicMode =
+    typeof hasBaselineOrOptions === "boolean"
+      ? false
+      : Boolean(hasBaselineOrOptions.publicMode);
+  return {
+    hasBaseline,
+    bits: publicMode ? VELOCITY_BITS_PUBLIC : VELOCITY_BITS_LAN,
+    maxQ: publicMode ? VELOCITY_MAX_Q_PUBLIC : VELOCITY_MAX_Q_LAN,
+  };
+}
 
 /**
- * Encodes `translational_velocity` (matches `haloce.exe` `FUN_004ef1a0` / `FUN_004eec80` with config `0x00630b40`, `[-100.0, +100.0]`):
- * - 1-bit preset flag = `1` when `(0, 0, 0)` (1 bit total).
- * - 1-bit preset flag = `0` followed by 3 × 31-bit unsigned quantized `[-100.0, +100.0]`
- *   (94 bits total in PC mode `DAT_00636a08 == 0`, `[0x00630b40 + 0x10] = 0x1f`).
+ * Encodes `translational_velocity` (`haloce.exe` `0x004eef90` / `FUN_004ef1a0`, config `0x00630b40`, `[-100.0, +100.0]`):
+ * - When `hasBaseline == false` (`param_2 == 0`):
+ *   - 1-bit preset flag = `1` when `(0, 0, 0)` (1 bit total).
+ *   - 1-bit preset flag = `0` followed by 3 × 31b (94b LAN) or 3 × 16b (49b public).
+ * - When `hasBaseline == true` (`param_2 != 0`):
+ *   - Omits the 1-bit preset flag completely; writes raw 3 × 31b (93b LAN) or 3 × 16b (48b public).
  */
-export function writeTranslationalVelocity(w: BitWriter, v: Vec3): void {
-  if (v.x === 0 && v.y === 0 && v.z === 0) {
-    w.writeBit(1);
-    return;
+export function writeTranslationalVelocity(
+  w: BitWriter,
+  v: Vec3,
+  hasBaselineOrOptions: boolean | VelocityCodecOptions = false,
+): void {
+  const { hasBaseline, bits, maxQ } = resolveVelocityOptions(hasBaselineOrOptions);
+  if (!hasBaseline) {
+    if (v.x === 0 && v.y === 0 && v.z === 0) {
+      w.writeBit(1);
+      return;
+    }
+    w.writeBit(0);
   }
-  w.writeBit(0);
   const writeAxis = (val: number) => {
     const safe = Number.isFinite(val) ? val : 0;
     const c = clamp(safe, -100.0, 100.0);
-    const q = clamp(Math.round(((c + 100.0) / 200.0) * VELOCITY_31_MAX_Q), 0, VELOCITY_31_MAX_Q);
-    w.writeBits(q, VELOCITY_BITS);
+    const q = clamp(Math.round(((c + 100.0) / 200.0) * maxQ), 0, maxQ);
+    w.writeBits(q, bits);
   };
   writeAxis(v.x);
   writeAxis(v.y);
@@ -130,33 +171,48 @@ export function writeTranslationalVelocity(w: BitWriter, v: Vec3): void {
 }
 
 /**
- * Decodes `translational_velocity` (1 bit for preset `(0, 0, 0)`, or 1 + 93 = 94 bits in PC mode `DAT_00636a08 == 0`).
+ * Decodes `translational_velocity`.
+ * - `hasBaseline == false` (`param_2 == 0`): 1b zero preset or 1+93b LAN / 1+48b public.
+ * - `hasBaseline == true` (`param_2 != 0`): raw 93b LAN / 48b public (no preset bit).
  */
-export function readTranslationalVelocity(r: BitReader): Vec3 {
-  if (r.readBit() === 1) {
+export function readTranslationalVelocity(
+  r: BitReader,
+  hasBaselineOrOptions: boolean | VelocityCodecOptions = false,
+): Vec3 {
+  const { hasBaseline, bits, maxQ } = resolveVelocityOptions(hasBaselineOrOptions);
+  if (!hasBaseline && r.readBit() === 1) {
     return { x: 0, y: 0, z: 0 };
   }
-  const readAxis = () => (r.readBits(VELOCITY_BITS) / VELOCITY_31_MAX_Q) * 200.0 - 100.0;
+  const readAxis = () => (r.readBits(bits) / maxQ) * 200.0 - 100.0;
   return { x: readAxis(), y: readAxis(), z: readAxis() };
 }
 
 /**
- * Encodes `angular_velocity` (matches `haloce.exe` `FUN_004ef1a0` / `FUN_004eec80` with config `0x00630ec8`, `[-8.0, +8.0]`):
- * - 1-bit preset flag = `1` when `(0, 0, 0)` (1 bit total).
- * - 1-bit preset flag = `0` followed by 3 × 31-bit unsigned quantized `[-8.0, +8.0]`
- *   (94 bits total in PC mode `DAT_00636a08 == 0`, `[0x00630ec8 + 0x10] = 0x1f`).
+ * Encodes `angular_velocity` (`haloce.exe` `0x004eef90` / `FUN_004ef1a0`, config `0x00630ec8`, `[-8.0, +8.0]`):
+ * - When `hasBaseline == false` (`param_2 == 0`):
+ *   - 1-bit preset flag = `1` when `(0, 0, 0)` (1 bit total).
+ *   - 1-bit preset flag = `0` followed by 3 × 31b (94b LAN) or 3 × 16b (49b public).
+ * - When `hasBaseline == true` (`param_2 != 0`):
+ *   - Omits the 1-bit preset flag completely; writes raw 3 × 31b (93b LAN) or 3 × 16b (48b public).
  */
-export function writeAngularVelocity(w: BitWriter, v: Vec3): void {
-  if (v.x === 0 && v.y === 0 && v.z === 0) {
-    w.writeBit(1);
-    return;
+export function writeAngularVelocity(
+  w: BitWriter,
+  v: Vec3,
+  hasBaselineOrOptions: boolean | VelocityCodecOptions = false,
+): void {
+  const { hasBaseline, bits, maxQ } = resolveVelocityOptions(hasBaselineOrOptions);
+  if (!hasBaseline) {
+    if (v.x === 0 && v.y === 0 && v.z === 0) {
+      w.writeBit(1);
+      return;
+    }
+    w.writeBit(0);
   }
-  w.writeBit(0);
   const writeAxis = (val: number) => {
     const safe = Number.isFinite(val) ? val : 0;
     const c = clamp(safe, -8.0, 8.0);
-    const q = clamp(Math.round(((c + 8.0) / 16.0) * VELOCITY_31_MAX_Q), 0, VELOCITY_31_MAX_Q);
-    w.writeBits(q, VELOCITY_BITS);
+    const q = clamp(Math.round(((c + 8.0) / 16.0) * maxQ), 0, maxQ);
+    w.writeBits(q, bits);
   };
   writeAxis(v.x);
   writeAxis(v.y);
@@ -164,13 +220,19 @@ export function writeAngularVelocity(w: BitWriter, v: Vec3): void {
 }
 
 /**
- * Decodes `angular_velocity` (1 bit for preset `(0, 0, 0)`, or 1 + 93 = 94 bits in PC mode `DAT_00636a08 == 0`).
+ * Decodes `angular_velocity`.
+ * - `hasBaseline == false` (`param_2 == 0`): 1b zero preset or 1+93b LAN / 1+48b public.
+ * - `hasBaseline == true` (`param_2 != 0`): raw 93b LAN / 48b public (no preset bit).
  */
-export function readAngularVelocity(r: BitReader): Vec3 {
-  if (r.readBit() === 1) {
+export function readAngularVelocity(
+  r: BitReader,
+  hasBaselineOrOptions: boolean | VelocityCodecOptions = false,
+): Vec3 {
+  const { hasBaseline, bits, maxQ } = resolveVelocityOptions(hasBaselineOrOptions);
+  if (!hasBaseline && r.readBit() === 1) {
     return { x: 0, y: 0, z: 0 };
   }
-  const readAxis = () => (r.readBits(VELOCITY_BITS) / VELOCITY_31_MAX_Q) * 16.0 - 8.0;
+  const readAxis = () => (r.readBits(bits) / maxQ) * 16.0 - 8.0;
   return { x: readAxis(), y: readAxis(), z: readAxis() };
 }
 
@@ -218,14 +280,9 @@ export function writeLocalityPosition(
   const dy = pos.y - baseline.y;
   const dz = pos.z - baseline.z;
 
-  // S-27 optional delta-sync write-skip: caller opts in when <= 0.01f on all axes
-  if (
-    options?.skipIfWithinEpsilon &&
-    Math.abs(dx) <= 0.01 &&
-    Math.abs(dy) <= 0.01 &&
-    Math.abs(dz) <= 0.01
-  ) {
-    w.writeBit(0);
+  // Delta-sync write-skip (haloce.exe FUN_004ee4f0): return false writing 0 bits
+  // when 3D Euclidean distance to baseline is <= 0.01f.
+  if (options?.skipIfWithinEpsilon !== false && Math.hypot(dx, dy, dz) <= 0.01) {
     return false;
   }
 

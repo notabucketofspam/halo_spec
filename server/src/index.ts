@@ -44,12 +44,10 @@ import {
   encodeLocalPlayerPos23,
   encodeLocalPlayerVehicleUpdate24,
   encodeMapReset17,
-  encodeMotd36,
   encodeObjectDelete00,
   encodeObjectWeaponUpdate03,
   encodeOddballScoreboard12,
   encodePlayerActionEvent0a,
-  encodePlayerAdd07,
   encodePlayerStats15,
   encodePlayerTeamChange1a,
   encodePlayerUnitBind08,
@@ -64,12 +62,17 @@ import {
   encodeUnitStateUpdate0c,
   encodeUnitUpdate04,
   encodeUnitVehicleEnterExit09,
-  encodeVehicleCreate1c,
   encodeVehicleCreate1e,
   encodeVehicleUpdate05,
   encodeWeaponCreate20,
   encodeWeaponReload2b,
 } from "./game/messages.js";
+import {
+  buildInitialSnapshotPlan,
+  buildPlayerActiveWeaponPacket,
+  buildPlayerWeaponCreatePackets,
+  buildWeaponBindFields,
+} from "./game/snapshot.js";
 import {
   LOCAL_PLAYER_VEHICLE_UPDATE_RATE,
   REMOTE_PLAYER_VEHICLE_UPDATE_RATE,
@@ -517,8 +520,8 @@ function flushWorldEvents(): void {
     }
     if (ev.type === "scoreboard_updated") {
       if (ev.gametype === "slayer") {
-        const { scoresA, scoresB } = world.getSlayerScores();
-        broadcastReliable(encodeSlayerScoreboard10(scoresA, scoresB));
+        const { teamScores, playerScores } = world.getSlayerScores();
+        broadcastReliable(encodeSlayerScoreboard10(teamScores, playerScores));
       } else if (ev.gametype === "ctf") {
         broadcastReliable(
           encodeCtfScoreboard11({
@@ -578,6 +581,7 @@ function flushWorldEvents(): void {
               grenades: picker.grenadeCounts,
               healthQuantized: healthQ,
               shieldQuantized: shieldQ,
+              shieldStunned: picker.shieldRechargeDelay > 0,
             });
             if (cli.verbose) {
               console.log(
@@ -759,6 +763,7 @@ function flushWorldEvents(): void {
           grenades: thrower.grenadeCounts,
           healthQuantized: healthQ,
           shieldQuantized: shieldQ,
+          shieldStunned: thrower.shieldRechargeDelay > 0,
         });
         if (cli.verbose) {
           console.log(
@@ -894,6 +899,13 @@ function flushWorldEvents(): void {
         );
       }
       broadcastReliable(encodeObjectDelete00(ev.oldObjectIndex));
+      // Create starting weapons (0x20) BEFORE biped (0x1d) and bind (0x08),
+      // matching §3.3 / FUN_00472440, then activate primary weapon via 0x1b.
+      if (respawned) {
+        for (const pkt of buildPlayerWeaponCreatePackets(respawned)) {
+          sendSnapshotPacket((b) => broadcastReliable(b), pkt.msgId, pkt.payload);
+        }
+      }
       broadcastReliable(
         encodeUnitCreate1d({
           objectIndex: ev.newObjectIndex,
@@ -907,11 +919,6 @@ function flushWorldEvents(): void {
           grenades: respawned?.grenadeCounts ?? { frag: 2, plasma: 2 },
         }),
       );
-      // Create starting weapons (0x20) BEFORE binding them via 0x08 (FUN_0047a7b0),
-      // then activate the primary weapon via 0x1b (FUN_005714b0).
-      if (respawned) {
-        sendPlayerWeaponCreates((pkt) => broadcastReliable(pkt), respawned);
-      }
       const weaponBind = respawned ? buildWeaponBindFields(respawned) : undefined;
       const pkt08 = encodePlayerUnitBind08({
         playerIndex: netPlayerIndex,
@@ -926,7 +933,10 @@ function flushWorldEvents(): void {
       }
       broadcastReliable(pkt08);
       if (respawned) {
-        sendPlayerActiveWeapon1b((pkt) => broadcastReliable(pkt), respawned);
+        const pkt1b = buildPlayerActiveWeaponPacket(respawned);
+        if (pkt1b) {
+          sendSnapshotPacket((b) => broadcastReliable(b), pkt1b.msgId, pkt1b.payload);
+        }
         const respawnSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
         if (respawnSlot) {
           const respawnPeer = peers.get(respawnSlot.peerId);
@@ -954,123 +964,6 @@ function sendSnapshotPacket(
   const hex = `0x${msgId.toString(16).padStart(2, "0")}`;
   console.log(`[SNAP ->] ${hex} len=${payload.length}`);
   send(payload);
-}
-
-function buildWeaponBindFields(p: PlayerWorldState): {
-  weaponObjectIndices: [number, number, number, number];
-  activeWeaponIndex: number;
-} {
-  const weaponObjectIndices: [number, number, number, number] = [
-    NETWORK_OBJECT_INDEX_NONE,
-    NETWORK_OBJECT_INDEX_NONE,
-    NETWORK_OBJECT_INDEX_NONE,
-    NETWORK_OBJECT_INDEX_NONE,
-  ];
-  for (let i = 0; i < Math.min(4, p.weapons.length); i++) {
-    weaponObjectIndices[i] = p.weapons[i]?.objectIndex ?? NETWORK_OBJECT_INDEX_NONE;
-  }
-  const activeWeaponIndex = p.weapons[p.weaponIndex] ? p.weaponIndex : 0xffff;
-  return { weaponObjectIndices, activeWeaponIndex };
-}
-
-function sendPlayerWeaponCreates(send: (payload: Buffer) => void, p: PlayerWorldState): void {
-  const netPlayerIndex = p.playerIndex + 1;
-  for (const w of p.weapons) {
-    sendSnapshotPacket(
-      send,
-      0x20,
-      encodeWeaponCreate20({
-        definitionIndex: w.definitionIndex,
-        objectIndex: w.objectIndex,
-        playerIndex: netPlayerIndex,
-        parentObjectIndex: p.objectIndex,
-        position: p.position,
-        velocity: { x: 0, y: 0, z: 0 },
-        roundsLoaded: w.roundsLoaded,
-        roundsReserve: w.roundsReserve,
-      }),
-    );
-  }
-}
-
-function sendPlayerActiveWeapon1b(send: (payload: Buffer) => void, p: PlayerWorldState): void {
-  const active = p.weapons[p.weaponIndex];
-  if (active) {
-    sendSnapshotPacket(
-      send,
-      0x1b,
-      encodeUnitActiveWeapon1b({
-        unitObjectIndex: p.objectIndex,
-        weaponObjectIndex: active.objectIndex,
-        flag: true,
-      }),
-    );
-  }
-}
-
-function sendPlayerSpawnBundle(
-  send: (payload: Buffer) => void,
-  p: PlayerWorldState,
-  maxSteps: number,
-  includePlayerAdd07 = true,
-): void {
-  const netPlayerIndex = p.playerIndex + 1;
-  if (includePlayerAdd07 && maxSteps >= 3) {
-    sendSnapshotPacket(
-      send,
-      0x07,
-      encodePlayerAdd07({
-        machineSlot: p.playerIndex,
-        playerDatum: (0xe1000000 + p.playerIndex) >>> 0,
-        playerIndex: netPlayerIndex,
-        playerInfo: 0,
-      }),
-    );
-  }
-  if (maxSteps >= 4) {
-    sendSnapshotPacket(send, 0x15, encodePlayerStats15({ playerIndex: netPlayerIndex }));
-  }
-  if (maxSteps >= 5) {
-    sendSnapshotPacket(
-      send,
-      0x1d,
-      encodeUnitCreate1d({
-        objectIndex: p.objectIndex,
-        playerIndex: netPlayerIndex,
-        position: p.position,
-        velocity: { x: 0, y: 0, z: 0 },
-        grenades: p.grenadeCounts,
-      }),
-    );
-  }
-  if (maxSteps >= 6) {
-    // Create starting weapons (0x20) BEFORE binding them via 0x08 (FUN_0047a7b0),
-    // then activate the primary weapon via 0x1b (FUN_005714b0).
-    // For late-join snapshots of players already seated in a vehicle, pass
-    // parentObjectIndex and seatIndex (matching haloceded.exe FUN_004ca2f0 -> FUN_00472020).
-    sendPlayerWeaponCreates(send, p);
-    const weaponBind = buildWeaponBindFields(p);
-    const seatedVeh = p.vehicleId !== null ? world.getVehicle(p.vehicleId) : undefined;
-    const parentObjIdx = seatedVeh ? seatedVeh.objectIndex : NETWORK_OBJECT_INDEX_NONE;
-    const seatIdx = seatedVeh && p.seatIndex >= 0 ? p.seatIndex : 0xffff;
-    const pkt08 = encodePlayerUnitBind08({
-      playerIndex: netPlayerIndex,
-      bipedObjectIndex: p.objectIndex,
-      parentObjectIndex: parentObjIdx,
-      field4: seatIdx,
-      weaponObjectIndices: weaponBind.weaponObjectIndices,
-      activeWeaponIndex: weaponBind.activeWeaponIndex,
-    });
-    if (cli.verbose) {
-      console.log(
-        `[tx] 0x08 playerUnitBind (snapshot) p=${netPlayerIndex} biped=${p.objectIndex} parent=${parentObjIdx} seat=${seatIdx} len=${pkt08.length} hex=${pkt08.toString("hex")}`,
-      );
-    }
-    sendSnapshotPacket(send, 0x08, pkt08);
-    if (!seatedVeh) {
-      sendPlayerActiveWeapon1b(send, p);
-    }
-  }
 }
 
 function handleBitstreamGamePayload(peer: Gt2PeerSession, payload: Buffer): void {
@@ -1276,7 +1169,8 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       return;
     }
     const slot = findSlotByPeer(peer.id);
-    if (!slot) {
+    // §4.1 0x68 guard: require accepted pre-game join (SLOT_FLAG_CONNECTED) and ignore duplicate 0x1a.
+    if (!slot || (slot.flags & SLOT_FLAG_CONNECTED) === 0 || (slot.flags & SLOT_FLAG_READY) !== 0) {
       return;
     }
     serverState = 1;
@@ -1286,122 +1180,38 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       `[ready] player=${playerName} slot=${slot.index} sending initial world snapshot (steps=${cli.snapshotSteps})`,
     );
 
-    // 1. Send MOTD (0x36)
-    if (cli.snapshotSteps >= 1) {
-      sendSnapshotPacket(
-        (pkt) => peer.sendReliablePayload(pkt),
-        0x36,
-        encodeMotd36(MOTD_TEXT),
-      );
-    }
-
-    // 2. Send existing spawned vehicles (0x1c, haloce.exe FUN_00575810) to the joining client
-    for (const veh of world.getAllVehicles()) {
-      sendSnapshotPacket(
-        (pkt) => peer.sendReliablePayload(pkt),
-        0x1c,
-        encodeVehicleCreate1c({
-          definitionIndex: veh.def.datum,
-          objectIndex: veh.objectIndex,
-          playerIndex: 0,
-          parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
-          forward: veh.forward,
-          up: veh.up,
-          angularVelocity: veh.angularVelocity,
-          position: veh.position,
-          velocity: veh.velocity,
-        }),
-      );
-    }
-
-    // 2b. Send existing active map equipment (0x1f) and weapons (0x20)
-    for (const sp of world.equipmentSpawners) {
-      if (!sp.active || !sp.activePermutation) continue;
-      const facing = {
-        x: Math.cos(sp.spawn.facing),
-        y: Math.sin(sp.spawn.facing),
-        z: 0,
-      };
-      if (sp.activePermutation.itemClass === "eqip") {
-        sendSnapshotPacket(
-          (pkt) => peer.sendReliablePayload(pkt),
-          0x1f,
-          encodeItemCreate1f({
-            definitionIndex: sp.activePermutation.itemDatum,
-            objectIndex: sp.objectIndex,
-            playerIndex: 0,
-            parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
-            facing,
-            position: sp.spawn.position,
-          }),
-        );
-      } else if (sp.activePermutation.itemClass === "weap") {
-        sendSnapshotPacket(
-          (pkt) => peer.sendReliablePayload(pkt),
-          0x20,
-          encodeWeaponCreate20({
-            definitionIndex: sp.activePermutation.itemDatum,
-            objectIndex: sp.objectIndex,
-            playerIndex: 0,
-            parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
-            facing,
-            position: sp.spawn.position,
-            roundsLoaded: sp.activeWeaponAmmoLoaded,
-            roundsReserve: sp.activeWeaponAmmoReserve,
-          }),
-        );
-      }
-    }
-
-    // 3. Send existing active players (0x07, 0x15, 0x1d, 0x08) to the joining client
-    for (const existing of world.getAllPlayers()) {
-      sendPlayerSpawnBundle(
-        (pkt) => peer.sendReliablePayload(pkt),
-        existing,
-        cli.snapshotSteps,
-      );
-    }
-
-    // 3. Send Slayer scoreboard (0x10)
-    if (cli.snapshotSteps >= 2) {
-      const { scoresA, scoresB } = world.getSlayerScores();
-      sendSnapshotPacket(
-        (pkt) => peer.sendReliablePayload(pkt),
-        0x10,
-        encodeSlayerScoreboard10(scoresA, scoresB),
-      );
-    }
-
-    // 4. Allocate 9-bit object_index & spawn position.
-    // Send 0x07 to the joining client too so PTR_DAT_00622b18+0x28[netPlayerIndex]
-    // is populated before 0x15 / 0x1d / 0x08 run.
-    const spawned = world.spawnPlayer(slot.index, playerName, playerTeam);
-    sendPlayerSpawnBundle(
-      (pkt) => {
-        peer.sendReliablePayload(pkt);
-        broadcastReliable(pkt);
-      },
-      spawned,
+    // Build and emit §3.3 two-pass initial world snapshot:
+    // 0x36 MOTD -> Pass 1 (all 0x20 weapons) -> Pass 2 (0x1d/0x1c/0x1f/0x1e) ->
+    // existing players (0x07 -> 0x15 -> 0x08) -> 0x10 scoreboard ->
+    // new player (0x07 + 0x15) -> new player spawn (0x20 -> 0x1d -> 0x08) -> initial 0x26.
+    const plan = buildInitialSnapshotPlan(
+      world,
+      slot.index,
+      playerName,
+      playerTeam,
+      MOTD_TEXT,
       cli.snapshotSteps,
-      true,
     );
-    // Send initial reliable 0x26 baseline so FUN_004dd160 / FUN_00476070 advances DAT_00692ea0.
-    if (cli.snapshotSteps >= 7) {
-      actionTickCounts.set(spawned.playerIndex, 1);
-      peer.sendReliablePayload(
-        encodeRemotePlayerActionUpdate26(0, 0, 0, {
-          updateTickCount: 1,
-          controlFlags: spawned.controlFlags,
-          aimNormal: world.aimNormal(spawned),
-          digitalThrottle: spawned.digitalThrottle,
-          weaponIndex: spawned.weaponIndex,
-          grenadeIndex: spawned.grenadeIndex,
-        }),
-      );
-      actionTickCounts.set(spawned.playerIndex, 2);
+    for (const pkt of plan.unicastPackets) {
+      sendSnapshotPacket((b) => peer.sendReliablePayload(b), pkt.msgId, pkt.payload);
     }
-    // Mark peer ready ONLY after the entire initial snapshot (0x36/0x1e/0x1f/0x20/0x07/0x15/0x1d/0x08/0x1b/0x26)
-    // has been emitted. Unreliable ticks remain gated until the client ACKs snapshotEndSerial
+    for (const pkt of plan.broadcastPackets) {
+      sendSnapshotPacket(
+        (b) => {
+          peer.sendReliablePayload(b);
+          broadcastReliable(b);
+        },
+        pkt.msgId,
+        pkt.payload,
+      );
+    }
+    if (plan.initialAction26) {
+      actionTickCounts.set(plan.spawned.playerIndex, 1);
+      peer.sendReliablePayload(plan.initialAction26.payload);
+      actionTickCounts.set(plan.spawned.playerIndex, 2);
+    }
+    // Mark peer ready ONLY after CH0 0x1a and the entire initial snapshot have been queued.
+    // Unreliable ticks remain gated until the client ACKs snapshotEndSerial
     // OR sends its first post-snapshot packet (CH0 0x01 / CH1 0x0d).
     slot.snapshotEndSerial = (peer.getNextSendSerial() - 1) & 0x7fff;
     slot.postSnapshotSeen = false;
@@ -1598,6 +1408,7 @@ const simTimer = setInterval(() => {
     if (cli.snapshotSteps >= 7) {
       const slotTick = actionTickCounts.get(slot.index) ?? 1;
       const pkt26 = encodeRemotePlayerActionUpdate26(actionUpdate26Seq, 0, 0, {
+        playerIndex: self.playerIndex + 1,
         updateTickCount: slotTick,
         controlFlags: self.controlFlags,
         aimNormal: world.aimNormal(self),
