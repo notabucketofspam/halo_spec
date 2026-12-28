@@ -7,6 +7,9 @@
       "name": "Launch Program",
       "skipFiles": [ "<node_internals>/**" ],
       "program": "${workspaceFolder}/dist/index.js",
+      "args": [
+        "--verbose"
+      ],
       "cwd": "${workspaceFolder}",
       "console": "externalTerminal"
     }
