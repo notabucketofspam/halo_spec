@@ -125,12 +125,13 @@ describe("Vehicle tag parsing (bloodgulch.map)", () => {
     assertClose(computeVehicleGroundClearance(warthog), 0.3543, 1e-3);
     assertClose(computePhysicsMassPointClearance(scorpion.physics), 0.4963, 1e-3);
     assertClose(computeVehicleGroundClearance(scorpion), 0.4963, 1e-3);
-    assertClose(computePhysicsMassPointClearance(ghost.physics), 0.228, 1e-3);
-    // Ghost antigrav equilibrium: 0.17 + 0.108 + 0.75 * (1 - sqrt(1 / (3 * 1.5))) = 0.6744 wu (< 1.028 full antigrav_height)
-    assertClose(computeVehicleGroundClearance(ghost), 0.6744, 1e-3);
-    assertClose(computePhysicsMassPointClearance(banshee.physics), 0.6642, 1e-3);
+    assertClose(computePhysicsMassPointClearance(ghost.physics), 0.238, 1e-3);
+    // Ghost multi-point antigrav equilibrium across all 3 hover points (mp0: 0.14, mp2/mp4: 0.17) = 0.6647 wu
+    assertClose(computeVehicleGroundClearance(ghost), 0.6647, 1e-3);
+    // Banshee bottom-contacting mass points (N=4: 2 at 0.08, 2 at 0.07) -> d_eq = 0.0375 -> 0.6404 wu
+    assertClose(computePhysicsMassPointClearance(banshee.physics), 0.6404, 1e-3);
     // Banshee (alien_fighter) rests on its hull/wing mass points when grounded (no antigrav hover offset)
-    assertClose(computeVehicleGroundClearance(banshee), 0.6642, 1e-3);
+    assertClose(computeVehicleGroundClearance(banshee), 0.6404, 1e-3);
   });
 
   it("returns empty arrays cleanly on invalid buffers", () => {
@@ -390,9 +391,9 @@ describe("Vehicle runtime simulation", () => {
         ],
       },
     });
-    const expectedHEq = 0.75 * (1 - Math.sqrt(1 / (3 * 1.5)));
-    const expectedZ = 0.23 - 0.06 + 0.108 + expectedHEq;
-    assert.ok(expectedHEq < 0.75, "equilibrium h_eq must be strictly below antigrav_height");
+    // Multi-point antigrav equilibrium across rear (r-z=0.14) and front wings (r-z=0.17):
+    // 1.5 * ((1 - (Z-0.248)/0.75)^2 + 2*(1 - (Z-0.278)/0.75)^2) = 1.0 -> Z ≈ 0.66473 wu
+    const expectedZ = 0.66473;
     assertClose(computeVehicleGroundClearance(def), expectedZ, 1e-3);
 
     const veh = world.spawnVehicle({

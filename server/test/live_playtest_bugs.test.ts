@@ -21,7 +21,14 @@ import {
   CONTROL_FLAG_PRIMARY_TRIGGER,
   CONTROL_FLAG_RELOAD,
 } from "../src/net/codecs.js";
-import { WorldState } from "../src/game/world.js";
+import { WorldState, VEHICLE_TYPE_GHOST, VEHICLE_TYPE_JEEP } from "../src/game/world.js";
+import {
+  DEFAULT_COMBAT_CONFIG,
+  computePhysicsGroundClearance,
+  computePhysicsMassPointClearance,
+  type PhysicsDef,
+  type VehicleDef,
+} from "../src/game/bsp.js";
 
 describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sounds, #6 ground weapon swap)", () => {
   it("Fix #1 & 0x18: 0x15 writes deaths to stats14[9], suicides to stats14[10], betrayals to stats14[8], assists to stats14[4]; 0x18 uses 0-based targetHandle", () => {
@@ -287,5 +294,292 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     assert.equal(decPickup0a.actionType, ACTION_EVENT_PICKUP);
     assert.equal(decPickup0a.targetObjectIndex, shotgunObjIdx);
     assert.equal(decPickup0a.secondaryObjectIndex, 0);
+  });
+
+  it("Fix #2: frag grenade thrown straight up stays airborne under g=0.0035651773 and detonates in midair well above floorZ", () => {
+    const flatFloor = {
+      bounds: { minX: -100, maxX: 100, minY: -100, maxY: 100, minZ: -10, maxZ: 100 },
+      sampleFloor: () => ({ z: 0, nx: 0, ny: 0, nz: 1 }),
+      sampleFloorZ: () => 0,
+      raycastWorld: (from: { x: number; y: number; z: number }, to: { x: number; y: number; z: number }) => {
+        if (from.z > 0 && to.z <= 0) {
+          const t = from.z / (from.z - to.z);
+          return {
+            t,
+            point: {
+              x: from.x + (to.x - from.x) * t,
+              y: from.y + (to.y - from.y) * t,
+              z: 0,
+            },
+            nx: 0,
+            ny: 0,
+            nz: 1,
+          };
+        }
+        return null;
+      },
+      sweepSphere: () => null,
+    } as any;
+
+    const world = new WorldState(flatFloor);
+    const p = world.spawnPlayer(0, "Chief", 0);
+    p.position = { x: 0, y: 0, z: 0 };
+    p.floorZ = 0;
+    p.yaw = 0;
+    p.pitch = Math.PI / 2; // straight up
+    p.grenadeIndex = 0; // frag
+    world.drainEvents();
+
+    const frag = world.throwGrenade(p);
+    assert.ok(frag);
+    assert.equal(frag.def.airGravityScale, 1.0, "frag airGravityScale must be 1.0 (proj+0x1cc), not 10.0");
+    assert.ok(frag.velocity.z > 0.3, "frag thrown straight up must launch upward (+Z)");
+
+    let detPos: { x: number; y: number; z: number } | null = null;
+    for (let tick = 0; tick < 120; tick++) {
+      world.stepProjectiles();
+      const detEv = world.drainEvents().find((e) => e.type === "projectile_detonated");
+      if (detEv && detEv.type === "projectile_detonated") {
+        detPos = detEv.position;
+        break;
+      }
+    }
+    assert.ok(detPos, "midair frag grenade must detonate within detonationTimerMax");
+    assert.ok(
+      detPos.z > 10.0,
+      `frag grenade thrown straight up must detonate in midair well above floorZ=0, got z=${detPos.z}`,
+    );
+  });
+
+  it("Fix #3: consecutive plasma rifle shots (1, 2, 3) all spawn normal traveling projectiles with consistent velocity and zero gravity drop", () => {
+    const world = new WorldState(null);
+    const p = world.spawnPlayer(0, "Chief", 0);
+    const prDef = DEFAULT_COMBAT_CONFIG.weapons["weapons\\plasma rifle\\plasma rifle"]!;
+    assert.equal(
+      prDef.projectile?.airGravityScale,
+      0.0,
+      "plasma rifle bolt airGravityScale must be 0.0 (proj+0x1cc), not 50.0",
+    );
+    p.weapons[0] = {
+      objectIndex: 77,
+      definitionIndex: prDef.datum,
+      def: prDef,
+      roundsLoaded: 0,
+      roundsReserve: 0,
+      heat: 0,
+      age: 1.0,
+      reloadTimer: 0,
+      fireCooldown: 0,
+    };
+    p.weaponIndex = 0;
+    p.yaw = 0;
+    p.pitch = 0;
+    p.position = { x: 0, y: 0, z: 0 };
+    world.drainEvents();
+
+    const spawnedIds: number[] = [];
+    const spawnedVx: number[] = [];
+    const spawnedVz: number[] = [];
+
+    p.controlFlags = CONTROL_FLAG_PRIMARY_TRIGGER;
+    p.prevControlFlags = 0;
+
+    for (let tick = 0; tick < 20 && spawnedIds.length < 3; tick++) {
+      const beforeCount = world.activeProjectiles.length;
+      world.stepPlayerCombat(p);
+      p.prevControlFlags = CONTROL_FLAG_PRIMARY_TRIGGER;
+      if (world.activeProjectiles.length > beforeCount) {
+        const bolt = world.activeProjectiles[world.activeProjectiles.length - 1]!;
+        spawnedIds.push(bolt.id);
+        spawnedVx.push(bolt.velocity.x);
+        spawnedVz.push(bolt.velocity.z);
+      }
+      world.stepProjectiles();
+    }
+
+    assert.equal(spawnedIds.length, 3, "must spawn 3 consecutive plasma rifle bolts");
+    assert.equal(new Set(spawnedIds).size, 3, "each shot must have a distinct projectile id");
+    for (let i = 0; i < 3; i++) {
+      assert.ok(
+        Math.abs(spawnedVx[i]! - prDef.projectile!.initialVelocity) < 1e-4,
+        `shot ${i + 1} vx must equal initialVelocity (${prDef.projectile!.initialVelocity}), got ${spawnedVx[i]}`,
+      );
+      assert.ok(Math.abs(spawnedVz[i]!) < 1e-5, `shot ${i + 1} vz must be 0 on horizontal aim`);
+    }
+    // Verify all 3 bolts are still flying horizontally without dropping into the ground
+    assert.equal(world.activeProjectiles.length, 3, "all 3 bolts should remain airborne in flight");
+    for (const bolt of world.activeProjectiles) {
+      assert.ok(
+        Math.abs(bolt.position.z - world.getPlayerEyePosition(p).z) < 1e-4,
+        `plasma bolt should maintain eye height without gravity drop, got z=${bolt.position.z}`,
+      );
+      assert.ok(bolt.position.x > 0.5, "plasma bolt should travel forward as a projectile");
+    }
+  });
+
+  it("Fix #4: computePhysicsMassPointClearance uses bottom-contacting supporting mass points, Ghost hover is pop-free, and 0x24 update_id matches tick N-1 snapshot", () => {
+    // 1. Banshee-like phys with 4 bottom-contacting points and 7 upper canopy points
+    const bansheeLikePhys: PhysicsDef = {
+      datum: 0x1,
+      tagIndex: 1,
+      name: "test\\banshee",
+      mass: 4000,
+      centerOfMass: { x: 0, y: 0, z: 0.5979 },
+      gravityScale: 1.0,
+      groundFriction: 0.2,
+      groundDepth: 0.15,
+      groundDampFrac: 0.2,
+      airFriction: 0.005,
+      poweredMassPoints: [],
+      massPoints: [
+        // 4 bottom-contacting points (r - z = 0.08, 0.08, 0.07, 0.07)
+        { name: "b0", poweredMassPointIndex: 1, flags: 0, relativeMass: 1, position: { x: 0, y: -1, z: 0.27 }, frictionType: 1, radius: 0.35 },
+        { name: "b1", poweredMassPointIndex: 1, flags: 0, relativeMass: 1, position: { x: 0, y: 1, z: 0.27 }, frictionType: 1, radius: 0.35 },
+        { name: "b2", poweredMassPointIndex: -1, flags: 0, relativeMass: 1, position: { x: -1, y: -0.5, z: 0.18 }, frictionType: 0, radius: 0.25 },
+        { name: "b3", poweredMassPointIndex: -1, flags: 0, relativeMass: 1, position: { x: -1, y: 0.5, z: 0.18 }, frictionType: 0, radius: 0.25 },
+        // Upper canopy points that never touch flat ground (r - z <= -0.09)
+        { name: "top0", poweredMassPointIndex: -1, flags: 0, relativeMass: 1, position: { x: 0, y: 0, z: 1.3 }, frictionType: 1, radius: 0.3 },
+        { name: "top1", poweredMassPointIndex: -1, flags: 0, relativeMass: 1, position: { x: 0, y: 0, z: 1.08 }, frictionType: 1, radius: 0.35 },
+        { name: "top2", poweredMassPointIndex: 0, flags: 0, relativeMass: 1, position: { x: 0, y: 0, z: 0.7 }, frictionType: 1, radius: 0.4 },
+      ],
+    };
+    // N = 4 bottom-contacting points -> d_eq = (1 / 4) * 0.15 = 0.0375 -> 0.08 + 0.5979 - 0.0375 = 0.6404
+    const bansheeClr = computePhysicsMassPointClearance(bansheeLikePhys);
+    assert.ok(
+      Math.abs(bansheeClr - 0.6404) < 1e-3,
+      `expected Banshee clearance ~0.6404 (N=4), got ${bansheeClr}`,
+    );
+
+    // 2. Ghost multi-point hover equilibrium has zero vertical pop at rest
+    const ghostPhys: PhysicsDef = {
+      datum: 0x2,
+      tagIndex: 2,
+      name: "test\\ghost",
+      mass: 2000,
+      centerOfMass: { x: 0, y: 0, z: 0.108 },
+      gravityScale: 1.0,
+      groundFriction: 0.2,
+      groundDepth: 0.15,
+      groundDampFrac: 0.2,
+      airFriction: 0.0025,
+      poweredMassPoints: [
+        { name: "ag0", flags: 0x40, antigravStrength: 1.5, antigravOffset: 0, antigravHeight: 0.75, antigravDampFrac: 0.02, antigravNormalK1: 0, antigravNormalK0: 0 },
+        { name: "ag1", flags: 0x40, antigravStrength: 1.5, antigravOffset: 0, antigravHeight: 0.75, antigravDampFrac: 0.02, antigravNormalK1: 0, antigravNormalK0: 0 },
+      ],
+      massPoints: [
+        { name: "rear", poweredMassPointIndex: 1, flags: 0, relativeMass: 1, position: { x: -1, y: 0, z: 0.08 }, radius: 0.22 },
+        { name: "fl", poweredMassPointIndex: 0, flags: 0, relativeMass: 1, position: { x: 1, y: 0.6, z: 0.06 }, radius: 0.23 },
+        { name: "fr", poweredMassPointIndex: 0, flags: 0, relativeMass: 1, position: { x: 1, y: -0.6, z: 0.06 }, radius: 0.23 },
+      ],
+    };
+    const ghostDef: VehicleDef = {
+      datum: 0x20,
+      tagIndex: 20,
+      name: "test\\ghost",
+      flags: 0x29c5,
+      type: VEHICLE_TYPE_GHOST,
+      maxForwardSpeed: 0.225,
+      maxReverseSpeed: 0,
+      speedAcceleration: 0.005,
+      speedDeceleration: 0,
+      maxLeftTurn: 0,
+      maxRightTurn: 0,
+      turnRate: 0,
+      flipMin: -1,
+      flipMax: 1,
+      seats: [{ flags: 0x04, label: "G-driver" }],
+      physicsDatum: 0x2,
+      physics: ghostPhys,
+    };
+    const ghostRestZ = computePhysicsGroundClearance(ghostPhys);
+    assert.ok(Math.abs(ghostRestZ - 0.6647) < 1e-3, `expected Ghost restZ ~0.6647, got ${ghostRestZ}`);
+
+    const flatFloor = {
+      bounds: { minX: -100, maxX: 100, minY: -100, maxY: 100, minZ: -10, maxZ: 100 },
+      sampleFloor: () => ({ z: 0, nx: 0, ny: 0, nz: 1 }),
+      sampleFloorZ: () => 0,
+      raycastWorld: () => null,
+      sweepSphere: () => null,
+    } as any;
+    const ghostWorld = new WorldState(flatFloor);
+    const ghostVeh = ghostWorld.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: ghostDef.datum,
+      def: ghostDef,
+    });
+    const initialZ = ghostVeh.position.z;
+    for (let i = 0; i < 30; i++) {
+      ghostWorld.stepVehicles();
+    }
+    assert.ok(
+      Math.abs(ghostVeh.position.z - initialZ) < 1e-3,
+      `stationary Ghost should not vertically pop/drift (initialZ=${initialZ}, after30=${ghostVeh.position.z})`,
+    );
+
+    // 3. Moving vehicle 0x24 carries update_id = N - 1 aligned with tick N - 1 vehicle position/velocity
+    const jeepDef: VehicleDef = {
+      datum: 0x21,
+      tagIndex: 21,
+      name: "test\\warthog",
+      flags: 0xcd1,
+      type: VEHICLE_TYPE_JEEP,
+      maxForwardSpeed: 0.275,
+      maxReverseSpeed: 0.12,
+      speedAcceleration: 0.0028,
+      speedDeceleration: 0.011,
+      maxLeftTurn: 30,
+      maxRightTurn: -30,
+      turnRate: 180,
+      flipMin: -1,
+      flipMax: 1,
+      seats: [{ flags: 0x14, label: "W-driver" }],
+      physicsDatum: 0,
+    };
+    const driveWorld = new WorldState(null);
+    const driver = driveWorld.spawnPlayer(0, "Driver", 0);
+    const veh = driveWorld.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 10, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: jeepDef.datum,
+      def: jeepDef,
+    });
+    veh.occupants[0] = driver.playerIndex;
+    driver.vehicleId = veh.id;
+    driver.seatIndex = 0;
+
+    // Simulate tick N - 1 (updateId = 10)
+    driveWorld.applyInput(driver.playerIndex, {
+      updateId: 10,
+      digitalThrottle: { forward: true, back: false, left: false, right: false },
+      yaw: 0,
+      pitch: 0,
+    });
+    driveWorld.stepVehicles();
+    const posAtTick10 = { ...veh.position };
+    const velAtTick10 = { ...veh.velocity };
+
+    // Simulate tick N (updateId = 11)
+    driveWorld.applyInput(driver.playerIndex, {
+      updateId: 11,
+      digitalThrottle: { forward: true, back: false, left: false, right: false },
+      yaw: 0,
+      pitch: 0,
+    });
+    driveWorld.stepVehicles();
+    assert.ok(veh.position.x > posAtTick10.x, "vehicle must advance on tick 11");
+
+    // 0x24 must carry updateId = 10 (N - 1) paired with tick 10's position & velocity, NOT tick 11's
+    const upd24 = driveWorld.consumeLocalVehicle24Update(driver.playerIndex);
+    assert.ok(upd24);
+    assert.equal(upd24.updateId, 10, "0x24 update_id must be N - 1 (10)");
+    assert.equal(upd24.position.x, posAtTick10.x, "0x24 position must match tick N - 1 snapshot");
+    assert.equal(upd24.velocity.x, velAtTick10.x, "0x24 velocity must match tick N - 1 snapshot");
   });
 });

@@ -366,6 +366,11 @@ function broadcastReliable(payload: Buffer, filter?: (slot: ClientSlot) => boole
   }
 }
 
+const weaponAgeSyncState = new Map<
+  number,
+  { lastQuantizedAge: number; lastSyncTick: number; seq: number }
+>();
+
 function flushWorldEvents(): void {
   const events = world.drainEvents();
   if (events.length === 0) {
@@ -580,22 +585,38 @@ function flushWorldEvents(): void {
       continue;
     }
     if (ev.type === "weapon_age_updated") {
-      // Always send reliable full (hf=0) 0x03 when plasma battery age updates,
-      // since haloce.exe ignores age on hf=1 delta 0x03 (§5.3).
-      const p = world.getPlayer(ev.playerIndex);
+      // Rate-limit reliable full (hf=0) 0x03 battery age updates to 2 Hz (15 ticks,
+      // haloceded.exe DAT_0059a448 = 15) and skip redundant updates when quantized 6-bit
+      // age has not changed so firing a plasma weapon never spams 0x03 on every shot (§5.3).
       const depletion = Math.max(0, Math.min(1, 1 - ev.age));
-      const pkt03 = encodeObjectWeaponUpdate03({
-        objectIndex: ev.weaponObjectId,
-        headerField1: 0,
-        headerField2: 0,
-        headerFlag: true,
-        position: p ? p.position : { x: 0, y: 0, z: 0 },
-        velocity: { x: 0, y: 0, z: 0 },
-        field2: 0,
-        field3: 0,
-        field4: Math.max(0, Math.min(63, Math.round(depletion * 63))),
-      });
-      broadcastReliable(pkt03);
+      const ageQuantized = Math.max(0, Math.min(63, Math.round(depletion * 63)));
+      const state = weaponAgeSyncState.get(ev.weaponObjectId) ?? {
+        lastQuantizedAge: 0,
+        lastSyncTick: -15,
+        seq: 0,
+      };
+      if (
+        ageQuantized !== state.lastQuantizedAge &&
+        (simTickCount - state.lastSyncTick >= 15 || ageQuantized >= 63)
+      ) {
+        const p = world.getPlayer(ev.playerIndex);
+        state.seq = (state.seq + 1) % 255;
+        state.lastQuantizedAge = ageQuantized;
+        state.lastSyncTick = simTickCount;
+        weaponAgeSyncState.set(ev.weaponObjectId, state);
+        const pkt03 = encodeObjectWeaponUpdate03({
+          objectIndex: ev.weaponObjectId,
+          headerField1: 0,
+          headerField2: state.seq,
+          headerFlag: true,
+          position: p ? world.getPlayerEyePosition(p) : { x: 0, y: 0, z: 0 },
+          velocity: { x: 0, y: 0, z: 0 },
+          field2: 0,
+          field3: 0,
+          field4: ageQuantized,
+        });
+        broadcastReliable(pkt03);
+      }
       continue;
     }
     if (ev.type === "vehicle_reset") {
@@ -832,13 +853,15 @@ function flushWorldEvents(): void {
                 z: ev.velocity.z / vLen,
               }
             : { x: 1, y: 0, z: 0 };
+        const up =
+          Math.abs(forward.z) > 0.99 ? { x: 1, y: 0, z: 0 } : { x: 0, y: 0, z: 1 };
         const pkt1e = encodeProjectileCreate1e({
           definitionIndex: ev.definitionIndex,
           objectIndex: projObjIndex,
           playerIndex: netPlayerIndex,
           parentObjectIndex: ev.objectIndex & 0x1ff,
           forward,
-          up: { x: 0, y: 0, z: 1 },
+          up,
           position: ev.position,
           velocity: ev.velocity,
         });

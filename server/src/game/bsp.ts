@@ -192,7 +192,7 @@ export interface ProjectileDef {
   detonationTimerMax: number; // +0x1a8 (s)
   fuseTimerMin: number; // +0x1bc (s)
   fuseTimerMax: number; // +0x1c0 (s)
-  airGravityScale: number; // +0x1e0
+  airGravityScale: number; // +0x1cc
   initialVelocity: number; // +0x1e4 (wu/tick)
   finalVelocity: number; // +0x1e8 (wu/tick)
   homingTurningRate: number; // +0x1ec (rad/s, 0.575959 for Plasma Pistol charged bolt)
@@ -337,7 +337,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       detonationTimerMax: 0,
       fuseTimerMin: 0,
       fuseTimerMax: 0,
-      airGravityScale: 10.0,
+      airGravityScale: 1.0,
       initialVelocity: Math.fround(10.0),
       finalVelocity: Math.fround(10.0),
       homingTurningRate: 0,
@@ -357,7 +357,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       detonationTimerMax: 0,
       fuseTimerMin: 0,
       fuseTimerMax: 0,
-      airGravityScale: 5.0,
+      airGravityScale: 1.0,
       initialVelocity: Math.fround(10.8),
       finalVelocity: Math.fround(10.8),
       homingTurningRate: 0,
@@ -377,7 +377,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       detonationTimerMax: 0,
       fuseTimerMin: 0,
       fuseTimerMax: 0,
-      airGravityScale: 10.0,
+      airGravityScale: 0.0,
       initialVelocity: Math.fround(33.3333),
       finalVelocity: Math.fround(33.3333),
       homingTurningRate: 0,
@@ -417,7 +417,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       detonationTimerMax: 0,
       fuseTimerMin: 0,
       fuseTimerMax: 0,
-      airGravityScale: 10.0,
+      airGravityScale: 0.0,
       initialVelocity: Math.fround(0.4),
       finalVelocity: Math.fround(0.333333),
       homingTurningRate: 0,
@@ -437,7 +437,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       detonationTimerMax: 0,
       fuseTimerMin: 0,
       fuseTimerMax: 0,
-      airGravityScale: 50.0,
+      airGravityScale: 0.0,
       initialVelocity: Math.fround(1.66667),
       finalVelocity: Math.fround(0.833333),
       homingTurningRate: 0,
@@ -457,7 +457,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       detonationTimerMax: 0,
       fuseTimerMin: 0,
       fuseTimerMax: 0,
-      airGravityScale: 0.0,
+      airGravityScale: 0.1,
       initialVelocity: Math.fround(0.833333),
       finalVelocity: Math.fround(0.5),
       homingTurningRate: 0,
@@ -497,7 +497,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       detonationTimerMax: 2.25,
       fuseTimerMin: 0.5,
       fuseTimerMax: 0.5,
-      airGravityScale: 10.0,
+      airGravityScale: 1.0,
       initialVelocity: 0,
       finalVelocity: 0,
       homingTurningRate: 0,
@@ -517,7 +517,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       detonationTimerMax: 2.25,
       fuseTimerMin: 2.0,
       fuseTimerMax: 2.0,
-      airGravityScale: 10.0,
+      airGravityScale: 1.0,
       initialVelocity: 0,
       finalVelocity: 0,
       homingTurningRate: 0,
@@ -755,10 +755,7 @@ export function computePhysicsMassPointClearance(phys?: PhysicsDef): number {
   if (!phys || !phys.massPoints || phys.massPoints.length === 0) {
     return 0;
   }
-  const contactPoints = phys.massPoints.filter(
-    (mp) => mp.poweredMassPointIndex >= 0 || (mp.frictionType !== undefined && mp.frictionType > 0),
-  );
-  const pool = contactPoints.length > 0 ? contactPoints : phys.massPoints;
+  const pool = phys.massPoints;
   let maxRMinusZ = -Infinity;
   for (const mp of pool) {
     const clearance = mp.radius - mp.position.z;
@@ -769,8 +766,18 @@ export function computePhysicsMassPointClearance(phys?: PhysicsDef): number {
   if (!Number.isFinite(maxRMinusZ)) {
     return 0;
   }
+  // Count only bottom-contacting supporting mass points within tolerance of max(r - z),
+  // not upper canopy/hull mass points that never touch flat ground (FUN_0050b3d0 / 0050b5d0).
+  const BOTTOM_CONTACT_TOLERANCE = 0.02;
+  let supportN = 0;
+  for (const mp of pool) {
+    const clearance = mp.radius - mp.position.z;
+    if (Number.isFinite(clearance) && maxRMinusZ - clearance <= BOTTOM_CONTACT_TOLERANCE) {
+      supportN += 1;
+    }
+  }
+  supportN = Math.max(1, supportN);
   const comZ = Number.isFinite(phys.centerOfMass?.z) ? phys.centerOfMass!.z : 0;
-  const supportN = Math.max(1, pool.length);
   const gravityScale = Number.isFinite(phys.gravityScale) ? phys.gravityScale : 1.0;
   const groundDepth = Number.isFinite(phys.groundDepth) && phys.groundDepth > 0 ? phys.groundDepth : 0;
   const dEq = (gravityScale / supportN) * groundDepth;
@@ -799,18 +806,44 @@ export function computePhysicsGroundClearance(phys?: PhysicsDef): number {
       }
     }
     if (hoverPairs.length > 0) {
-      const nHover = hoverPairs.length;
+      // Solve flat-ground antigrav equilibrium across all active hover mass points:
+      // sum_i(max(0, 1 - (Z - baseZ_i) / agH_i)^2 * agStr_i) = gravityScale
+      let lo = Infinity;
+      let hi = -Infinity;
       for (const { mp, pmp } of hoverPairs) {
-        const agStrength =
-          Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
-            ? pmp.antigravStrength
-            : 0;
-        const hEq =
-          pmp.antigravHeight *
-          Math.max(0, 1 - Math.sqrt(gravityScale / Math.max(0.001, nHover * agStrength)));
-        const hoverClr = mp.radius - mp.position.z + comZ + hEq;
-        if (Number.isFinite(hoverClr) && hoverClr > maxHoverClearance) {
-          maxHoverClearance = hoverClr;
+        const baseZ = mp.radius - mp.position.z + comZ;
+        if (!Number.isFinite(baseZ)) continue;
+        if (baseZ < lo) lo = baseZ;
+        if (baseZ + pmp.antigravHeight > hi) hi = baseZ + pmp.antigravHeight;
+      }
+      if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+        const evalForce = (z: number): number => {
+          let total = 0;
+          for (const { mp, pmp } of hoverPairs) {
+            const agStr =
+              Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
+                ? pmp.antigravStrength
+                : 0;
+            if (agStr <= 0) continue;
+            const baseZ = mp.radius - mp.position.z + comZ;
+            const h = Math.max(0, z - baseZ);
+            if (h < pmp.antigravHeight) {
+              const frac = 1 - h / pmp.antigravHeight;
+              total += frac * frac * agStr;
+            }
+          }
+          return total;
+        };
+        if (evalForce(lo) >= gravityScale) {
+          for (let iter = 0; iter < 28; iter++) {
+            const mid = 0.5 * (lo + hi);
+            if (evalForce(mid) > gravityScale) {
+              lo = mid;
+            } else {
+              hi = mid;
+            }
+          }
+          maxHoverClearance = 0.5 * (lo + hi);
         }
       }
     } else {
@@ -3077,7 +3110,7 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
       detonationTimerMax: readFinite(metaOff + 0x1a8, 0),
       fuseTimerMin: readFinite(metaOff + 0x1bc, 0),
       fuseTimerMax: readFinite(metaOff + 0x1c0, 0),
-      airGravityScale: readFinite(metaOff + 0x1e0, 0),
+      airGravityScale: readFinite(metaOff + 0x1cc, 0),
       initialVelocity: readFinite(metaOff + 0x1e4, 0),
       finalVelocity: readFinite(metaOff + 0x1e8, 0),
       homingTurningRate: metaOff + 0x1f0 <= buf.length ? readFinite(metaOff + 0x1ec, 0) : 0,

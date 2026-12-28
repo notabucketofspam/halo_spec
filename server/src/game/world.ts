@@ -365,6 +365,13 @@ export interface VehicleWorldState {
   forward: Vec3;
   up: Vec3;
   angularVelocity: Vec3;
+  prevPosition?: Vec3;
+  prevVelocity?: Vec3;
+  prevForward?: Vec3;
+  prevUp?: Vec3;
+  prevAngularVelocity?: Vec3;
+  lastSimulatedUpdateId?: number;
+  prevSimulatedUpdateId?: number;
   throttle: number;
   slide: number;
   steer: number;
@@ -1198,6 +1205,11 @@ export class WorldState {
       forward: { x: Math.fround(cosP * cosY), y: Math.fround(cosP * sinY), z: Math.fround(sinP) },
       up: { x: 0, y: 0, z: 1 },
       angularVelocity: { x: 0, y: 0, z: 0 },
+      prevPosition: { x: spawn.position.x, y: spawn.position.y, z: spawnZ },
+      prevVelocity: { x: 0, y: 0, z: 0 },
+      prevForward: { x: Math.fround(cosP * cosY), y: Math.fround(cosP * sinY), z: Math.fround(sinP) },
+      prevUp: { x: 0, y: 0, z: 1 },
+      prevAngularVelocity: { x: 0, y: 0, z: 0 },
       throttle: 0,
       slide: 0,
       steer: 0,
@@ -3604,6 +3616,24 @@ export class WorldState {
       }
 
       proj.ageTicks += 1;
+      if (isGrenade && proj.fuseTicks < 0 && proj.def.detonationTimerMax > 0) {
+        const maxAirTicks = Math.max(1, Math.round(proj.def.detonationTimerMax * 30));
+        if (proj.ageTicks >= maxAirTicks) {
+          proj.dead = true;
+          this.applySplashDamage(proj.position, proj);
+          this.pendingEvents.push({
+            type: "projectile_detonated",
+            projectileId: proj.id,
+            position: { x: proj.position.x, y: proj.position.y, z: proj.position.z },
+            grenadeType: isPlasma ? "plasma" : "frag",
+            usesObjectIndex: Boolean(proj.usesObjectIndex),
+          });
+          if (proj.usesObjectIndex) {
+            this.freeObjectIndex(proj.id);
+          }
+          continue;
+        }
+      }
       if (!isGrenade && proj.ageTicks >= MAX_PROJECTILE_AGE_TICKS) {
         proj.dead = true;
       }
@@ -4217,15 +4247,31 @@ export class WorldState {
       return null;
     }
     p.localSeq = (p.localSeq + 1) & 0x1f;
+    // Match 0x23's N - 1 temporal alignment: when stepVehicles() has already advanced
+    // `veh` to tick N (`p.updateId`), emit the snapshotted tick N - 1 (`p.prevUpdateId`)
+    // pose & velocity so haloce.exe does not double-step the vehicle by +1 tick on 2 Hz 0x24.
+    const usePrevSnapshot =
+      veh.prevPosition !== undefined &&
+      veh.prevVelocity !== undefined &&
+      veh.prevAngularVelocity !== undefined &&
+      veh.prevForward !== undefined &&
+      veh.prevUp !== undefined &&
+      veh.lastSimulatedUpdateId === p.updateId &&
+      veh.prevSimulatedUpdateId === p.prevUpdateId;
+    const pos = usePrevSnapshot ? veh.prevPosition! : veh.position;
+    const vel = usePrevSnapshot ? veh.prevVelocity! : veh.velocity;
+    const angVel = usePrevSnapshot ? veh.prevAngularVelocity! : veh.angularVelocity;
+    const fwd = usePrevSnapshot ? veh.prevForward! : veh.forward;
+    const up = usePrevSnapshot ? veh.prevUp! : veh.up;
     return {
       localSeq: p.localSeq,
       updateId: p.prevUpdateId,
       objectIndex: veh.objectIndex,
-      position: { x: veh.position.x, y: veh.position.y, z: veh.position.z },
-      velocity: { x: veh.velocity.x, y: veh.velocity.y, z: veh.velocity.z },
-      angularVelocity: { x: veh.angularVelocity.x, y: veh.angularVelocity.y, z: veh.angularVelocity.z },
-      forward: { x: veh.forward.x, y: veh.forward.y, z: veh.forward.z },
-      up: { x: veh.up.x, y: veh.up.y, z: veh.up.z },
+      position: { x: pos.x, y: pos.y, z: pos.z },
+      velocity: { x: vel.x, y: vel.y, z: vel.z },
+      angularVelocity: { x: angVel.x, y: angVel.y, z: angVel.z },
+      forward: { x: fwd.x, y: fwd.y, z: fwd.z },
+      up: { x: up.x, y: up.y, z: up.z },
     };
   }
 
@@ -4420,6 +4466,17 @@ export class WorldState {
     if (!bestVeh || bestSeat < 0) return false;
 
     bestVeh.occupants[bestSeat] = p.playerIndex;
+    bestVeh.prevPosition = { x: bestVeh.position.x, y: bestVeh.position.y, z: bestVeh.position.z };
+    bestVeh.prevVelocity = { x: bestVeh.velocity.x, y: bestVeh.velocity.y, z: bestVeh.velocity.z };
+    bestVeh.prevAngularVelocity = {
+      x: bestVeh.angularVelocity.x,
+      y: bestVeh.angularVelocity.y,
+      z: bestVeh.angularVelocity.z,
+    };
+    bestVeh.prevForward = { x: bestVeh.forward.x, y: bestVeh.forward.y, z: bestVeh.forward.z };
+    bestVeh.prevUp = { x: bestVeh.up.x, y: bestVeh.up.y, z: bestVeh.up.z };
+    bestVeh.lastSimulatedUpdateId = p.updateId;
+    bestVeh.prevSimulatedUpdateId = p.prevUpdateId;
     p.vehicleId = bestVeh.id;
     p.seatIndex = bestSeat;
     p.position = { x: bestVeh.position.x, y: bestVeh.position.y, z: bestVeh.position.z };
@@ -4453,6 +4510,21 @@ export class WorldState {
       const driver = this.getVehicleDriver(v) ?? undefined;
       const driverId = driver ? driver.playerIndex : null;
       const flipping = (v.flags & VEHICLE_FLAG_FLIPPING) !== 0;
+
+      // Snapshot previous-tick vehicle state for 0x24 N - 1 temporal alignment
+      v.prevPosition = { x: v.position.x, y: v.position.y, z: v.position.z };
+      v.prevVelocity = { x: v.velocity.x, y: v.velocity.y, z: v.velocity.z };
+      v.prevAngularVelocity = {
+        x: v.angularVelocity.x,
+        y: v.angularVelocity.y,
+        z: v.angularVelocity.z,
+      };
+      v.prevForward = { x: v.forward.x, y: v.forward.y, z: v.forward.z };
+      v.prevUp = { x: v.up.x, y: v.up.y, z: v.up.z };
+      if (driver) {
+        v.prevSimulatedUpdateId = v.lastSimulatedUpdateId;
+        v.lastSimulatedUpdateId = driver.updateId;
+      }
 
       // Resting unoccupied ground vehicles stay asleep until disturbed, flipped, or driven.
       if (
@@ -4629,16 +4701,8 @@ export class WorldState {
       if (def.type === VEHICLE_TYPE_GHOST) {
         // Antigravity hover spring-damper & alien_scout yaw/strafe (haloce.exe:0x00576bc0 / 0x0050b5d0)
         const comZ = Number.isFinite(phys?.centerOfMass?.z) ? phys!.centerOfMass!.z : 0;
-        let agHeight = 0.75;
-        let agStrength = 1.5;
-        let agDamp = 0.02;
-        let nHover = 3;
-        let hoverBaseZ = comZ;
+        const hoverPoints: Array<{ baseZ: number; agH: number; agStr: number; agDamp: number }> = [];
         if (phys && phys.poweredMassPoints.length > 0) {
-          const hoverPairs: Array<{
-            mp: (typeof phys.massPoints)[number];
-            pmp: (typeof phys.poweredMassPoints)[number];
-          }> = [];
           for (const mp of phys.massPoints) {
             const pmpIdx = mp.poweredMassPointIndex;
             if (pmpIdx < 0 || pmpIdx >= phys.poweredMassPoints.length) continue;
@@ -4646,43 +4710,35 @@ export class WorldState {
             if ((pmp.flags & 0x40) === 0 || !Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) {
               continue;
             }
-            hoverPairs.push({ mp, pmp });
+            const agStr =
+              Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
+                ? pmp.antigravStrength
+                : 0;
+            const agDamp = Number.isFinite(pmp.antigravDampFrac) ? pmp.antigravDampFrac : 0.02;
+            hoverPoints.push({
+              baseZ: mp.radius - mp.position.z + comZ,
+              agH: pmp.antigravHeight,
+              agStr,
+              agDamp,
+            });
           }
-          if (hoverPairs.length > 0) {
-            nHover = hoverPairs.length;
-            let bestClr = -Infinity;
-            for (const { mp, pmp } of hoverPairs) {
-              const baseZ = mp.radius - mp.position.z + comZ;
-              if (baseZ > bestClr) {
-                bestClr = baseZ;
-                hoverBaseZ = baseZ;
-                agHeight = pmp.antigravHeight;
-                agStrength =
-                  Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
-                    ? pmp.antigravStrength
-                    : 0;
-                agDamp = Number.isFinite(pmp.antigravDampFrac) ? pmp.antigravDampFrac : 0.02;
+          if (hoverPoints.length === 0) {
+            for (const pmp of phys.poweredMassPoints) {
+              if ((pmp.flags & 0x40) === 0 || !Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) {
+                continue;
               }
-            }
-          } else {
-            const antigravPmps = phys.poweredMassPoints.filter(
-              (pmp) =>
-                (pmp.flags & 0x40) !== 0 &&
-                Number.isFinite(pmp.antigravHeight) &&
-                pmp.antigravHeight > 0,
-            );
-            if (antigravPmps.length > 0) {
-              nHover = antigravPmps.length;
-              hoverBaseZ = comZ;
-              agHeight = antigravPmps[0].antigravHeight;
-              agStrength =
-                Number.isFinite(antigravPmps[0].antigravStrength) && antigravPmps[0].antigravStrength > 0
-                  ? antigravPmps[0].antigravStrength
+              const agStr =
+                Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
+                  ? pmp.antigravStrength
                   : 0;
-              agDamp = Number.isFinite(antigravPmps[0].antigravDampFrac)
-                ? antigravPmps[0].antigravDampFrac
-                : 0.02;
+              const agDamp = Number.isFinite(pmp.antigravDampFrac) ? pmp.antigravDampFrac : 0.02;
+              hoverPoints.push({ baseZ: comZ, agH: pmp.antigravHeight, agStr, agDamp });
             }
+          }
+        }
+        if (hoverPoints.length === 0) {
+          for (let i = 0; i < 3; i++) {
+            hoverPoints.push({ baseZ: comZ, agH: 0.75, agStr: 1.5, agDamp: 0.02 });
           }
         }
 
@@ -4718,17 +4774,24 @@ export class WorldState {
         }
 
         const heightAboveFloor = v.position.z - floorZ;
-        const h = heightAboveFloor - hoverBaseZ;
-        if (h < agHeight && agHeight > 0 && agStrength > 0) {
-          const clampedH = Math.max(0, h);
-          const springFrac = 1 - clampedH / agHeight;
-          const antigravAccel =
-            (springFrac * springFrac * GRAVITY_PER_TICK_SQ - v.velocity.z * Math.max(agDamp, 0.02)) *
-            agStrength *
-            nHover;
-          v.velocity.z = Math.fround(v.velocity.z + antigravAccel - GRAVITY_PER_TICK_SQ * gravityScale);
+        let totalAntigravAccel = 0;
+        for (const hp of hoverPoints) {
+          if (hp.agH <= 0 || hp.agStr <= 0) continue;
+          const h = heightAboveFloor - hp.baseZ;
+          if (h < hp.agH) {
+            const clampedH = Math.max(0, h);
+            const springFrac = 1 - clampedH / hp.agH;
+            totalAntigravAccel +=
+              (springFrac * springFrac * GRAVITY_PER_TICK_SQ -
+                v.velocity.z * Math.max(hp.agDamp, 0.02)) *
+              hp.agStr;
+          }
+        }
+        const netZAccel = totalAntigravAccel - GRAVITY_PER_TICK_SQ * gravityScale;
+        if (Math.abs(netZAccel) < 1e-6 && Math.abs(v.velocity.z) < 1e-5) {
+          v.velocity.z = 0;
         } else {
-          v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
+          v.velocity.z = Math.fround(v.velocity.z + netZAccel);
         }
       } else if (def.type === VEHICLE_TYPE_BANSHEE) {
         // Pitch-driven 3D flight thrust + altitude soft-clamp (haloce.exe:0x005775d0 / 0x005745f0)
@@ -4742,6 +4805,11 @@ export class WorldState {
             x: Math.fround(cosP * cy),
             y: Math.fround(cosP * sy),
             z: Math.fround(sinP),
+          };
+          v.up = {
+            x: Math.fround(-sinP * cy),
+            y: Math.fround(-sinP * sy),
+            z: Math.fround(cosP),
           };
           if (Math.abs(v.throttle) > 1e-4) {
             v.velocity.x = Math.fround(v.forward.x * v.throttle);
