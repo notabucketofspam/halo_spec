@@ -131,6 +131,23 @@ export function buildInitialSnapshotPlan(
       unicastPackets.push(...buildPlayerWeaponCreatePackets(existing));
     }
   }
+  for (const veh of world.getAllVehicles()) {
+    for (const w of veh.weapons) {
+      unicastPackets.push({
+        msgId: 0x20,
+        payload: encodeWeaponCreate20({
+          definitionIndex: w.definitionIndex,
+          objectIndex: w.objectIndex,
+          playerIndex: 0,
+          parentObjectIndex: veh.objectIndex,
+          position: veh.position,
+          velocity: veh.velocity,
+          roundsLoaded: w.roundsLoaded,
+          roundsReserve: w.roundsReserve,
+        }),
+      });
+    }
+  }
 
   // 3. Pass 2 (`object_type_mask = 0x2b`): `0x1d` bipeds, `0x1c` vehicles, `0x1f` equipment, `0x1e` projectiles
   if (snapshotSteps >= 5) {
@@ -157,6 +174,7 @@ export function buildInitialSnapshotPlan(
         objectIndex: veh.objectIndex,
         playerIndex: 0,
         parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+        weaponObjectIndices: veh.weaponObjectIndices,
         forward: veh.forward,
         up: veh.up,
         angularVelocity: veh.angularVelocity,

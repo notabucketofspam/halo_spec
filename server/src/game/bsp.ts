@@ -698,6 +698,7 @@ export interface VehicleSeatDef {
   label: string; // +0x04 char[32]
   marker?: string; // +0x24 char[32] seat exit marker name (FUN_004e0810)
   exitOffset?: Vec3; // Optional local-space exit offset resolved from marker
+  entryOffset?: Vec3; // Optional local-space entry offset resolved from mod2 marker
 }
 
 export interface PoweredMassPointDef {
@@ -872,6 +873,7 @@ export interface VehicleDef {
   flipMin: number; // +0x340 float32
   flipMax: number; // +0x344 float32
   seats: VehicleSeatDef[]; // +0x2e4 reflexive, stride 0x11c
+  weaponDatums?: number[]; // +0x2d8 unit weapons reflexive, stride 0x24, tag datum at +0x0c
   physicsDatum: number; // obje+0x8c uint32
   physics?: PhysicsDef;
   groundClearance?: number; // computed vertical ground clearance from phys tag
@@ -2716,6 +2718,23 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
         if (metaOff < 0 || metaOff + 0x348 > buf.length) continue;
         const name = readTagName(tagPtrToOff(buf.readUInt32LE(tagEntry + 0x10)));
 
+        const weaponDatums: number[] = [];
+        const weapCount = buf.readUInt32LE(metaOff + 0x2d8);
+        const weapPtr = buf.readUInt32LE(metaOff + 0x2dc);
+        if (weapCount > 0 && weapPtr !== 0 && weapCount <= 16) {
+          const weapOff = tagPtrToOff(weapPtr);
+          if (weapOff >= 0) {
+            for (let w = 0; w < weapCount && weaponDatums.length < 4; w++) {
+              const wo = weapOff + w * 0x24;
+              if (wo + 0x10 > buf.length) break;
+              const wDatum = buf.readUInt32LE(wo + 0x0c);
+              if (wDatum !== 0 && wDatum !== 0xffffffff) {
+                weaponDatums.push(wDatum);
+              }
+            }
+          }
+        }
+
         const seats: VehicleSeatDef[] = [];
         const seatCount = buf.readUInt32LE(metaOff + 0x2e4);
         const seatPtr = buf.readUInt32LE(metaOff + 0x2e8);
@@ -2740,6 +2759,94 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
         const physics = parsePhysTag(physicsDatum);
         const vehicleType = buf.readInt16LE(metaOff + 0x2f4);
 
+        // Resolve seat entry marker offsets from `mod2` (`gbxmodel`, obje+0x34) when available.
+        const mod2Datum = buf.readUInt32LE(metaOff + 0x34);
+        if (mod2Datum !== 0 && mod2Datum !== 0xffffffff && seats.length > 0) {
+          const mod2Idx = mod2Datum & 0xffff;
+          if (mod2Idx < tagCount) {
+            const mod2Entry = indexOffset + 0x28 + mod2Idx * 0x20;
+            if (mod2Entry + 0x18 <= buf.length) {
+              const mod2MetaOff = tagPtrToOff(buf.readUInt32LE(mod2Entry + 0x14));
+              if (mod2MetaOff >= 0 && mod2MetaOff + 0xc0 <= buf.length) {
+                // Parse node default translations for non-root marker instances.
+                const nodePos: Vec3[] = [];
+                const nodeCount = buf.readUInt32LE(mod2MetaOff + 0xb8);
+                const nodePtr = buf.readUInt32LE(mod2MetaOff + 0xbc);
+                if (nodeCount > 0 && nodePtr !== 0 && nodeCount <= 256) {
+                  const nodeBase = tagPtrToOff(nodePtr);
+                  if (nodeBase >= 0) {
+                    const parents: number[] = [];
+                    const localPos: Vec3[] = [];
+                    for (let n = 0; n < nodeCount; n++) {
+                      const no = nodeBase + n * 0x9c;
+                      if (no + 0x34 > buf.length) break;
+                      parents.push(buf.readInt16LE(no + 0x22));
+                      localPos.push({
+                        x: readFinite(no + 0x28),
+                        y: readFinite(no + 0x2c),
+                        z: readFinite(no + 0x30),
+                      });
+                    }
+                    for (let n = 0; n < localPos.length; n++) {
+                      let x = localPos[n].x;
+                      let y = localPos[n].y;
+                      let z = localPos[n].z;
+                      let pIdx = parents[n];
+                      let guard = 0;
+                      while (pIdx >= 0 && pIdx < localPos.length && guard < 64) {
+                        x += localPos[pIdx].x;
+                        y += localPos[pIdx].y;
+                        z += localPos[pIdx].z;
+                        pIdx = parents[pIdx];
+                        guard++;
+                      }
+                      nodePos.push({ x, y, z });
+                    }
+                  }
+                }
+
+                const markerMap = new Map<string, Vec3>();
+                const mkrCount = buf.readUInt32LE(mod2MetaOff + 0xac);
+                const mkrPtr = buf.readUInt32LE(mod2MetaOff + 0xb0);
+                if (mkrCount > 0 && mkrPtr !== 0 && mkrCount <= 256) {
+                  const mkrBase = tagPtrToOff(mkrPtr);
+                  if (mkrBase >= 0) {
+                    const comX = physics?.centerOfMass?.x ?? 0;
+                    const comY = physics?.centerOfMass?.y ?? 0;
+                    const comZ = physics?.centerOfMass?.z ?? 0;
+                    for (let m = 0; m < mkrCount; m++) {
+                      const mo = mkrBase + m * 0x40;
+                      if (mo + 0x3c > buf.length) break;
+                      const mName = readFixedCString(mo + 0x00, 32).toLowerCase();
+                      const instCount = buf.readUInt32LE(mo + 0x34);
+                      const instPtr = buf.readUInt32LE(mo + 0x38);
+                      if (!mName || instCount === 0 || instPtr === 0) continue;
+                      const instOff = tagPtrToOff(instPtr);
+                      if (instOff < 0 || instOff + 0x10 > buf.length) continue;
+                      const nodeIdx = buf.readUInt8(instOff + 0x02);
+                      const nOff = nodeIdx < nodePos.length ? nodePos[nodeIdx] : { x: 0, y: 0, z: 0 };
+                      markerMap.set(mName, {
+                        x: Math.fround(readFinite(instOff + 0x04) + nOff.x - comX),
+                        y: Math.fround(readFinite(instOff + 0x08) + nOff.y - comY),
+                        z: Math.fround(readFinite(instOff + 0x0c) + nOff.z - comZ),
+                      });
+                    }
+                  }
+                }
+
+                for (const seat of seats) {
+                  if (!seat.marker) continue;
+                  const key = seat.marker.toLowerCase();
+                  const enterPos = markerMap.get(`${key} enter`) ?? markerMap.get(key);
+                  if (enterPos) {
+                    seat.entryOffset = enterPos;
+                  }
+                }
+              }
+            }
+          }
+        }
+
         palette.push({
           datum: vehiDatum,
           tagIndex,
@@ -2761,6 +2868,7 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
           flipMin: readFinite(metaOff + 0x340, -1.0),
           flipMax: readFinite(metaOff + 0x344, 1.0),
           seats,
+          weaponDatums,
           physicsDatum,
           physics,
           groundClearance:

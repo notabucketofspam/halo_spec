@@ -11,6 +11,7 @@ import {
   CONTROL_FLAG_MELEE,
   CONTROL_FLAG_PRIMARY_TRIGGER,
   CONTROL_FLAG_RELOAD,
+  CONTROL_FLAG_SECONDARY_TRIGGER,
   type DigitalThrottle,
   type Vec3,
 } from "../net/codecs.js";
@@ -108,6 +109,7 @@ export const MAX_PROJECTILE_AGE_TICKS = 150;
 
 export const CONTROL_FLAG_ACTION = 0x0040;
 export const VEHICLE_SEAT_FLAG_DRIVER = 0x04; // haloceded.exe 0x004717b0 / 0x0051ec10 (seat.flags & 0x04)
+export const VEHICLE_SEAT_FLAG_GUNNER = 0x08; // unit seat.flags & 0x08 (controls vehicle built-in weapon)
 export const VEHICLE_FLAG_FLIPPING = 0x0010;
 export const VEHICLE_TYPE_TANK = 0;
 export const VEHICLE_TYPE_JEEP = 1;
@@ -367,6 +369,8 @@ export interface VehicleWorldState {
   flipDir: number; // 1..4
   flipTimer: number; // max 30 ticks
   occupants: Array<number | null>; // seat index -> playerId | null
+  weapons: WeaponRuntimeState[]; // server-owned built-in vehicle weapon entities (0x20 -> 0x1c unit+0x2f8)
+  weaponObjectIndices: [number, number, number, number]; // 1-based 9-bit object indices (0 = NONE)
 }
 
 export type DamageCause =
@@ -407,6 +411,7 @@ export interface ActiveProjectile {
   bounced: boolean;
   stuckToPlayerIndex: number | null;
   stuckToVehicleId?: number | null;
+  sourceVehicleId?: number | null;
   stuckOffset: Vec3;
   usesObjectIndex?: boolean;
   dead?: boolean;
@@ -1135,6 +1140,46 @@ export class WorldState {
         }
       }
     }
+    const weapons: WeaponRuntimeState[] = [];
+    const weaponObjectIndices: [number, number, number, number] = [0, 0, 0, 0];
+    const builtInDatums = def.weaponDatums ?? [];
+    for (let i = 0; i < Math.min(4, builtInDatums.length); i++) {
+      const wDatum = builtInDatums[i];
+      if (!wDatum || wDatum === 0xffffffff) continue;
+      const wObjIdx = this.allocateObjectIndex();
+      const wDef: WeaponDef =
+        this.combatConfig.weaponsByDatum.get(wDatum) ??
+        DEFAULT_COMBAT_CONFIG.weaponsByDatum.get(wDatum) ?? {
+          datum: wDatum,
+          tagIndex: wDatum & 0xffff,
+          name: `vehicle_weapon_${i}`,
+          magInitial: 0,
+          magMax: 0,
+          magSize: 0,
+          chamberTimeSec: 0,
+          rpsMin: 5.0,
+          rpsMax: 5.0,
+          projectilesPerShot: 1,
+          minErr: 0,
+          err: 0,
+          projectileDatum: 0xffffffff,
+          meleeDamageDatum: 0xffffffff,
+          isBattery: true,
+        };
+      weapons.push({
+        objectIndex: wObjIdx,
+        definitionIndex: wDatum,
+        def: wDef,
+        roundsLoaded: wDef.magSize,
+        roundsReserve: wDef.magInitial,
+        heat: 0,
+        age: 1.0,
+        reloadTimer: 0,
+        fireCooldown: 0,
+      });
+      weaponObjectIndices[weapons.length - 1] = wObjIdx;
+    }
+
     const v: VehicleWorldState = {
       id,
       objectIndex,
@@ -1155,6 +1200,8 @@ export class WorldState {
       flipDir: 0,
       flipTimer: 0,
       occupants: new Array<number | null>(seatCount).fill(null),
+      weapons,
+      weaponObjectIndices,
     };
     this.vehicles.set(id, v);
     return v;
@@ -1466,6 +1513,7 @@ export class WorldState {
         p.vy = veh.velocity.y;
         p.vz = veh.velocity.z;
         p.airborne = false;
+        this.stepSeatedVehicleCombat(p, veh);
         p.prevControlFlags = p.controlFlags;
         p.inputTickCounter += 1;
         p.remoteSeq = (p.remoteSeq + 1) & 0x07;
@@ -2433,6 +2481,120 @@ export class WorldState {
     }
   }
 
+  private seatControlsVehicleWeapon(veh: VehicleWorldState, seatIndex: number): boolean {
+    const seat = veh.def.seats[seatIndex];
+    if (!seat) return false;
+    if ((seat.flags & VEHICLE_SEAT_FLAG_GUNNER) !== 0) return true;
+    if (seat.flags === 0 && seat.label.toLowerCase().includes("gunner")) return true;
+    return false;
+  }
+
+  private stepSeatedVehicleCombat(p: PlayerWorldState, veh: VehicleWorldState): void {
+    if (veh.weapons.length === 0) return;
+    if (!this.seatControlsVehicleWeapon(veh, p.seatIndex)) return;
+
+    for (const vw of veh.weapons) {
+      if (vw.fireCooldown > 0) vw.fireCooldown -= 1;
+      if (vw.heat > 0) vw.heat = Math.max(0, vw.heat - 0.02);
+    }
+
+    const primaryHeld = (p.controlFlags & CONTROL_FLAG_PRIMARY_TRIGGER) !== 0;
+    const secondaryHeld = (p.controlFlags & CONTROL_FLAG_SECONDARY_TRIGGER) !== 0;
+    if (!primaryHeld && !secondaryHeld) return;
+
+    const primaryWeapon = veh.weapons[0];
+    let fired = false;
+
+    if (primaryHeld && primaryWeapon.fireCooldown <= 0) {
+      fired = this.fireVehicleWeapon(p, veh, primaryWeapon, 0);
+    } else if (secondaryHeld) {
+      if ((primaryWeapon.def.triggers?.length ?? 0) > 1 && primaryWeapon.fireCooldown <= 0) {
+        fired = this.fireVehicleWeapon(p, veh, primaryWeapon, 1);
+      } else if (veh.weapons.length > 1 && veh.weapons[1].fireCooldown <= 0) {
+        fired = this.fireVehicleWeapon(p, veh, veh.weapons[1], 0);
+      } else if (primaryWeapon.fireCooldown <= 0) {
+        fired = this.fireVehicleWeapon(p, veh, primaryWeapon, 0);
+      }
+    }
+
+    if (fired && p.camoTimer > 0) {
+      const dmg = primaryWeapon.def.projectile?.damageEffect?.activeCamoDamage ?? 0.25;
+      p.camoLevel = Math.fround(Math.max(0.0, p.camoLevel - (dmg > 0 ? dmg : 1.0)));
+      p.camoVisibility = Math.fround(Math.max(0.05, 1.0 - p.camoLevel));
+    }
+  }
+
+  private fireVehicleWeapon(
+    p: PlayerWorldState,
+    veh: VehicleWorldState,
+    w: WeaponRuntimeState,
+    triggerIndex = 0,
+  ): boolean {
+    const def = w.def;
+    const trg =
+      triggerIndex > 0 && def.triggers && def.triggers[triggerIndex]
+        ? def.triggers[triggerIndex]
+        : null;
+    const projDatum = trg ? trg.projectileDatum : def.projectileDatum;
+    const projDef =
+      (trg ? trg.projectile : def.projectile) ??
+      this.combatConfig.projectilesByDatum.get(projDatum) ??
+      DEFAULT_COMBAT_CONFIG.projectilesByDatum.get(projDatum);
+    if (!projDef) return false;
+
+    const rpsMin = trg ? trg.rpsMin : def.rpsMin;
+    const rpsMax = trg ? trg.rpsMax : def.rpsMax;
+    const rps = rpsMax > 0 ? rpsMax : rpsMin > 0 ? rpsMin : 1.0;
+    w.fireCooldown = Math.max(1, Math.round(30 / rps));
+
+    const count = Math.max(1, trg ? trg.projectilesPerShot : def.projectilesPerShot);
+    const err = Math.max(
+      0,
+      trg ? (trg.err > 0 ? trg.err : trg.minErr) : def.err > 0 ? def.err : def.minErr,
+    );
+    const speed = projDef.initialVelocity > 0 ? projDef.initialVelocity : Math.fround(10.0);
+
+    const baseCosP = Math.cos(p.pitch);
+    const aimX = Math.cos(p.yaw) * baseCosP;
+    const aimY = Math.sin(p.yaw) * baseCosP;
+    const aimZ = Math.sin(p.pitch);
+    const muzzle: Vec3 = {
+      x: Math.fround(veh.position.x + veh.up.x * 0.7 + aimX * 1.2),
+      y: Math.fround(veh.position.y + veh.up.y * 0.7 + aimY * 1.2),
+      z: Math.fround(veh.position.z + veh.up.z * 0.7 + aimZ * 1.2),
+    };
+
+    for (let i = 0; i < count; i++) {
+      const yawJitter = count > 1 ? ((i / (count - 1)) * 2 - 1) * err * 0.5 : 0;
+      const pitchJitter = count > 1 ? ((i % 3) - 1) * err * 0.3 : 0;
+      const yaw = p.yaw + yawJitter;
+      const pitch = p.pitch + pitchJitter;
+      const cosP = Math.cos(pitch);
+      const dirX = Math.cos(yaw) * cosP;
+      const dirY = Math.sin(yaw) * cosP;
+      const dirZ = Math.sin(pitch);
+
+      this.activeProjectiles.push({
+        id: this.nextProjectileId++,
+        ownerIndex: p.playerIndex,
+        sourceVehicleId: veh.id,
+        def: projDef,
+        position: { x: muzzle.x, y: muzzle.y, z: muzzle.z },
+        velocity: {
+          x: Math.fround(dirX * speed),
+          y: Math.fround(dirY * speed),
+          z: Math.fround(dirZ * speed),
+        },
+        ageTicks: 0,
+        fuseTicks: -1,
+        bounced: false,
+        stuckToPlayerIndex: null,
+        stuckOffset: { x: 0, y: 0, z: 0 },
+      });
+    }
+    return true;
+  }
+
   private fireWeapon(p: PlayerWorldState, w: WeaponRuntimeState, triggerIndex = 0): void {
     const def = w.def;
     const trg =
@@ -3173,6 +3335,7 @@ export class WorldState {
       for (const victim of this.players.values()) {
         if (victim.dead) continue;
         if (victim.playerIndex === proj.ownerIndex && proj.ageTicks < selfGraceTicks) continue;
+        if (proj.sourceVehicleId != null && victim.vehicleId === proj.sourceVehicleId) continue;
         const hit = this.rayCapsuleHit(prevPos, nextPos, victim);
         if (hit && (!bestUnitHit || hit.t < bestUnitHit.t)) {
           bestUnitHit = { victim, t: hit.t, point: hit.point, isHead: hit.isHead };
@@ -3185,6 +3348,7 @@ export class WorldState {
         point: Vec3;
       } | null = null;
       for (const veh of this.vehicles.values()) {
+        if (proj.sourceVehicleId != null && veh.id === proj.sourceVehicleId) continue;
         const r = veh.def.type === VEHICLE_TYPE_TANK ? 1.8 : 1.1;
         const dx = nextPos.x - prevPos.x;
         const dy = nextPos.y - prevPos.y;
@@ -4037,6 +4201,63 @@ export class WorldState {
   }
 
   /**
+   * Computes a vehicle seat's world-space entry point from parsed `mod2` marker offsets
+   * (or standard Halo CE seat geometry fallback when synthetic `VehicleDef`s lack markers),
+   * transformed by the vehicle's orthonormal local frame (`forward` = +X, `left` = +Y, `up` = +Z).
+   */
+  getVehicleSeatEntryPosition(veh: VehicleWorldState, seatIndex: number): Vec3 {
+    const seat = veh.def.seats[seatIndex];
+    let local: Vec3 = { x: 0, y: 0, z: 0 };
+    if (seat?.entryOffset) {
+      local = seat.entryOffset;
+    } else if (seat) {
+      const key = `${seat.label} ${seat.marker ?? ""}`.toLowerCase();
+      if (key.includes("gunner")) {
+        local = { x: -1.186, y: 0.0, z: -0.42 };
+      } else if (key.includes("passenger lf") || key.includes("scorpionlf")) {
+        local = { x: 0.4, y: 1.2, z: -0.35 };
+      } else if (key.includes("passenger rf") || key.includes("scorpionrf")) {
+        local = { x: 0.4, y: -1.2, z: -0.35 };
+      } else if (key.includes("passenger lb") || key.includes("scorpionlb")) {
+        local = { x: -0.8, y: 1.0, z: -0.35 };
+      } else if (key.includes("passenger rb") || key.includes("scorpionrb")) {
+        local = { x: -0.8, y: -1.0, z: -0.35 };
+      } else if (key.includes("passenger")) {
+        local = { x: -0.025, y: -0.6, z: -0.42 };
+      } else if (key.includes("driver")) {
+        local = { x: -0.025, y: 0.6, z: -0.42 };
+      }
+    }
+
+    // Orthonormal vehicle basis: forward (+X), left = normalize(up x forward) (+Y), up (+Z).
+    const fx = veh.forward.x;
+    const fy = veh.forward.y;
+    const fz = veh.forward.z;
+    const ux = veh.up.x;
+    const uy = veh.up.y;
+    const uz = veh.up.z;
+    let lx = uy * fz - uz * fy;
+    let ly = uz * fx - ux * fz;
+    let lz = ux * fy - uy * fx;
+    const lLen = Math.hypot(lx, ly, lz);
+    if (lLen > 1e-6) {
+      lx /= lLen;
+      ly /= lLen;
+      lz /= lLen;
+    } else {
+      lx = -fy;
+      ly = fx;
+      lz = 0;
+    }
+
+    return {
+      x: Math.fround(veh.position.x + fx * local.x + lx * local.y + ux * local.z),
+      y: Math.fround(veh.position.y + fy * local.x + ly * local.y + uy * local.z),
+      z: Math.fround(veh.position.z + fz * local.x + lz * local.y + uz * local.z),
+    };
+  }
+
+  /**
    * Handles action key (`0x0d` `control_flags & 0x0040`, rising edge) for
    * vehicle seat entry/exit and flipping.
    */
@@ -4108,54 +4329,82 @@ export class WorldState {
       return true;
     }
 
-    let nearest: VehicleWorldState | null = null;
-    let nearestDist = VEHICLE_INTERACT_RADIUS;
+    // Check overturned unoccupied vehicle flip first.
+    let nearestFlip: VehicleWorldState | null = null;
+    let nearestFlipDist = VEHICLE_INTERACT_RADIUS;
     for (const veh of this.vehicles.values()) {
-      const dx = veh.position.x - p.position.x;
-      const dy = veh.position.y - p.position.y;
-      const dz = veh.position.z - p.position.z;
-      const dist = Math.hypot(dx, dy, dz);
-      if (dist <= nearestDist) {
-        nearestDist = dist;
-        nearest = veh;
+      const unoccupied = veh.occupants.every((occ) => occ === null);
+      if (veh.up.z < 0.5 && unoccupied) {
+        const dist = Math.hypot(
+          veh.position.x - p.position.x,
+          veh.position.y - p.position.y,
+          veh.position.z - p.position.z,
+        );
+        if (dist <= nearestFlipDist) {
+          nearestFlipDist = dist;
+          nearestFlip = veh;
+        }
       }
     }
-    if (!nearest) return false;
-
-    const unoccupied = nearest.occupants.every((occ) => occ === null);
-    if (nearest.up.z < 0.5 && unoccupied) {
-      nearest.flags |= VEHICLE_FLAG_FLIPPING;
-      nearest.flipTimer = 0;
-      nearest.flipDir = 1;
+    if (nearestFlip) {
+      nearestFlip.flags |= VEHICLE_FLAG_FLIPPING;
+      nearestFlip.flipTimer = 0;
+      nearestFlip.flipDir = 1;
       this.pendingEvents.push({
         type: "vehicle_flipped",
         playerIndex: p.playerIndex,
         playerObjectIndex: p.objectIndex,
-        vehicleId: nearest.id,
-        vehicleObjectIndex: nearest.objectIndex,
-        flipDir: nearest.flipDir,
+        vehicleId: nearestFlip.id,
+        vehicleObjectIndex: nearestFlip.objectIndex,
+        flipDir: nearestFlip.flipDir,
       });
       return true;
     }
 
-    const freeSeat = nearest.occupants.findIndex((occ) => occ === null);
-    if (freeSeat < 0) return false;
+    // Select the nearest unoccupied enterable seat across all vehicles within interaction range.
+    let bestVeh: VehicleWorldState | null = null;
+    let bestSeat = -1;
+    let bestSeatDist = Infinity;
+    for (const veh of this.vehicles.values()) {
+      const vehDist = Math.hypot(
+        veh.position.x - p.position.x,
+        veh.position.y - p.position.y,
+        veh.position.z - p.position.z,
+      );
+      for (let s = 0; s < veh.occupants.length; s++) {
+        if (veh.occupants[s] !== null) continue;
+        const entryPos = this.getVehicleSeatEntryPosition(veh, s);
+        const seatDist = Math.hypot(
+          entryPos.x - p.position.x,
+          entryPos.y - p.position.y,
+          entryPos.z - p.position.z,
+        );
+        if (seatDist <= VEHICLE_INTERACT_RADIUS || vehDist <= VEHICLE_INTERACT_RADIUS) {
+          if (seatDist < bestSeatDist) {
+            bestSeatDist = seatDist;
+            bestVeh = veh;
+            bestSeat = s;
+          }
+        }
+      }
+    }
+    if (!bestVeh || bestSeat < 0) return false;
 
-    nearest.occupants[freeSeat] = p.playerIndex;
-    p.vehicleId = nearest.id;
-    p.seatIndex = freeSeat;
-    p.position = { x: nearest.position.x, y: nearest.position.y, z: nearest.position.z };
-    p.vx = nearest.velocity.x;
-    p.vy = nearest.velocity.y;
-    p.vz = nearest.velocity.z;
+    bestVeh.occupants[bestSeat] = p.playerIndex;
+    p.vehicleId = bestVeh.id;
+    p.seatIndex = bestSeat;
+    p.position = { x: bestVeh.position.x, y: bestVeh.position.y, z: bestVeh.position.z };
+    p.vx = bestVeh.velocity.x;
+    p.vy = bestVeh.velocity.y;
+    p.vz = bestVeh.velocity.z;
     p.airborne = false;
     this.pendingEvents.push({
       type: "vehicle_entered",
       playerIndex: p.playerIndex,
       playerObjectIndex: p.objectIndex,
-      vehicleId: nearest.id,
-      vehicleObjectIndex: nearest.objectIndex,
-      seatIndex: freeSeat,
+      vehicleId: bestVeh.id,
+      vehicleObjectIndex: bestVeh.objectIndex,
+      seatIndex: bestSeat,
     });
     return true;
   }
