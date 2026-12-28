@@ -88,7 +88,8 @@ export const SOFT_LANDING_MAX_DURATION_TICKS = Math.fround(Math.fround(0.6) * 30
 export const HARD_LANDING_MAX_DURATION_TICKS = Math.fround(1.0 * 30.0); // 30.0 ticks; bipd+0x3d8 = 0x3f800000
 export const STANDING_CAMERA_HEIGHT = Math.fround(0.62); // bipd+0x400 = 0x3f1eb852
 export const CROUCHING_CAMERA_HEIGHT = Math.fround(0.35); // bipd+0x404 = 0x3eb33333
-export const GRAVITY_PER_TICK_SQ = Math.fround(0.0035651792); // haloceded.exe _DAT_005ad5bc / haloce.exe DAT_00637be4 (0x3b69a5c8)
+export const GRAVITY_PER_TICK_SQ = Math.fround(0.0035651773); // haloceded.exe _DAT_005ad5bc / haloce.exe DAT_00637be4 (0x3b69a5c8)
+export const THROTTLE_DEADZONE_SQ = Math.fround(0.010000001); // haloce.exe 0x0055c560 (|t| < 0.1)
 export const GROUND_STICK_BIAS = Math.fround(0.0078125); // haloceded.exe DAT_0056b088 (1/128)
 export const TICK_INTERVAL_MS = 33; // ~30 Hz
 export const LOCAL_POS_UPDATE_INTERVAL_TICKS = 15; // 500 ms = 2 Hz (verified in halo_move.pcap)
@@ -104,6 +105,7 @@ export const HEADSHOT_OFFSET_FROM_TOP = Math.fround(0.22);
 export const MAX_PROJECTILE_AGE_TICKS = 150;
 
 export const CONTROL_FLAG_ACTION = 0x0040;
+export const VEHICLE_SEAT_FLAG_DRIVER = 0x04; // haloceded.exe 0x004717b0 / 0x0051ec10 (seat.flags & 0x04)
 export const VEHICLE_FLAG_FLIPPING = 0x0010;
 export const VEHICLE_TYPE_TANK = 0;
 export const VEHICLE_TYPE_JEEP = 1;
@@ -418,6 +420,8 @@ export interface PlayerDamagedEvent {
   damageFlags: number;
   cause: DamageCause;
   damageDefinition?: number;
+  shieldStunned?: boolean;
+  applyShield?: boolean;
 }
 
 export interface PlayerDiedEvent {
@@ -484,6 +488,8 @@ export interface PlayerVitalitySyncEvent {
   bodyVitality: number;
   shieldVitality: number;
   damageFlags: number;
+  shieldStunned?: boolean;
+  applyShield?: boolean;
 }
 
 export interface VehicleEnteredEvent {
@@ -1109,15 +1115,30 @@ export class WorldState {
     const cosY = Math.cos(yaw);
     const sinY = Math.sin(yaw);
     const seatCount = Math.max(1, def.seats.length);
+    let spawnZ = spawn.position.z;
+    if (this.floorSampler) {
+      const floorSample = this.floorSampler.sampleFloor(
+        spawn.position.x,
+        spawn.position.y,
+        spawn.position.z + 1.0,
+        2.0,
+      );
+      if (floorSample) {
+        const restZ = Math.fround(floorSample.z + computeVehicleGroundClearance(def));
+        if (spawnZ < restZ) {
+          spawnZ = restZ;
+        }
+      }
+    }
     const v: VehicleWorldState = {
       id,
       objectIndex,
       def,
-      spawnPosition: { x: spawn.position.x, y: spawn.position.y, z: spawn.position.z },
+      spawnPosition: { x: spawn.position.x, y: spawn.position.y, z: spawnZ },
       spawnForward: { x: Math.fround(cosP * cosY), y: Math.fround(cosP * sinY), z: Math.fround(sinP) },
       spawnUp: { x: 0, y: 0, z: 1 },
       lastOccupiedTick: this.gameTick,
-      position: { x: spawn.position.x, y: spawn.position.y, z: spawn.position.z },
+      position: { x: spawn.position.x, y: spawn.position.y, z: spawnZ },
       velocity: { x: 0, y: 0, z: 0 },
       forward: { x: Math.fround(cosP * cosY), y: Math.fround(cosP * sinY), z: Math.fround(sinP) },
       up: { x: 0, y: 0, z: 1 },
@@ -1453,11 +1474,12 @@ export class WorldState {
 
     // Step 2: Desired velocity, acceleration clamp, airborne gravity BEFORE sweep,
     // and crouch ramp + local614 displacement.
-    // Normalize 4-bit digital_throttle onto the unit circle (matches haloceded FUN_004d7b60).
+    // Normalize 4-bit digital_throttle onto the unit circle with haloce.exe 0x0055c560 deadzone (tx² + ty² < 0.010000001).
     let fwd = (p.digitalThrottle.forward ? 1 : 0) - (p.digitalThrottle.back ? 1 : 0);
     let strafe = (p.digitalThrottle.left ? 1 : 0) - (p.digitalThrottle.right ? 1 : 0);
-    const thrLen = Math.hypot(fwd, strafe);
-    if (thrLen >= 0.0001) {
+    const thrLenSq = fwd * fwd + strafe * strafe;
+    if (thrLenSq >= THROTTLE_DEADZONE_SQ) {
+      const thrLen = Math.sqrt(thrLenSq);
       fwd = Math.fround(fwd / thrLen);
       strafe = Math.fround(strafe / thrLen);
     } else {
@@ -1878,19 +1900,40 @@ export class WorldState {
       return p;
     }
 
-    // Per-tick shield recharge (coll+0x10c delay, coll+0x110 duration)
+    // Per-tick shield stun countdown & recharge (coll+0x10c * 30 stun ticks, 1 / (30 * coll+0x110) rate)
     p.ticksSinceShieldDamage += 1;
     p.ticksSinceBodyDamage += 1;
     if ((this.gameVariant.flags & UNIVERSAL_FLAG_NO_SHIELDS) === 0 && p.shieldVitality < 1.0) {
       if (p.shieldRechargeDelay > 0) {
         p.shieldRechargeDelay -= 1;
-      } else if (cfg.shieldRechargeTimeTicks > 0) {
+        if (p.shieldRechargeDelay === 0) {
+          // Stun expired: emit 0x04 with shield_stunned = 0 (haloce.exe:0x0055e900 / 0x004f0e20)
+          p.lastSyncedShieldVitality = p.shieldVitality;
+          p.lastSyncedBodyVitality = Math.max(0, p.bodyVitality);
+          p.vitalityDirty = false;
+          this.pendingEvents.push({
+            type: "vitality",
+            playerIndex: p.playerIndex,
+            objectIndex: p.objectIndex,
+            bodyVitality: Math.max(0, p.bodyVitality),
+            shieldVitality: p.shieldVitality,
+            damageFlags: p.damageFlags,
+            shieldStunned: false,
+            applyShield: false,
+          });
+        }
+      } else if ((p.damageFlags & 0x14) === 0 && cfg.shieldRechargeTimeTicks > 0) {
         p.shieldVitality = Math.min(
           1.0,
           Math.fround(p.shieldVitality + 1.0 / cfg.shieldRechargeTimeTicks),
         );
         if (p.shieldVitality > 0) {
           p.damageFlags &= ~0x08;
+        }
+        if (p.shieldVitality >= 1.0) {
+          p.damageFlags &= ~0x1000;
+        } else {
+          p.damageFlags |= 0x1000;
         }
         const hitFull = p.shieldVitality >= 1.0 && p.lastSyncedShieldVitality < 1.0;
         const periodicDue =
@@ -1907,6 +1950,8 @@ export class WorldState {
             bodyVitality: Math.max(0, p.bodyVitality),
             shieldVitality: p.shieldVitality,
             damageFlags: p.damageFlags,
+            shieldStunned: false,
+            applyShield: false,
           });
         }
       }
@@ -1921,6 +1966,8 @@ export class WorldState {
         bodyVitality: Math.max(0, p.bodyVitality),
         shieldVitality: p.shieldVitality,
         damageFlags: p.damageFlags,
+        shieldStunned: p.shieldRechargeDelay > 0,
+        applyShield: p.overshieldChargeTicks > 0 || p.shieldVitality > 1.0,
       });
     }
 
@@ -3380,12 +3427,15 @@ export class WorldState {
       // Full body/shield immunity while Overshield is charging (FUN_004dc2c0 / obj+0x106 & 0x10)
       return;
     }
+    let shieldDamaged = false;
     if (options?.instantKill && !ffShieldsOnly) {
+      shieldDamaged = p.shieldVitality > 0;
       p.shieldVitality = 0;
       p.bodyVitality = p.cannotDie ? 0 : -1;
       p.damageFlags |= 0x08;
       overflow = 0;
     } else if (p.shieldVitality > 0 && !options?.bypassesShields) {
+      shieldDamaged = true;
       const shieldNormDmg = effectiveDamage / cfg.maxShieldVitality;
       const depleted = shieldNormDmg >= p.shieldVitality;
       if (depleted) {
@@ -3449,6 +3499,8 @@ export class WorldState {
       damageFlags: p.damageFlags,
       cause,
       damageDefinition: options?.damageDefinition,
+      shieldStunned: p.shieldRechargeDelay > 0,
+      applyShield: shieldDamaged,
     });
     this.onPlayerDamagedCb?.(p, rawDamage, p.shieldVitality, clampedBody, cause);
 
@@ -3794,15 +3846,70 @@ export class WorldState {
   }
 
   /**
+   * Returns true if `seatIndex` on `veh` is a driver seat (`seat.flags & 0x04`,
+   * `haloceded.exe:0x004717b0`/`0x0051ec10`), falling back to `seatIndex === 0`
+   * if seat metadata is absent.
+   */
+  isVehicleDriverSeat(veh: VehicleWorldState, seatIndex: number): boolean {
+    if (seatIndex < 0) return false;
+    const seat = veh.def.seats[seatIndex];
+    if (seat) {
+      return (seat.flags & VEHICLE_SEAT_FLAG_DRIVER) !== 0;
+    }
+    return seatIndex === 0;
+  }
+
+  /**
+   * Returns the active alive driver of `veh` (occupant of a seat with `flags & 0x04`),
+   * or `null` if no driver is seated.
+   */
+  getVehicleDriver(veh: VehicleWorldState): PlayerWorldState | null {
+    for (let i = 0; i < veh.occupants.length; i++) {
+      const occId = veh.occupants[i];
+      if (occId === null || !this.isVehicleDriverSeat(veh, i)) continue;
+      const occ = this.players.get(occId);
+      if (occ && !occ.dead && occ.vehicleId === veh.id && occ.seatIndex === i) {
+        return occ;
+      }
+    }
+    return null;
+  }
+
+  /** Returns true when `veh` has an active driver (`haloceded.exe:0x0051ec10`). */
+  vehicleHasDriver(veh: VehicleWorldState): boolean {
+    return this.getVehicleDriver(veh) !== null;
+  }
+
+  /** Returns true when `p` is seated in a vehicle driver seat (`seat.flags & 0x04`). */
+  isPlayerDrivingVehicle(p: PlayerWorldState): boolean {
+    if (p.vehicleId === null) return false;
+    const veh = this.vehicles.get(p.vehicleId);
+    if (!veh) return false;
+    return this.isVehicleDriverSeat(veh, p.seatIndex);
+  }
+
+  /**
+   * Delta (`hf = 1`) / incremental `0x05` updates are suppressed globally whenever
+   * a vehicle has an active driver (`haloceded.exe:0x00524430`, `0x0051ec10`);
+   * remote clients sync driven vehicles via `0x28`/`0x2a` at 15 ticks.
+   */
+  shouldSuppressDeltaVehicleUpdate05(veh: VehicleWorldState): boolean {
+    return this.vehicleHasDriver(veh);
+  }
+
+  /**
    * Emits a `0x23` local-player position update once every 15 processed `0x0d` ticks
    * (500 ms = 2 Hz), advancing the 5-bit `localSeq` only when a packet is sent and
    * carrying tick `N - 1` state (`prevUpdateId`, `prevPosition`).
+   *
+   * Suppressed ONLY for vehicle drivers (`seat.flags & 0x04`); passengers fall through
+   * to `0x23` carrying the parent vehicle's `position` (`haloceded.exe:0x004d4290`).
    */
   consumeLocalPos23Update(
     playerIndex: number,
   ): { localSeq: number; updateId: number; position: Vec3 } | null {
     const p = this.players.get(playerIndex);
-    if (!p || p.vehicleId !== null) {
+    if (!p || this.isPlayerDrivingVehicle(p)) {
       return null;
     }
     if (
@@ -3812,10 +3919,48 @@ export class WorldState {
       return null;
     }
     p.localSeq = (p.localSeq + 1) & 0x1f;
+    const parentVeh = p.vehicleId !== null ? this.vehicles.get(p.vehicleId) : undefined;
+    const pos = parentVeh ? parentVeh.position : p.prevPosition;
     return {
       localSeq: p.localSeq,
       updateId: p.prevUpdateId,
-      position: { x: p.prevPosition.x, y: p.prevPosition.y, z: p.prevPosition.z },
+      position: { x: pos.x, y: pos.y, z: pos.z },
+    };
+  }
+
+  /**
+   * Builds a driver-only `0x24` local vehicle physics update sharing the 5-bit
+   * mod-32 `localSeq` with `0x23` (`haloceded.exe:0x004d4290` -> `0x004d4da0`).
+   * Never emits for passengers or unseated players.
+   */
+  consumeLocalVehicle24Update(playerIndex: number): {
+    localSeq: number;
+    updateId: number;
+    objectIndex: number;
+    position: Vec3;
+    velocity: Vec3;
+    angularVelocity: Vec3;
+    forward: Vec3;
+    up: Vec3;
+  } | null {
+    const p = this.players.get(playerIndex);
+    if (!p || p.dead || p.vehicleId === null || !this.isPlayerDrivingVehicle(p)) {
+      return null;
+    }
+    const veh = this.vehicles.get(p.vehicleId);
+    if (!veh) {
+      return null;
+    }
+    p.localSeq = (p.localSeq + 1) & 0x1f;
+    return {
+      localSeq: p.localSeq,
+      updateId: p.prevUpdateId,
+      objectIndex: veh.objectIndex,
+      position: { x: veh.position.x, y: veh.position.y, z: veh.position.z },
+      velocity: { x: veh.velocity.x, y: veh.velocity.y, z: veh.velocity.z },
+      angularVelocity: { x: veh.angularVelocity.x, y: veh.angularVelocity.y, z: veh.angularVelocity.z },
+      forward: { x: veh.forward.x, y: veh.forward.y, z: veh.forward.z },
+      up: { x: veh.up.x, y: veh.up.y, z: veh.up.z },
     };
   }
 
@@ -3955,8 +4100,8 @@ export class WorldState {
       const airFriction = phys?.airFriction ?? 0.005;
       const groundFriction = phys?.groundFriction ?? 0.2;
 
-      const driverId = v.occupants[0] ?? null;
-      const driver = driverId !== null ? this.players.get(driverId) : undefined;
+      const driver = this.getVehicleDriver(v) ?? undefined;
+      const driverId = driver ? driver.playerIndex : null;
       const flipping = (v.flags & VEHICLE_FLAG_FLIPPING) !== 0;
 
       // Resting unoccupied ground vehicles stay asleep until disturbed, flipped, or driven.
@@ -4033,14 +4178,24 @@ export class WorldState {
         }
       }
 
-      // Driver input routing
+      // Driver input routing & control smoothing (haloce.exe:0x005745f0 / 0x0050ed70 / 0x0050ec00)
       let desiredThrottle = 0;
       let desiredSlide = 0;
       let desiredSteer = 0;
+      let handbrake = false;
+      let yawErr = 0;
       if (driver && !driver.dead) {
         desiredThrottle = (driver.digitalThrottle.forward ? 1 : 0) - (driver.digitalThrottle.back ? 1 : 0);
         desiredSlide = (driver.digitalThrottle.left ? 1 : 0) - (driver.digitalThrottle.right ? 1 : 0);
         desiredSteer = desiredSlide;
+        handbrake =
+          (driver.controlFlags & CONTROL_FLAG_JUMP) !== 0 ||
+          ((def.flags & 0x10) !== 0 && desiredThrottle * v.throttle < 0);
+        const aimX = Math.cos(driver.yaw);
+        const aimY = Math.sin(driver.yaw);
+        const leftX = v.up.y * v.forward.z - v.up.z * v.forward.y;
+        const leftY = v.up.z * v.forward.x - v.up.x * v.forward.z;
+        yawErr = Math.atan2(leftX * aimX + leftY * aimY, v.forward.x * aimX + v.forward.y * aimY);
       }
 
       const accel = def.speedAcceleration > 0 ? def.speedAcceleration : 0.005;
@@ -4048,15 +4203,68 @@ export class WorldState {
       const maxFwd = def.maxForwardSpeed > 0 ? def.maxForwardSpeed : 0.2;
       const maxRev = def.maxReverseSpeed >= 0 ? def.maxReverseSpeed : 0.1;
 
-      const targetSpeed = desiredThrottle >= 0 ? desiredThrottle * maxFwd : desiredThrottle * maxRev;
-      const stepRate = Math.abs(targetSpeed) > Math.abs(v.throttle) ? accel : decel;
+      const targetSpeed = handbrake
+        ? 0
+        : desiredThrottle >= 0
+          ? desiredThrottle * maxFwd
+          : desiredThrottle * maxRev;
+      const braking =
+        handbrake || targetSpeed * v.throttle < 0 || Math.abs(targetSpeed) < Math.abs(v.throttle);
+      const stepRate = braking ? decel : accel;
       if (v.throttle < targetSpeed) {
         v.throttle = Math.fround(Math.min(targetSpeed, v.throttle + stepRate));
       } else if (v.throttle > targetSpeed) {
         v.throttle = Math.fround(Math.max(targetSpeed, v.throttle - stepRate));
       }
-      v.slide = Math.fround(desiredSlide);
-      v.steer = Math.fround(desiredSteer);
+
+      // Slide ramp (vehi+0x330..0x33c)
+      const slideAcc = def.slideAcceleration && def.slideAcceleration > 0 ? def.slideAcceleration : 1.0;
+      const slideDec = def.slideDeceleration && def.slideDeceleration > 0 ? def.slideDeceleration : slideAcc;
+      const slideTarget = desiredSlide;
+      const slideStep = Math.abs(slideTarget) > Math.abs(v.slide) ? slideAcc : slideDec;
+      if (v.slide < slideTarget) {
+        v.slide = Math.fround(Math.min(slideTarget, v.slide + slideStep));
+      } else if (v.slide > slideTarget) {
+        v.slide = Math.fround(Math.max(slideTarget, v.slide - slideStep));
+      }
+
+      // Steering ramp (vehi+0x308/+0x30c/+0x314)
+      if (def.type === VEHICLE_TYPE_TANK) {
+        const tankSteerTarget =
+          Math.abs(v.throttle) < 1e-6 && desiredSteer === 0
+            ? 0
+            : Math.abs(yawErr) > 1e-4
+              ? Math.max(-1, Math.min(1, yawErr * (2 / Math.PI))) * maxFwd
+              : desiredSteer * maxFwd;
+        const tankSteerStep =
+          tankSteerTarget * v.steer < 0 || Math.abs(tankSteerTarget) < Math.abs(v.steer)
+            ? 2 * decel
+            : 2 * accel;
+        if (v.steer < tankSteerTarget) {
+          v.steer = Math.fround(Math.min(tankSteerTarget, v.steer + tankSteerStep));
+        } else if (v.steer > tankSteerTarget) {
+          v.steer = Math.fround(Math.max(tankSteerTarget, v.steer - tankSteerStep));
+        }
+      } else {
+        const maxLeftRad = (def.maxLeftTurn !== 0 ? def.maxLeftTurn : 30) * (Math.PI / 180);
+        const maxRightRad = (def.maxRightTurn !== 0 ? def.maxRightTurn : -30) * (Math.PI / 180);
+        const steerMin = Math.min(maxLeftRad, maxRightRad);
+        const steerMax = Math.max(maxLeftRad, maxRightRad);
+        const rawSteerTarget =
+          Math.abs(yawErr) > 1e-4
+            ? v.throttle < 0
+              ? -yawErr
+              : yawErr
+            : desiredSteer * steerMax;
+        const clampedSteerTarget = Math.max(steerMin, Math.min(steerMax, rawSteerTarget));
+        const turnRateDegPerSec = def.turnRate > 0 ? def.turnRate : 180;
+        const turnStepRad = turnRateDegPerSec * (Math.PI / 180) * TICK_DT;
+        if (v.steer < clampedSteerTarget) {
+          v.steer = Math.fround(Math.min(clampedSteerTarget, v.steer + turnStepRad));
+        } else if (v.steer > clampedSteerTarget) {
+          v.steer = Math.fround(Math.max(clampedSteerTarget, v.steer - turnStepRad));
+        }
+      }
 
       // Floor sample
       const floorSample = this.floorSampler
@@ -4069,26 +4277,47 @@ export class WorldState {
       const minHullZ = Math.fround(floorZ + mpClearance);
 
       if (def.type === VEHICLE_TYPE_GHOST) {
-        // Antigravity hover spring-damper (ag_height=0.75, ag_strength=1.5, ag_damp_frac=0.02)
+        // Antigravity hover spring-damper & alien_scout yaw/strafe (haloce.exe:0x00576bc0)
         const agPmp = phys?.poweredMassPoints.find((p) => (p.flags & 0x40) !== 0);
         const agHeight = agPmp?.antigravHeight || 0.75;
+        const targetHoverZ = groundClearance > 0 ? groundClearance : agHeight;
         const agStrength = agPmp?.antigravStrength || 1.5;
         const agDamp = agPmp?.antigravDampFrac || 0.02;
 
         if (driver && !driver.dead) {
-          const cy = Math.cos(driver.yaw);
-          const sy = Math.sin(driver.yaw);
-          v.forward = { x: Math.fround(cy), y: Math.fround(sy), z: 0 };
+          // Yaw tracking torque/rate (haloce.exe:0x00576bc0)
+          const absYawErr = Math.abs(yawErr);
+          let wDes = absYawErr > 1e-6 ? Math.sign(yawErr) * Math.sqrt(absYawErr * 0.0069813174) : 0;
+          if (Math.abs(wDes) > 1e-6 && Math.abs(yawErr / wDes) < 2) {
+            wDes = 0.5 * yawErr;
+          }
+          const dw = Math.max(-0.0034906587, Math.min(0.0034906587, wDes - v.angularVelocity.z));
+          v.angularVelocity.z = Math.fround(v.angularVelocity.z + dw);
+          const nextYaw = Math.atan2(v.forward.y, v.forward.x) + v.angularVelocity.z;
+          v.forward = { x: Math.fround(Math.cos(nextYaw)), y: Math.fround(Math.sin(nextYaw)), z: 0 };
+        } else {
+          v.angularVelocity.z = Math.fround(v.angularVelocity.z * (1 - airFriction));
         }
         const lx = -v.forward.y;
         const ly = v.forward.x;
-        const strafeSpeed = Math.fround(v.slide * maxFwd * 0.5);
-        v.velocity.x = Math.fround(v.forward.x * v.throttle + lx * strafeSpeed);
-        v.velocity.y = Math.fround(v.forward.y * v.throttle + ly * strafeSpeed);
+        const vMax = maxFwd * (handbrake ? 0.8 : 1.0);
+        const desVx = v.forward.x * (vMax * desiredThrottle) + lx * (vMax * desiredSlide);
+        const desVy = v.forward.y * (vMax * desiredThrottle) + ly * (vMax * desiredSlide);
+        const dvx = desVx - v.velocity.x;
+        const dvy = desVy - v.velocity.y;
+        const dvLen = Math.hypot(dvx, dvy);
+        if (dvLen <= accel) {
+          v.velocity.x = Math.fround(desVx);
+          v.velocity.y = Math.fround(desVy);
+        } else if (dvLen > 0) {
+          const s = accel / dvLen;
+          v.velocity.x = Math.fround(v.velocity.x + dvx * s);
+          v.velocity.y = Math.fround(v.velocity.y + dvy * s);
+        }
 
         const heightAboveFloor = v.position.z - floorZ;
-        if (heightAboveFloor < agHeight) {
-          const err = agHeight - heightAboveFloor;
+        if (heightAboveFloor < targetHoverZ) {
+          const err = targetHoverZ - heightAboveFloor;
           const spring = err * agStrength * 0.04;
           const damp = v.velocity.z * Math.max(agDamp, 0.25);
           v.velocity.z = Math.fround(v.velocity.z + spring - damp - GRAVITY_PER_TICK_SQ * gravityScale);
@@ -4096,9 +4325,10 @@ export class WorldState {
           v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
         }
       } else if (def.type === VEHICLE_TYPE_BANSHEE) {
-        // Antigravity hover + pitch-driven 3D flight thrust
+        // Antigravity hover + pitch-driven 3D flight thrust + altitude soft-clamp (haloce.exe:0x005775d0 / 0x005745f0)
         const agPmp = phys?.poweredMassPoints.find((p) => (p.flags & 0x40) !== 0);
         const agHeight = agPmp?.antigravHeight || 0.75;
+        const targetHoverZ = groundClearance > 0 ? groundClearance : agHeight;
         if (driver && !driver.dead) {
           const cosP = Math.cos(driver.pitch);
           const sinP = Math.sin(driver.pitch);
@@ -4114,18 +4344,34 @@ export class WorldState {
           v.velocity.z = Math.fround(v.forward.z * v.throttle);
         } else {
           const heightAboveFloor = v.position.z - floorZ;
-          if (heightAboveFloor < agHeight) {
-            v.velocity.z = Math.fround(v.velocity.z + (agHeight - heightAboveFloor) * 0.05);
+          if (heightAboveFloor < targetHoverZ) {
+            v.velocity.z = Math.fround(v.velocity.z + (targetHoverZ - heightAboveFloor) * 0.05);
           } else {
             v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
           }
           v.velocity.x = Math.fround(v.velocity.x * (1 - airFriction));
           v.velocity.y = Math.fround(v.velocity.y * (1 - airFriction));
         }
+
+        // Altitude ceiling/floor soft clamp (`haloce.exe:0x005745f0`, type == 5)
+        const vehFloor = this.floorSampler?.vehicleFloor ?? null;
+        const vehCeiling = this.floorSampler?.vehicleCeiling ?? null;
+        if (vehFloor !== null && v.position.z < vehFloor) {
+          v.velocity.z = Math.fround(
+            v.velocity.z + (vehFloor - v.position.z) * 0.015625 - v.velocity.z * 0.0625,
+          );
+        } else if (vehCeiling !== null && v.position.z > vehCeiling) {
+          v.velocity.z = Math.fround(
+            v.velocity.z - ((v.position.z - vehCeiling) * 0.015625 + v.velocity.z * 0.0625),
+          );
+        }
       } else {
         // Ground vehicles: Warthog (human_jeep=1), Scorpion (human_tank=0), etc.
-        if (driver && !driver.dead && Math.abs(v.steer) > 0.001) {
-          const turnStep = (def.type === VEHICLE_TYPE_TANK ? 0.04 : 0.05) * v.steer;
+        if (driver && !driver.dead && Math.abs(v.steer) > 1e-4) {
+          const turnStep =
+            def.type === VEHICLE_TYPE_TANK
+              ? (v.steer / (maxFwd || 1)) * 0.04
+              : v.steer * 0.1;
           const curYaw = Math.atan2(v.forward.y, v.forward.x) + turnStep;
           v.forward = {
             x: Math.fround(Math.cos(curYaw)),
@@ -4595,6 +4841,8 @@ export class WorldState {
         bodyVitality: p.bodyVitality,
         shieldVitality: p.shieldVitality,
         damageFlags: p.damageFlags,
+        shieldStunned: p.shieldRechargeDelay > 0,
+        applyShield: false,
       });
     }
 

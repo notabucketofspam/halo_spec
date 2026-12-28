@@ -745,6 +745,23 @@ function flushWorldEvents(): void {
           damageFlags: ev.damageFlags,
         }),
       );
+      if (ev.applyShield || ev.shieldStunned) {
+        const victim = world.getPlayer(ev.playerIndex);
+        if (victim) {
+          const healthQ = Math.max(0, Math.min(7, Math.round(ev.bodyVitality * 7)));
+          const shieldQ = Math.max(0, Math.min(63, Math.round(ev.shieldVitality * 0x15)));
+          broadcastReliable(
+            encodeUnitUpdate04({
+              objectIndex: ev.objectIndex,
+              headerFlag2: ev.applyShield ?? false,
+              grenades: victim.grenadeCounts,
+              healthQuantized: healthQ,
+              shieldQuantized: shieldQ,
+              shieldStunned: ev.shieldStunned ?? false,
+            }),
+          );
+        }
+      }
     } else if (ev.type === "vitality") {
       broadcastReliable(
         encodeUnitStateUpdate0c({
@@ -757,6 +774,21 @@ function flushWorldEvents(): void {
           damageFlags: ev.damageFlags,
         }),
       );
+      const vitalityUnit = world.getPlayer(ev.playerIndex);
+      if (vitalityUnit) {
+        const healthQ = Math.max(0, Math.min(7, Math.round(ev.bodyVitality * 7)));
+        const shieldQ = Math.max(0, Math.min(63, Math.round(ev.shieldVitality * 0x15)));
+        broadcastReliable(
+          encodeUnitUpdate04({
+            objectIndex: ev.objectIndex,
+            headerFlag2: ev.applyShield ?? false,
+            grenades: vitalityUnit.grenadeCounts,
+            healthQuantized: healthQ,
+            shieldQuantized: shieldQ,
+            shieldStunned: ev.shieldStunned ?? vitalityUnit.shieldRechargeDelay > 0,
+          }),
+        );
+      }
     } else if (ev.type === "weapon_swapped") {
       // Do NOT emit a duplicate 0x20 Weapon Create: ground weapons already exist
       // on the client at ev.weaponObjectId. Send 0x0a swap and 0x08 updated slots.
@@ -1516,12 +1548,8 @@ const simTimer = setInterval(() => {
 
   if (sendLocalVehicle || sendRemoteVehicle) {
     for (const veh of allVehicles) {
-      const driverId = veh.occupants[0] ?? null;
-      if (driverId === null) {
-        continue;
-      }
-      const driver = world.getPlayer(driverId);
-      if (!driver || driver.dead || driver.vehicleId !== veh.id || driver.seatIndex !== 0) {
+      const driver = world.getVehicleDriver(veh);
+      if (!driver) {
         continue;
       }
 
@@ -1530,23 +1558,16 @@ const simTimer = setInterval(() => {
         if (driverSlot) {
           const driverPeer = peers.get(driverSlot.peerId);
           if (driverPeer && isPeerSnapshotSynced(driverSlot, driverPeer)) {
-            driver.localSeq = (driver.localSeq + 1) & 0x1f;
-            const pkt24 = encodeLocalPlayerVehicleUpdate24({
-              localSeq: driver.localSeq,
-              updateId: driver.prevUpdateId,
-              objectIndex: veh.objectIndex,
-              position: veh.position,
-              velocity: veh.velocity,
-              angularVelocity: veh.angularVelocity,
-              forward: veh.forward,
-              up: veh.up,
-            });
-            if (cli.verbose) {
-              console.log(
-                `[tx] ${driverPeer.id} 0x24 obj=${veh.objectIndex} len=${pkt24.length} vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)}) hex=${pkt24.toString("hex")}`,
-              );
+            const upd24 = world.consumeLocalVehicle24Update(driver.playerIndex);
+            if (upd24) {
+              const pkt24 = encodeLocalPlayerVehicleUpdate24(upd24);
+              if (cli.verbose) {
+                console.log(
+                  `[tx] ${driverPeer.id} 0x24 obj=${veh.objectIndex} len=${pkt24.length} vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)}) hex=${pkt24.toString("hex")}`,
+                );
+              }
+              driverPeer.sendUnreliablePayload(pkt24);
             }
-            driverPeer.sendUnreliablePayload(pkt24);
           }
         }
       }
@@ -1600,8 +1621,7 @@ const simTimer = setInterval(() => {
 
   if (sendIncrementalVehicle) {
     for (const veh of allVehicles) {
-      const unoccupied = veh.occupants.every((occ) => occ === null);
-      if (!unoccupied) {
+      if (world.shouldSuppressDeltaVehicleUpdate05(veh)) {
         continue;
       }
       const speed = Math.hypot(veh.velocity.x, veh.velocity.y, veh.velocity.z);

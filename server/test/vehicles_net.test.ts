@@ -663,4 +663,69 @@ describe("WorldState Vehicle Lifecycle Events, Splatter Attribution & Sync Caden
     assert.equal(driver.vehicleId, null);
     assert.equal(driver.seatIndex, -1);
   });
+
+  it("gates 0x24 driver-only, lets passengers fall through to 0x23 with vehicle pos, shares mod-32 localSeq, and suppresses delta 0x05 while driven", () => {
+    const world = new WorldState(null);
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 42.5, y: -18.25, z: 2.35 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: 0xe3d40260,
+      def: makeVehicleDef(),
+    });
+
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    const passenger = world.spawnPlayer(1, "Passenger", 0);
+
+    // Unoccupied vehicle: delta 0x05 is NOT suppressed
+    assert.equal(world.shouldSuppressDeltaVehicleUpdate05(veh), false);
+
+    // On-foot 0x23 advances localSeq -> 1
+    driver.inputTickCounter = 15;
+    const onFoot23 = world.consumeLocalPos23Update(driver.playerIndex);
+    assert.ok(onFoot23);
+    assert.equal(onFoot23.localSeq, 1);
+
+    // Seat passenger ONLY in seat 1 (flags = 0x60, non-driver)
+    veh.occupants[1] = passenger.playerIndex;
+    passenger.vehicleId = veh.id;
+    passenger.seatIndex = 1;
+    passenger.inputTickCounter = 15;
+
+    // Passenger-only: no active driver, so delta 0x05 is NOT suppressed; 0x24 is NEVER sent to passenger;
+    // 0x23 falls through carrying parent vehicle position.
+    assert.equal(world.shouldSuppressDeltaVehicleUpdate05(veh), false);
+    assert.equal(world.consumeLocalVehicle24Update(passenger.playerIndex), null);
+    const pass23 = world.consumeLocalPos23Update(passenger.playerIndex);
+    assert.ok(pass23);
+    assert.equal(pass23.localSeq, 1);
+    assertClose(pass23.position.x, 42.5, 1e-4);
+    assertClose(pass23.position.y, -18.25, 1e-4);
+    assertClose(pass23.position.z, 2.35, 1e-4);
+
+    // Seat driver in seat 0 (flags = 0x14, driver bit 0x04 set)
+    veh.occupants[0] = driver.playerIndex;
+    driver.vehicleId = veh.id;
+    driver.seatIndex = 0;
+
+    // Active driver: delta 0x05 IS suppressed globally; 0x23 is suppressed for driver;
+    // 0x24 emits for driver sharing mod-32 localSeq (1 -> 2).
+    assert.equal(world.shouldSuppressDeltaVehicleUpdate05(veh), true);
+    assert.equal(world.consumeLocalPos23Update(driver.playerIndex), null);
+    const drv24 = world.consumeLocalVehicle24Update(driver.playerIndex);
+    assert.ok(drv24);
+    assert.equal(drv24.localSeq, 2);
+    assert.equal(drv24.objectIndex, veh.objectIndex);
+
+    // Exit driver seat -> on-foot 0x23 continues shared mod-32 localSeq (2 -> 3)
+    veh.occupants[0] = null;
+    driver.vehicleId = null;
+    driver.seatIndex = -1;
+    driver.inputTickCounter = 30;
+    const afterExit23 = world.consumeLocalPos23Update(driver.playerIndex);
+    assert.ok(afterExit23);
+    assert.equal(afterExit23.localSeq, 3);
+  });
 });

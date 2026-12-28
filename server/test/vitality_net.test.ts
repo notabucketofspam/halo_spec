@@ -12,11 +12,31 @@ import {
   decodeDamageEvent0b,
   decodeHudGameEvent18,
   decodeUnitStateUpdate0c,
+  decodeUnitUpdate04,
   encodeDamageEvent0b,
   encodeHudGameEvent18,
   encodeUnitStateUpdate0c,
+  encodeUnitUpdate04,
 } from "../src/game/messages.js";
-import { WorldState, type DamageCause } from "../src/game/world.js";
+import {
+  CROUCH_HEIGHT,
+  CROUCH_TRANSITION_PER_TICK,
+  GRAVITY_PER_TICK_SQ,
+  GROUND_ACCEL_PER_TICK,
+  JUMP_VELOCITY_PER_TICK,
+  OVERSHIELD_CHARGE_PER_TICK,
+  OVERSHIELD_CHARGE_TICKS,
+  OVERSHIELD_DECAY_PER_TICK,
+  OVERSHIELD_MAX_VITALITY,
+  RUN_BACKWARD_SPEED,
+  RUN_FORWARD_SPEED,
+  RUN_SIDEWAYS_SPEED,
+  STANDING_HEIGHT,
+  THROTTLE_DEADZONE_SQ,
+  WorldState,
+  type DamageCause,
+} from "../src/game/world.js";
+import { CONTROL_FLAG_CROUCH, CONTROL_FLAG_JUMP } from "../src/net/codecs.js";
 
 describe("Damage, Vitality & HUD Event Bitstream Codecs", () => {
   it("0x0b (damage event) round-trips all 6 fields (209 body bits -> 29 bytes)", () => {
@@ -225,5 +245,97 @@ describe("WorldState Damage, Shield Recharge, Death & Respawn Events", () => {
     assert.ok(hookLog[1].startsWith("damaged:fall:"));
     assert.equal(hookLog[2], "died:fall");
     assert.equal(hookLog[3], `respawned:${resp.newObjectIndex}`);
+  });
+
+  it("matches 30 Hz biped gravity, MP speeds/accel, crouch interpolation, and jump velocity parity", () => {
+    assert.equal(GRAVITY_PER_TICK_SQ, Math.fround(0.0035651773));
+    assert.equal(THROTTLE_DEADZONE_SQ, Math.fround(0.010000001));
+    assert.equal(RUN_FORWARD_SPEED, 2.25);
+    assert.equal(RUN_BACKWARD_SPEED, 2.0);
+    assert.equal(RUN_SIDEWAYS_SPEED, 2.0);
+    assert.equal(GROUND_ACCEL_PER_TICK, Math.fround(0.32 * Math.fround(1 / 30)));
+    assert.equal(STANDING_HEIGHT, Math.fround(0.7));
+    assert.equal(CROUCH_HEIGHT, Math.fround(0.5));
+    assert.equal(CROUCH_TRANSITION_PER_TICK, Math.fround(1 / 6));
+    assert.equal(JUMP_VELOCITY_PER_TICK, Math.fround(0.07));
+
+    const world = new WorldState(null);
+    const p = world.spawnPlayer(0, "Chief", 0);
+    p.airborne = false;
+    p.jumpTimer = 10;
+    p.controlFlags = CONTROL_FLAG_CROUCH;
+    world.stepPlayer(0);
+    assert.ok(Math.abs(p.crouchScale - CROUCH_TRANSITION_PER_TICK) < 1e-6);
+
+    p.controlFlags = CONTROL_FLAG_JUMP;
+    world.stepPlayer(0);
+    assert.equal(p.airborne, true);
+    assert.ok(Math.abs(p.vz - JUMP_VELOCITY_PER_TICK) < 1e-6);
+  });
+
+  it("emits 0x04 shield stun/expiry and overshield charge/decay transitions", () => {
+    const world = new WorldState(null);
+    const p = world.spawnPlayer(0, "Chief", 0);
+
+    // Shield hit: sets stun ticks = coll+0x10c * 30 (180), applyShield = true, shieldStunned = true
+    world.applyDamage(p, 25, { cause: "bullet" });
+    const hitEvents = world.drainEvents();
+    const dmg = hitEvents.find((e) => e.type === "damaged");
+    assert.ok(dmg && dmg.type === "damaged");
+    assert.equal(dmg.applyShield, true);
+    assert.equal(dmg.shieldStunned, true);
+    assert.equal(p.shieldRechargeDelay, world.physics.shieldRechargeDelayTicks);
+
+    // Encode 0x04 for shield hit and verify wire flags
+    const hit04 = encodeUnitUpdate04({
+      objectIndex: p.objectIndex,
+      headerFlag2: dmg.applyShield,
+      grenades: p.grenadeCounts,
+      healthQuantized: 7,
+      shieldQuantized: Math.round(dmg.shieldVitality * 0x15),
+      shieldStunned: dmg.shieldStunned,
+    });
+    const decHit04 = decodeUnitUpdate04(hit04);
+    assert.ok(decHit04);
+    assert.equal(decHit04.headerFlag2, true);
+    assert.equal(decHit04.shieldStunned, true);
+
+    // Advance exactly shieldRechargeDelayTicks (180) ticks -> stun expires, vitality event emits shieldStunned = false
+    let stunClearedEvent: any = null;
+    for (let i = 0; i < world.physics.shieldRechargeDelayTicks; i++) {
+      world.stepPlayer(0);
+      for (const ev of world.drainEvents()) {
+        if (ev.type === "vitality" && ev.shieldStunned === false) {
+          stunClearedEvent = ev;
+        }
+      }
+    }
+    assert.ok(stunClearedEvent, "expected vitality event with shieldStunned=false when stun expires");
+    assert.equal(p.shieldRechargeDelay, 0);
+
+    // Next tick recharges by 1 / (30 * coll+0x110)
+    const beforeRecharge = p.shieldVitality;
+    world.stepPlayer(0);
+    assert.ok(
+      Math.abs(p.shieldVitality - Math.fround(beforeRecharge + 1 / world.physics.shieldRechargeTimeTicks)) < 1e-5,
+    );
+
+    // Overshield charge (+1/30/tick to 3.0) and MP decay (-1/1350/tick)
+    p.shieldVitality = 1.0;
+    p.overshieldChargeTicks = OVERSHIELD_CHARGE_TICKS;
+    p.damageFlags |= 0x10;
+    for (let i = 0; i < OVERSHIELD_CHARGE_TICKS; i++) {
+      world.stepPlayer(0);
+    }
+    assert.ok(Math.abs(p.shieldVitality - OVERSHIELD_MAX_VITALITY) < 1e-4);
+    assert.equal(p.overshieldChargeTicks, 0);
+    assert.equal((p.damageFlags & 0x10) !== 0, false);
+    assert.equal(OVERSHIELD_CHARGE_PER_TICK, Math.fround(1 / 30));
+    assert.equal(OVERSHIELD_DECAY_PER_TICK, Math.fround(1 / 1350));
+
+    // Next tick decays overshield by 1/1350
+    const beforeDecay = p.shieldVitality;
+    world.stepPlayer(0);
+    assert.ok(Math.abs(p.shieldVitality - Math.fround(beforeDecay - OVERSHIELD_DECAY_PER_TICK)) < 1e-6);
   });
 });

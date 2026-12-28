@@ -717,6 +717,7 @@ export interface MassPointDef {
   modelNodeIndex?: number; // +0x22 int16
   flags: number; // +0x24 uint32 (bit 0 = metallic)
   relativeMass: number; // +0x28 float32
+  mass?: number; // +0x2c float32
   position: Vec3; // +0x38..+0x40 float32[3]
   frictionType?: number; // +0x5c uint32 (0=point, 1=forward, 2=left, 3=up)
   radius: number; // +0x68 float32
@@ -726,24 +727,28 @@ export interface PhysicsDef {
   datum: number;
   tagIndex: number;
   name: string;
+  radius?: number; // +0x00 float32
   mass: number; // +0x08 float32
+  centerOfMass?: Vec3; // +0x0c..+0x14 float32[3]
   gravityScale: number; // +0x1c float32
   groundFriction: number; // +0x20 float32
   groundDepth: number; // +0x24 float32
   groundDampFrac: number; // +0x28 float32
-  groundNormalK1: number; // +0x2c float32
-  groundNormalK0: number; // +0x30 float32
+  groundNormalK1?: number; // +0x2c float32
+  groundNormalK0?: number; // +0x30 float32
   airFriction: number; // +0x48 float32
-  inertialMatrixAndInverse: number[]; // +0x5c reflexive (2 × 9 float32 = 18 floats per entry)
+  inertia?: Vec3; // +0x50..+0x58 float32[3] (I_xx, I_yy, I_zz)
+  inertialMatrixAndInverse?: number[]; // +0x5c reflexive (2 × 9 float32 = 18 floats per entry)
   poweredMassPoints: PoweredMassPointDef[]; // +0x68 reflexive, stride 0x80
   massPoints: MassPointDef[]; // +0x74 reflexive, stride 0x80
-  groundClearance?: number; // computed vertical ground clearance from mass points / antigrav height
+  groundClearance?: number; // computed flat-ground resting COM height (object+0x5c.z - floorZ)
 }
 
 /**
- * Computes a vehicle's vertical ground clearance (distance from the lowest
- * wheel/tread/hull mass-point contact or antigrav hover height to the chassis
- * origin) from its parsed `phys` tag.
+ * Computes a vehicle's flat-ground resting center-of-mass height (`object+0x5c.z - floorZ`)
+ * from its parsed `phys` tag (`haloce.exe:0x0050b3d0`/`0x0050b5d0`):
+ * `max_i(mp[i].radius - mp[i].position.z) + phys.center_of_mass.z - d_eq`
+ * where `d_eq = (phys.gravity_scale / N) * phys.ground_depth`.
  */
 export function computePhysicsMassPointClearance(phys?: PhysicsDef): number {
   if (!phys || !phys.massPoints || phys.massPoints.length === 0) {
@@ -753,17 +758,22 @@ export function computePhysicsMassPointClearance(phys?: PhysicsDef): number {
     (mp) => mp.poweredMassPointIndex >= 0 || (mp.frictionType !== undefined && mp.frictionType > 0),
   );
   const pool = contactPoints.length > 0 ? contactPoints : phys.massPoints;
-  let minBottom = Infinity;
+  let maxRMinusZ = -Infinity;
   for (const mp of pool) {
-    const bottom = mp.position.z - mp.radius;
-    if (Number.isFinite(bottom) && bottom < minBottom) {
-      minBottom = bottom;
+    const clearance = mp.radius - mp.position.z;
+    if (Number.isFinite(clearance) && clearance > maxRMinusZ) {
+      maxRMinusZ = clearance;
     }
   }
-  if (!Number.isFinite(minBottom)) {
+  if (!Number.isFinite(maxRMinusZ)) {
     return 0;
   }
-  return Math.fround(Math.max(0, -minBottom));
+  const comZ = Number.isFinite(phys.centerOfMass?.z) ? phys.centerOfMass!.z : 0;
+  const supportN = Math.max(1, pool.length);
+  const gravityScale = Number.isFinite(phys.gravityScale) ? phys.gravityScale : 1.0;
+  const groundDepth = Number.isFinite(phys.groundDepth) && phys.groundDepth > 0 ? phys.groundDepth : 0;
+  const dEq = (gravityScale / supportN) * groundDepth;
+  return Math.fround(Math.max(0, maxRMinusZ + comZ - dEq));
 }
 
 export function computePhysicsGroundClearance(phys?: PhysicsDef): number {
@@ -771,15 +781,36 @@ export function computePhysicsGroundClearance(phys?: PhysicsDef): number {
     return 0;
   }
   const mpClearance = computePhysicsMassPointClearance(phys);
-  let maxAntigravHeight = 0;
-  if (phys.poweredMassPoints) {
-    for (const pmp of phys.poweredMassPoints) {
-      if ((pmp.flags & 0x40) !== 0 && Number.isFinite(pmp.antigravHeight) && pmp.antigravHeight > maxAntigravHeight) {
-        maxAntigravHeight = pmp.antigravHeight;
+  const comZ = Number.isFinite(phys.centerOfMass?.z) ? phys.centerOfMass!.z : 0;
+  let maxHoverClearance = 0;
+  if (phys.poweredMassPoints && phys.poweredMassPoints.length > 0) {
+    let matchedMp = false;
+    if (phys.massPoints && phys.massPoints.length > 0) {
+      for (const mp of phys.massPoints) {
+        const pmpIdx = mp.poweredMassPointIndex;
+        if (pmpIdx < 0 || pmpIdx >= phys.poweredMassPoints.length) continue;
+        const pmp = phys.poweredMassPoints[pmpIdx];
+        if ((pmp.flags & 0x40) === 0) continue;
+        if (!Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) continue;
+        matchedMp = true;
+        const hoverClr = mp.radius - mp.position.z + comZ + pmp.antigravHeight;
+        if (Number.isFinite(hoverClr) && hoverClr > maxHoverClearance) {
+          maxHoverClearance = hoverClr;
+        }
+      }
+    }
+    if (!matchedMp) {
+      for (const pmp of phys.poweredMassPoints) {
+        if ((pmp.flags & 0x40) !== 0 && Number.isFinite(pmp.antigravHeight) && pmp.antigravHeight > 0) {
+          const hoverClr = pmp.antigravHeight + comZ;
+          if (hoverClr > maxHoverClearance) {
+            maxHoverClearance = hoverClr;
+          }
+        }
       }
     }
   }
-  return Math.fround(Math.max(mpClearance, maxAntigravHeight));
+  return Math.fround(Math.max(mpClearance, maxHoverClearance));
 }
 
 export function computeVehicleGroundClearance(def: Pick<VehicleDef, "physics" | "groundClearance">): number {
@@ -801,7 +832,12 @@ export interface VehicleDef {
   speedDeceleration: number; // +0x304 float32
   maxLeftTurn: number; // +0x308 float32
   maxRightTurn: number; // +0x30c float32
-  turnRate: number; // +0x310 float32
+  turnScale?: number; // +0x310 float32
+  turnRate: number; // +0x314 float32 (deg/s for wheeled; orientation gain for banshee)
+  maxLeftSlide?: number; // +0x330 float32
+  maxRightSlide?: number; // +0x334 float32
+  slideAcceleration?: number; // +0x338 float32
+  slideDeceleration?: number; // +0x33c float32
   flipMin: number; // +0x340 float32
   flipMax: number; // +0x344 float32
   seats: VehicleSeatDef[]; // +0x2e4 reflexive, stride 0x11c
@@ -2574,6 +2610,7 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
             modelNodeIndex: buf.readInt16LE(eo + 0x22),
             flags: buf.readUInt32LE(eo + 0x24),
             relativeMass: readFinite(eo + 0x28),
+            mass: readFinite(eo + 0x2c),
             position: {
               x: readFinite(eo + 0x38),
               y: readFinite(eo + 0x3c),
@@ -2602,7 +2639,13 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
       datum: physDatum,
       tagIndex,
       name,
+      radius: readFinite(metaOff + 0x00, -1.0),
       mass: readFinite(metaOff + 0x08),
+      centerOfMass: {
+        x: readFinite(metaOff + 0x0c),
+        y: readFinite(metaOff + 0x10),
+        z: readFinite(metaOff + 0x14),
+      },
       gravityScale: readFinite(metaOff + 0x1c, 1.0),
       groundFriction: readFinite(metaOff + 0x20),
       groundDepth: readFinite(metaOff + 0x24),
@@ -2610,6 +2653,11 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
       groundNormalK1: readFinite(metaOff + 0x2c),
       groundNormalK0: readFinite(metaOff + 0x30),
       airFriction: readFinite(metaOff + 0x48),
+      inertia: {
+        x: readFinite(metaOff + 0x50),
+        y: readFinite(metaOff + 0x54),
+        z: readFinite(metaOff + 0x58),
+      },
       inertialMatrixAndInverse,
       poweredMassPoints,
       massPoints,
@@ -2672,7 +2720,12 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
           speedDeceleration: readFinite(metaOff + 0x304),
           maxLeftTurn: readFinite(metaOff + 0x308),
           maxRightTurn: readFinite(metaOff + 0x30c),
-          turnRate: readFinite(metaOff + 0x310),
+          turnScale: readFinite(metaOff + 0x310),
+          turnRate: readFinite(metaOff + 0x314),
+          maxLeftSlide: readFinite(metaOff + 0x330),
+          maxRightSlide: readFinite(metaOff + 0x334),
+          slideAcceleration: readFinite(metaOff + 0x338),
+          slideDeceleration: readFinite(metaOff + 0x33c),
           flipMin: readFinite(metaOff + 0x340, -1.0),
           flipMax: readFinite(metaOff + 0x344, 1.0),
           seats,
@@ -3477,6 +3530,8 @@ export class SbspFloorSampler {
   readonly teleporterPairs: readonly TeleporterPair[];
   readonly vehicles: MapVehicleData;
   readonly equipment: MapEquipmentData;
+  readonly vehicleFloor: number | null;
+  readonly vehicleCeiling: number | null;
   private readonly wallGrid = new Map<number, number[]>();
   private readonly ceilingGrid = new Map<number, number[]>();
   private readonly floorGrid = new Map<number, number[]>();
@@ -3501,6 +3556,8 @@ export class SbspFloorSampler {
     combatConfig: MapCombatConfig | null = null,
     vehicles: MapVehicleData = { spawns: [], palette: [] },
     equipment: MapEquipmentData = EMPTY_MAP_EQUIPMENT,
+    vehicleFloor: number | null = null,
+    vehicleCeiling: number | null = null,
   ) {
     this.triangles = triangles;
     this.wallTriangles = wallTriangles;
@@ -3510,6 +3567,8 @@ export class SbspFloorSampler {
     this.combatConfig = combatConfig;
     this.vehicles = vehicles;
     this.equipment = equipment;
+    this.vehicleFloor = vehicleFloor;
+    this.vehicleCeiling = vehicleCeiling;
     this.bounds = bounds ?? stats?.sbspBounds ?? null;
     this.teleporters = teleporters;
     this.teleporterPairs = resolveTeleporterPairs(teleporters);
@@ -5375,6 +5434,15 @@ export class SbspFloorSampler {
       return new SbspFloorSampler([], [], undefined, [], spawnPoints, physicsConfig, null);
     }
 
+    const rawVehicleFloor = buf.readFloatLE(sbspHdrOff + 0x10);
+    const rawVehicleCeiling = buf.readFloatLE(sbspHdrOff + 0x14);
+    const hasVehicleAltBounds =
+      Number.isFinite(rawVehicleFloor) &&
+      Number.isFinite(rawVehicleCeiling) &&
+      rawVehicleCeiling > rawVehicleFloor;
+    const vehicleFloor = hasVehicleAltBounds ? rawVehicleFloor : null;
+    const vehicleCeiling = hasVehicleAltBounds ? rawVehicleCeiling : null;
+
     // `collision_bsp` reflexive at sbsp header offset 0xB0
     const collCount = buf.readUInt32LE(sbspHdrOff + 0xb0);
     if (collCount < 1) {
@@ -5688,6 +5756,8 @@ export class SbspFloorSampler {
       combatConfig,
       parseMapVehicles(buf),
       parseMapEquipment(buf),
+      vehicleFloor,
+      vehicleCeiling,
     );
   }
 

@@ -92,34 +92,43 @@ describe("Vehicle tag parsing (bloodgulch.map)", () => {
 
     assert.equal(warthog.type, VEHICLE_TYPE_JEEP);
     assertClose(warthog.maxForwardSpeed, 0.275, 1e-5);
+    assertClose(warthog.maxLeftTurn, 30, 1e-3);
+    assertClose(warthog.maxRightTurn, -30, 1e-3);
+    assertClose(warthog.turnRate, 180, 1e-3);
     assert.equal(warthog.seats.length, 3);
     assertClose(warthog.physics?.mass ?? 0, 5000, 0.1);
+    assertClose(warthog.physics?.centerOfMass?.z ?? 0, 0.3218, 1e-3);
+    assert.ok((warthog.physics?.inertia?.z ?? 0) > 1000, "warthog I_zz > 1000");
 
     assert.equal(scorpion.type, VEHICLE_TYPE_TANK);
     assertClose(scorpion.maxForwardSpeed, 0.14, 1e-5);
     assert.equal(scorpion.seats.length, 5);
     assertClose(scorpion.physics?.mass ?? 0, 20000, 0.1);
+    assertClose(scorpion.physics?.centerOfMass?.z ?? 0, 0.4236, 1e-3);
 
     assert.equal(ghost.type, VEHICLE_TYPE_GHOST);
     assertClose(ghost.maxForwardSpeed, 0.225, 1e-5);
     assert.equal(ghost.seats.length, 1);
     assertClose(ghost.physics?.mass ?? 0, 2000, 0.1);
+    assertClose(ghost.physics?.centerOfMass?.z ?? 0, 0.108, 1e-3);
     assertClose(ghost.physics?.poweredMassPoints[0]?.antigravHeight ?? 0, 0.75, 1e-4);
 
     assert.equal(banshee.type, VEHICLE_TYPE_BANSHEE);
     assertClose(banshee.maxForwardSpeed, 0.22, 1e-5);
+    assertClose(banshee.turnRate, 0.13, 1e-3);
     assert.equal(banshee.seats.length, 1);
     assertClose(banshee.physics?.mass ?? 0, 4000, 0.1);
+    assertClose(banshee.physics?.centerOfMass?.z ?? 0, 0.5979, 1e-3);
 
-    // Parsed phys mass-point ground clearance must be > 0 for all Blood Gulch vehicles
-    assertClose(computePhysicsMassPointClearance(warthog.physics), 0.07, 1e-3);
-    assertClose(computeVehicleGroundClearance(warthog), 0.07, 1e-3);
-    assertClose(computePhysicsMassPointClearance(scorpion.physics), 0.104, 1e-3);
-    assertClose(computeVehicleGroundClearance(scorpion), 0.104, 1e-3);
-    assert.ok(computePhysicsMassPointClearance(ghost.physics) > 0, "ghost mp clearance > 0");
-    assertClose(computeVehicleGroundClearance(ghost), 0.75, 1e-3);
-    assert.ok(computePhysicsMassPointClearance(banshee.physics) > 0, "banshee mp clearance > 0");
-    assertClose(computeVehicleGroundClearance(banshee), 0.75, 1e-3);
+    // Parsed phys center-of-mass ground clearance (max_i(r - z) + com.z - d_eq) must be > 0 for all Blood Gulch vehicles
+    assertClose(computePhysicsMassPointClearance(warthog.physics), 0.3543, 1e-3);
+    assertClose(computeVehicleGroundClearance(warthog), 0.3543, 1e-3);
+    assertClose(computePhysicsMassPointClearance(scorpion.physics), 0.4963, 1e-3);
+    assertClose(computeVehicleGroundClearance(scorpion), 0.4963, 1e-3);
+    assertClose(computePhysicsMassPointClearance(ghost.physics), 0.228, 1e-3);
+    assertClose(computeVehicleGroundClearance(ghost), 1.028, 1e-3);
+    assertClose(computePhysicsMassPointClearance(banshee.physics), 0.6642, 1e-3);
+    assertClose(computeVehicleGroundClearance(banshee), 1.0479, 1e-3);
   });
 
   it("returns empty arrays cleanly on invalid buffers", () => {
@@ -393,8 +402,8 @@ describe("Vehicle runtime simulation", () => {
       vehicleDatum: def.datum,
       def,
     });
-    // Initial spawn respects scnr spawn Z
-    assertClose(veh.position.z, floorZ, 1e-5);
+    // Initial spawn elevates world-space COM (object+0x5c.z) to floorZ + groundClearance
+    assertClose(veh.position.z, floorZ + 0.07, 1e-4);
 
     const driver = world.spawnPlayer(0, "Driver", 0);
     veh.occupants[0] = 0;
@@ -416,5 +425,38 @@ describe("Vehicle runtime simulation", () => {
     assert.ok(veh.position.x > 10.1, "vehicle should move forward");
     assertClose(veh.position.z, floorZ + 0.07, 1e-4);
     assertClose(veh.velocity.z, 0, 1e-5);
+  });
+
+  it("soft-clamps Banshee altitude against sbsp vehicleFloor and vehicleCeiling", () => {
+    const fakeSampler = {
+      sampleFloor: () => ({ z: 0, nx: 0, ny: 0, nz: 1, surfaceFlags: 0 }),
+      vehicleFloor: 0.0,
+      vehicleCeiling: 11.0,
+    };
+    const world = new WorldState(fakeSampler as any);
+    const def = makeVehicleDef({
+      type: VEHICLE_TYPE_BANSHEE,
+      maxForwardSpeed: 0.22,
+      speedAcceleration: 0.008,
+      speedDeceleration: 0.016,
+    });
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 4,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 14.0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: def.datum,
+      def,
+    });
+    const pilot = world.spawnPlayer(0, "Pilot", 0);
+    veh.occupants[0] = 0;
+    pilot.vehicleId = veh.id;
+    pilot.seatIndex = 0;
+    pilot.pitch = 0.0;
+    pilot.digitalThrottle = { forward: true, back: false, left: false, right: false };
+
+    world.stepVehicles();
+    assert.ok(veh.velocity.z < 0, `Expected downward soft-clamp above ceiling, got vz=${veh.velocity.z}`);
   });
 });
