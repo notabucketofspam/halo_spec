@@ -4,28 +4,48 @@ import {
   ACTION_EVENT_PICKUP,
   ACTION_EVENT_WEAPON_SWAP,
   HUD_EVENT_KILLED,
+  HUD_PICKUP_OFFSET_AMMO,
   MSG_HUD_GAME_EVENT,
+  MSG_OBJECT_DELETE,
   MSG_PLAYER_STATS,
+  MSG_UNIT_STATE_UPDATE,
   NETWORK_OBJECT_INDEX_NONE,
   buildPlayerDeathPackets,
   decodeHudGameEvent18,
+  decodeHudItemPickup06,
   decodeObjectWeaponUpdate03,
   decodePlayerActionEvent0a,
   decodePlayerStats15,
+  decodeUnitStateUpdate0c,
   decodeWeaponReloadComplete2d,
+  decodeWeaponReloadScavenge2c,
+  encodeCarriedWeaponUpdate03,
+  encodeHudItemPickup06,
+  encodeObjectDelete00,
   encodeObjectWeaponUpdate03,
   encodePlayerActionEvent0a,
   encodeWeaponReloadComplete2d,
+  encodeWeaponReloadScavenge2c,
 } from "../src/game/messages.js";
+import { parseBitstreamHeader } from "../src/net/bitstream.js";
 import {
   CONTROL_FLAG_PRIMARY_TRIGGER,
   CONTROL_FLAG_RELOAD,
 } from "../src/net/codecs.js";
-import { WorldState, VEHICLE_TYPE_GHOST, VEHICLE_TYPE_JEEP } from "../src/game/world.js";
+import {
+  RESPAWN_TIMER_0C_CUSHION_TICKS,
+  WorldState,
+  VEHICLE_TYPE_GHOST,
+  VEHICLE_TYPE_JEEP,
+  computeRespawnTimerTicksFor0c,
+} from "../src/game/world.js";
 import {
   DEFAULT_COMBAT_CONFIG,
+  DEFAULT_EQUIPMENT_RESPAWN_SECONDS,
+  WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
   computePhysicsGroundClearance,
   computePhysicsMassPointClearance,
+  isWeaponTriggerClientPredicted,
   type PhysicsDef,
   type VehicleDef,
 } from "../src/game/bsp.js";
@@ -581,5 +601,285 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     assert.equal(upd24.updateId, 10, "0x24 update_id must be N - 1 (10)");
     assert.equal(upd24.position.x, posAtTick10.x, "0x24 position must match tick N - 1 snapshot");
     assert.equal(upd24.velocity.x, velAtTick10.x, "0x24 velocity must match tick N - 1 snapshot");
+  });
+
+  it("Fix #3 & #6: 0x03 for carried weapons sends node-local (0,0,0) pos/vel and 0x1e/0x30 gate respects trigger flag 0x2000", () => {
+    const pkt03 = encodeCarriedWeaponUpdate03({
+      objectIndex: 42,
+      headerField1: 0,
+      headerField2: 7,
+      headerFlag: true,
+      field2: 180,
+      field3: 0,
+      field4: 5,
+    });
+    const dec03 = decodeObjectWeaponUpdate03(pkt03);
+    assert.ok(dec03);
+    assert.equal(dec03.objectIndex, 42);
+    assert.deepEqual(dec03.position, { x: 0, y: 0, z: 0 });
+    assert.deepEqual(dec03.velocity, { x: 0, y: 0, z: 0 });
+    assert.equal(dec03.field2, 180);
+    assert.equal(dec03.field4, 5);
+
+    // Plasma rifle (client-predicted: triggerFlags & 0x2000 !== 0) must NOT emit projectile_created (0x1e)
+    const plasmaDef = DEFAULT_COMBAT_CONFIG.weapons["weapons\\plasma rifle\\plasma rifle"]!;
+    assert.equal((plasmaDef.triggerFlags ?? 0) & WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED, WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED);
+    assert.equal(isWeaponTriggerClientPredicted(plasmaDef, 0), true);
+
+    const world = new WorldState(null, {
+      defaultLoadout: [
+        "weapons\\plasma rifle\\plasma rifle",
+        "weapons\\rocket launcher\\rocket launcher",
+      ],
+    });
+    const p = world.spawnPlayer(0, "Chief", 0);
+    p.weaponIndex = 0; // Plasma Rifle
+    world.drainEvents();
+
+    p.controlFlags = CONTROL_FLAG_PRIMARY_TRIGGER;
+    p.prevControlFlags = 0;
+    world.stepPlayerCombat(p);
+    const plasmaEvents = world.drainEvents();
+    assert.equal(
+      plasmaEvents.find((e) => e.type === "projectile_created"),
+      undefined,
+      "client-predicted Plasma Rifle must not emit projectile_created (0x1e)",
+    );
+    assert.equal(world.activeProjectiles.length, 1);
+    assert.equal(world.activeProjectiles[0]!.usesObjectIndex, false);
+
+    // Rocket Launcher (server-replicated: triggerFlags & 0x2000 === 0) MUST emit projectile_created (0x1e)
+    const rocketDef = DEFAULT_COMBAT_CONFIG.weapons["weapons\\rocket launcher\\rocket launcher"]!;
+    assert.equal(isWeaponTriggerClientPredicted(rocketDef, 0), false);
+    p.weaponIndex = 1; // Rocket Launcher
+    p.prevControlFlags = 0;
+    world.stepPlayerCombat(p);
+    const rocketEvents = world.drainEvents();
+    const projCreated = rocketEvents.find((e) => e.type === "projectile_created");
+    assert.ok(projCreated && projCreated.type === "projectile_created");
+    assert.equal(projCreated.usesObjectIndex, true);
+    assert.ok(projCreated.projectileId >= 1 && projCreated.projectileId <= 510);
+  });
+
+  it("Fix #4: health pack pickup emits 0x00 Object Delete and does not immediately respawn when effectiveSpawnTimeSeconds is 0", () => {
+    const HEALTH_PACK_DATUM = 0xe9000101;
+    const world = new WorldState(null, {
+      equipment: {
+        maxFragGrenades: 4,
+        maxPlasmaGrenades: 4,
+        gametypeFlags: [],
+        spawns: [
+          {
+            index: 0,
+            position: { x: 5, y: 0, z: 0 },
+            facing: 0,
+            type0: 0,
+            type1: 0,
+            type2: 0,
+            type3: 0,
+            spawnTimeSeconds: 0,
+            effectiveSpawnTimeSeconds: 0,
+            collection: {
+              datum: 0xdead0020,
+              name: "itmc\\health_pack",
+              permutations: [
+                {
+                  weight: 1,
+                  itemClass: "eqip",
+                  itemDatum: HEALTH_PACK_DATUM,
+                  kind: "health_pack",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    const sp = world.equipmentSpawners[0]!;
+    const hpObjIdx = sp.objectIndex;
+    const p = world.spawnPlayer(0, "Chief", 0);
+    p.bodyVitality = 0.5;
+    p.position = { x: 5, y: 0, z: 0 };
+    p.floorZ = 0;
+    world.drainEvents();
+
+    world.stepPlayer(p.playerIndex);
+    const events = world.drainEvents();
+    const pickupEv = events.find((e) => e.type === "item_picked_up");
+    assert.ok(pickupEv && pickupEv.type === "item_picked_up");
+    assert.equal(pickupEv.itemClass, "eqip");
+    assert.equal(pickupEv.kind, "health_pack");
+    assert.equal(pickupEv.itemObjectId, hpObjIdx);
+    assert.equal(sp.active, false);
+    assert.equal(sp.respawnTicks, DEFAULT_EQUIPMENT_RESPAWN_SECONDS * 30);
+
+    // Wire 0x00 Object Delete encodes the exact health pack objectIndex
+    const pkt00 = encodeObjectDelete00(pickupEv.itemObjectId);
+    const hdr00 = parseBitstreamHeader(pkt00);
+    assert.ok(hdr00);
+    assert.equal(hdr00.messageType, MSG_OBJECT_DELETE);
+    assert.equal(hdr00.reader.readBits(9), hpObjIdx);
+
+    // Stepping spawners on the next tick must NOT immediately respawn the health pack
+    world.stepEquipmentSpawners();
+    assert.equal(sp.active, false);
+    assert.equal(
+      world.drainEvents().find((e) => e.type === "item_spawned"),
+      undefined,
+    );
+  });
+
+  it("Fix #5: walk-over ammo scavenging adds reserve rounds, emits 0x06 (offset=1) + 0x03/0x2c, and deletes emptied ground weapons (0x00)", () => {
+    const PISTOL_DATUM = DEFAULT_COMBAT_CONFIG.weapons["weapons\\pistol\\pistol"]!.datum;
+    const world = new WorldState(null, {
+      defaultLoadout: ["weapons\\pistol\\pistol"],
+    });
+    const p = world.spawnPlayer(0, "Chief", 0);
+    const pistol = p.weapons[0]!;
+    pistol.roundsLoaded = 12;
+    pistol.roundsReserve = 20; // magMax = 120
+    p.position = { x: 10, y: 0, z: 0 };
+    p.floorZ = 0;
+
+    // Drop a matching pistol with 12 loaded + 24 unloaded = 36 rounds total
+    const droppedObjIdx = world.allocateObjectIndex();
+    world.trackDroppedWeapon({
+      objectIndex: droppedObjIdx,
+      definitionIndex: PISTOL_DATUM,
+      position: { x: 10, y: 0, z: 0 },
+      held: false,
+      isNetgameManaged: false,
+      isObjective: false,
+      roundsLoaded: 12,
+      roundsReserve: 24,
+      age: 0,
+    });
+    world.drainEvents();
+
+    // Walk over while NOT reloading -> emits weapon_ammo_scavenged (isReloading=false) + entity_despawned (0x00)
+    world.stepPlayer(p.playerIndex);
+    const events1 = world.drainEvents();
+    const scav1 = events1.find((e) => e.type === "weapon_ammo_scavenged");
+    assert.ok(scav1 && scav1.type === "weapon_ammo_scavenged");
+    assert.equal(scav1.roundsAdded, 36);
+    assert.equal(scav1.roundsReserve, 56);
+    assert.equal(scav1.isReloading, false);
+    assert.equal(pistol.roundsReserve, 56);
+
+    const despawn1 = events1.find((e) => e.type === "entity_despawned");
+    assert.ok(despawn1 && despawn1.type === "entity_despawned");
+    assert.equal(despawn1.objectIndex, droppedObjIdx);
+    assert.equal(world.droppedWeapons.length, 0);
+
+    // Verify wire 0x06 (HUD_PICKUP_OFFSET_AMMO = 1) + 0x03 (node-local 0,0,0) + 0x00
+    const pkt06 = encodeHudItemPickup06({
+      definitionIndex: scav1.definitionIndex,
+      messageIndexOffset: HUD_PICKUP_OFFSET_AMMO,
+      count: scav1.roundsAdded,
+    });
+    const dec06 = decodeHudItemPickup06(pkt06);
+    assert.ok(dec06);
+    assert.equal(dec06.messageIndexOffset, 1);
+    assert.equal(dec06.count, 36);
+
+    const pkt03 = encodeCarriedWeaponUpdate03({
+      objectIndex: scav1.weaponObjectId,
+      headerField1: 0,
+      headerField2: 0,
+      headerFlag: true,
+      field2: scav1.roundsReserve,
+      field3: 0,
+      field4: 0,
+    });
+    const dec03 = decodeObjectWeaponUpdate03(pkt03);
+    assert.ok(dec03);
+    assert.deepEqual(dec03.position, { x: 0, y: 0, z: 0 });
+    assert.equal(dec03.field2, 56);
+
+    // Now test walk-over scavenging WHILE reloading -> isReloading=true -> 0x2c
+    pistol.reloadTimer = 30;
+    const droppedObjIdx2 = world.allocateObjectIndex();
+    world.trackDroppedWeapon({
+      objectIndex: droppedObjIdx2,
+      definitionIndex: PISTOL_DATUM,
+      position: { x: 10, y: 0, z: 0 },
+      held: false,
+      isNetgameManaged: false,
+      isObjective: false,
+      roundsLoaded: 6,
+      roundsReserve: 10,
+      age: 0,
+    });
+    world.drainEvents();
+
+    world.stepPlayer(p.playerIndex);
+    const events2 = world.drainEvents();
+    const scav2 = events2.find((e) => e.type === "weapon_ammo_scavenged");
+    assert.ok(scav2 && scav2.type === "weapon_ammo_scavenged");
+    assert.equal(scav2.roundsAdded, 16);
+    assert.equal(scav2.isReloading, true);
+    assert.equal(pistol.roundsReserve, 72);
+
+    const pkt2c = encodeWeaponReloadScavenge2c({
+      objectIndex: scav2.weaponObjectId,
+      magazineIndex: scav2.magazineIndex,
+      roundsAdded: scav2.roundsAdded,
+    });
+    const dec2c = decodeWeaponReloadScavenge2c(pkt2c);
+    assert.ok(dec2c);
+    assert.equal(dec2c.objectIndex, pistol.objectIndex);
+    assert.equal(dec2c.roundsAdded, 16);
+  });
+
+  it("Fix #7: 0x0c respawnTimerTicks matches or slightly exceeds exact server ticks until world emits respawned", () => {
+    const world = new WorldState(null, { respawnDelayTicks: 90 });
+    const p = world.spawnPlayer(0, "Chief", 0);
+    world.drainEvents();
+
+    world.applyDamage(p, 500, { cause: "falling", instantKill: true });
+    const diedEv = world.drainEvents().find((e) => e.type === "died");
+    assert.ok(diedEv && diedEv.type === "died");
+    // Falling suicide = 90 base + 150 suicidePenalty = 240 ticks
+    assert.equal(diedEv.respawnTimer, 240);
+
+    const timer0c = computeRespawnTimerTicksFor0c(diedEv.respawnTimer);
+    assert.equal(timer0c, diedEv.respawnTimer + RESPAWN_TIMER_0C_CUSHION_TICKS);
+
+    // Verify 0x0c wire packet carries timer0c
+    const deathPkts = buildPlayerDeathPackets({
+      victimNetPlayerIndex: p.playerIndex + 1,
+      victimObjectIndex: p.objectIndex,
+      victimKills: diedEv.kills,
+      victimBetrayals: diedEv.betrayals,
+      victimDeaths: diedEv.deaths,
+      victimSuicides: diedEv.suicides,
+      respawnTimerTicks: timer0c,
+      eventId: 0x06,
+      targetHandle: 0xffffffff,
+      damage0bAlreadySent: true,
+    });
+    const pkt0c = deathPkts.find((pkt) => pkt.msgId === MSG_UNIT_STATE_UPDATE);
+    assert.ok(pkt0c);
+    const dec0c = decodeUnitStateUpdate0c(pkt0c.payload);
+    assert.ok(dec0c);
+    assert.equal(dec0c.respawnTimerTicks, timer0c);
+
+    // Count exact number of stepRespawns() ticks until "respawned" is emitted
+    let ticksToRespawn = 0;
+    let respawned = false;
+    for (let i = 0; i < 300; i++) {
+      world.stepRespawns();
+      ticksToRespawn += 1;
+      if (world.drainEvents().some((e) => e.type === "respawned")) {
+        respawned = true;
+        break;
+      }
+    }
+    assert.equal(respawned, true);
+    assert.equal(ticksToRespawn, diedEv.respawnTimer);
+    assert.ok(
+      timer0c >= ticksToRespawn && timer0c <= ticksToRespawn + 2,
+      `0x0c respawnTimerTicks (${timer0c}) must be 0..2 ticks >= actual ticks to respawn (${ticksToRespawn})`,
+    );
   });
 });

@@ -1231,6 +1231,22 @@ export function encodeObjectWeaponUpdate03(u: ObjectWeaponUpdate03): Buffer {
   });
 }
 
+/**
+ * `0x03` for a weapon carried/attached to a biped or vehicle (`weap+0x11c != -1`).
+ * Per HALO_CE_NETWORK_SPEC.md §5.3, `haloce.exe` (`FUN_004c9430` -> `FUN_004f8bd0`)
+ * treats `position` as parent-node-local hand space; sending world coordinates
+ * displaces the weapon's node matrices and silences firing/reload sounds.
+ */
+export function encodeCarriedWeaponUpdate03(
+  u: Omit<ObjectWeaponUpdate03, "position" | "velocity">,
+): Buffer {
+  return encodeObjectWeaponUpdate03({
+    ...u,
+    position: { x: 0, y: 0, z: 0 },
+    velocity: { x: 0, y: 0, z: 0 },
+  });
+}
+
 export function decodeObjectWeaponUpdate03(buf: Uint8Array): ObjectWeaponUpdate03 | null {
   const hdr = parseBitstreamHeader(buf);
   if (!hdr || hdr.messageType !== MSG_OBJECT_WEAPON_UPDATE || hdr.headerFlag !== 0) {

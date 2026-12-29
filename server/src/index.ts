@@ -25,6 +25,7 @@ import {
   HUD_EVENT_KILLED,
   HUD_EVENT_NONE_HANDLE,
   HUD_EVENT_SUICIDE,
+  HUD_PICKUP_OFFSET_AMMO,
   HUD_PICKUP_OFFSET_GRENADE,
   HUD_PICKUP_OFFSET_STANDARD,
   MSG_CLIENT_INPUT,
@@ -47,7 +48,7 @@ import {
   encodeLocalPlayerVehicleUpdate24,
   encodeMapReset17,
   encodeObjectDelete00,
-  encodeObjectWeaponUpdate03,
+  encodeCarriedWeaponUpdate03,
   encodeOddballScoreboard12,
   encodePlayerActionEvent0a,
   encodePlayerStats15,
@@ -83,6 +84,7 @@ import {
   VEHICLE_FLAG_FLIPPING,
   VEHICLE_INCREMENTAL_RATE,
   WorldState,
+  computeRespawnTimerTicksFor0c,
   type PlayerWorldState,
 } from "./game/world.js";
 import {
@@ -378,11 +380,45 @@ function flushWorldEvents(): void {
   }
   const sentDamage0bPlayers = new Set<number>();
   for (const ev of events) {
+    if (ev.type === "projectile_created") {
+      // Only server-replicated projectiles (trigger.flags & 0x2000 == 0) emit 0x1e (§5.3).
+      const projObjIndex = ev.projectileId & 0x1ff;
+      if (ev.usesObjectIndex === true && projObjIndex >= 1 && projObjIndex <= 510) {
+        const vLen = Math.hypot(ev.velocity.x, ev.velocity.y, ev.velocity.z);
+        const forward =
+          vLen > 1e-6
+            ? {
+                x: ev.velocity.x / vLen,
+                y: ev.velocity.y / vLen,
+                z: ev.velocity.z / vLen,
+              }
+            : { x: 1, y: 0, z: 0 };
+        const up =
+          Math.abs(forward.z) > 0.99 ? { x: 1, y: 0, z: 0 } : { x: 0, y: 0, z: 1 };
+        const pkt1e = encodeProjectileCreate1e({
+          definitionIndex: ev.definitionIndex,
+          objectIndex: projObjIndex,
+          playerIndex: ev.playerIndex + 1,
+          parentObjectIndex: ev.parentObjectIndex & 0x1ff,
+          forward,
+          up,
+          position: ev.position,
+          velocity: ev.velocity,
+        });
+        if (cli.verbose) {
+          console.log(
+            `[tx] 0x1e projectileCreate obj=${projObjIndex} def=0x${(ev.definitionIndex >>> 0).toString(16)} p=${ev.playerIndex + 1} len=${pkt1e.length}`,
+          );
+        }
+        broadcastReliable(pkt1e);
+      }
+      continue;
+    }
     if (ev.type === "projectile_detonated") {
       // Broadcast reliable 0x30 (Projectile Detonate) — NOT 0x00 Object Delete —
-      // so haloce.exe plays the explosion effect/sound and deletes the projectile cleanly (§5.3).
+      // strictly for server-replicated projectiles (usesObjectIndex === true, §5.3).
       const projObjIndex = ev.projectileId & 0x1ff;
-      if (ev.usesObjectIndex !== false && projObjIndex >= 1 && projObjIndex <= 510) {
+      if (ev.usesObjectIndex === true && projObjIndex >= 1 && projObjIndex <= 510) {
         const pkt30 = encodeProjectileDetonate30({
           objectIndex: projObjIndex,
           position: ev.position,
@@ -536,13 +572,12 @@ function flushWorldEvents(): void {
         ? Math.max(0, Math.min(1, 1 - ev.age))
         : 0;
       const ageQuantized = Math.max(0, Math.min(63, Math.round(ageDepletion * 63)));
-      const pkt03 = encodeObjectWeaponUpdate03({
+      // Carried weapons MUST pack node-local (0,0,0) position/velocity in 0x03 (§5.3).
+      const pkt03 = encodeCarriedWeaponUpdate03({
         objectIndex: ev.weaponObjectId,
         headerField1: 0,
         headerField2: 0,
         headerFlag: true,
-        position: p ? p.position : { x: 0, y: 0, z: 0 },
-        velocity: { x: 0, y: 0, z: 0 },
         field2: ev.roundsReserve,
         field3: 0,
         field4: ageQuantized,
@@ -584,6 +619,48 @@ function flushWorldEvents(): void {
       broadcastReliable(pkt2c);
       continue;
     }
+    if (ev.type === "weapon_ammo_scavenged") {
+      const scavSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
+      if (scavSlot) {
+        peers.get(scavSlot.peerId)?.sendReliablePayload(
+          encodeHudItemPickup06({
+            definitionIndex: ev.definitionIndex,
+            messageIndexOffset: HUD_PICKUP_OFFSET_AMMO,
+            count: ev.roundsAdded,
+          }),
+        );
+      }
+      if (ev.isReloading) {
+        const pkt2c = encodeWeaponReloadScavenge2c({
+          objectIndex: ev.weaponObjectId,
+          magazineIndex: ev.magazineIndex,
+          roundsAdded: ev.roundsAdded,
+        });
+        if (cli.verbose) {
+          console.log(
+            `[tx] 0x2c weaponReloadScavenge (walkover) obj=${ev.weaponObjectId} mag=${ev.magazineIndex} added=${ev.roundsAdded} len=${pkt2c.length}`,
+          );
+        }
+        broadcastReliable(pkt2c);
+      } else {
+        const pkt03 = encodeCarriedWeaponUpdate03({
+          objectIndex: ev.weaponObjectId,
+          headerField1: 0,
+          headerField2: 0,
+          headerFlag: true,
+          field2: ev.roundsReserve,
+          field3: 0,
+          field4: 0,
+        });
+        if (cli.verbose) {
+          console.log(
+            `[tx] 0x03 weaponUpdate (scavenge) obj=${ev.weaponObjectId} reserve=${ev.roundsReserve} added=${ev.roundsAdded} len=${pkt03.length}`,
+          );
+        }
+        broadcastReliable(pkt03);
+      }
+      continue;
+    }
     if (ev.type === "weapon_age_updated") {
       // Rate-limit reliable full (hf=0) 0x03 battery age updates to 2 Hz (15 ticks,
       // haloceded.exe DAT_0059a448 = 15) and skip redundant updates when quantized 6-bit
@@ -599,18 +676,16 @@ function flushWorldEvents(): void {
         ageQuantized !== state.lastQuantizedAge &&
         (simTickCount - state.lastSyncTick >= 15 || ageQuantized >= 63)
       ) {
-        const p = world.getPlayer(ev.playerIndex);
         state.seq = (state.seq + 1) % 255;
         state.lastQuantizedAge = ageQuantized;
         state.lastSyncTick = simTickCount;
         weaponAgeSyncState.set(ev.weaponObjectId, state);
-        const pkt03 = encodeObjectWeaponUpdate03({
+        // Carried weapons MUST pack node-local (0,0,0) position/velocity in 0x03 (§5.3).
+        const pkt03 = encodeCarriedWeaponUpdate03({
           objectIndex: ev.weaponObjectId,
           headerField1: 0,
           headerField2: state.seq,
           headerFlag: true,
-          position: p ? world.getPlayerEyePosition(p) : { x: 0, y: 0, z: 0 },
-          velocity: { x: 0, y: 0, z: 0 },
           field2: 0,
           field3: 0,
           field4: ageQuantized,
@@ -916,7 +991,9 @@ function flushWorldEvents(): void {
         victimBetrayals: ev.betrayals,
         victimDeaths: ev.deaths,
         victimSuicides: ev.suicides,
-        respawnTimerTicks: deadPlayer?.respawnTimer ?? 0,
+        respawnTimerTicks: computeRespawnTimerTicksFor0c(
+          ev.respawnTimer ?? deadPlayer?.respawnTimer ?? 0,
+        ),
         eventId,
         targetHandle,
         damage0bAlreadySent: sentDamage0bPlayers.has(ev.playerIndex),
@@ -1486,14 +1563,11 @@ socket.on("listening", () => {
   );
 });
 
-const simTimer = setInterval(() => {
-  const now = Date.now();
-  for (const peer of [...peers.values()]) {
-    if (peer.state !== "closed" && peer.isTimedOut(PEER_INACTIVITY_TIMEOUT_MS, now)) {
-      console.log(`[GT2] ${peer.id}: inactivity timeout (${PEER_INACTIVITY_TIMEOUT_MS}ms)`);
-      peer.timeoutClose();
-    }
-  }
+const EXACT_TICK_MS = 1000 / 30;
+let lastSimNowMs = performance.now();
+let simAccumMs = 0;
+
+function runOneSimTick(): void {
   const ready = getReadySlots();
   if (ready.length === 0) {
     return;
@@ -1669,7 +1743,30 @@ const simTimer = setInterval(() => {
       }
     }
   }
-}, TICK_INTERVAL_MS);
+}
+
+const simTimer = setInterval(() => {
+  const now = Date.now();
+  for (const peer of [...peers.values()]) {
+    if (peer.state !== "closed" && peer.isTimedOut(PEER_INACTIVITY_TIMEOUT_MS, now)) {
+      console.log(`[GT2] ${peer.id}: inactivity timeout (${PEER_INACTIVITY_TIMEOUT_MS}ms)`);
+      peer.timeoutClose();
+    }
+  }
+  const nowPerf = performance.now();
+  simAccumMs += Math.min(nowPerf - lastSimNowMs, EXACT_TICK_MS * 4);
+  lastSimNowMs = nowPerf;
+  if (getReadySlots().length === 0) {
+    simAccumMs = 0;
+    return;
+  }
+  let steps = 0;
+  while (simAccumMs >= EXACT_TICK_MS && steps < 4) {
+    simAccumMs -= EXACT_TICK_MS;
+    runOneSimTick();
+    steps += 1;
+  }
+}, Math.min(16, TICK_INTERVAL_MS));
 simTimer.unref?.();
 
 socket.bind(cli.port);

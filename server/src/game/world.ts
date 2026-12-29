@@ -18,6 +18,7 @@ import {
 import {
   DEFAULT_BIPED_PHYSICS_CONFIG,
   DEFAULT_COMBAT_CONFIG,
+  DEFAULT_EQUIPMENT_RESPAWN_SECONDS,
   NETGAME_FLAG_CTF_FLAG,
   NETGAME_FLAG_KING_HILL,
   NETGAME_FLAG_ODDBALL,
@@ -27,6 +28,7 @@ import {
   SURFACE_FLAG_CLIMBABLE,
   computePhysicsMassPointClearance,
   computeVehicleGroundClearance,
+  isWeaponTriggerClientPredicted,
   type BipedPhysicsConfig,
   type DamageEffectDef,
   type DynamicCapsuleObstacle,
@@ -175,6 +177,17 @@ export const UNIVERSAL_FLAG_DEFAULT_BIT8 = 0x100;
 // Phase 11B: Respawn, GC, Vehicle Reset, Multikill, Assist, TK Ban, Match Lifecycle
 export const RESPAWN_MIN_TICKS = 90; // 3.0s (`FUN_0045bba0`)
 export const RESPAWN_MAX_TICKS = 9000; // 300.0s (`FUN_0045bba0`)
+/**
+ * Small tick cushion added to `0x0c` `respawn_timer_ticks` so `haloce.exe`'s
+ * local 30 Hz countdown never hits 0 before the server's respawn `0x20 -> 0x1d -> 0x08`
+ * arrives (which would otherwise display "Waiting for space to clear").
+ */
+export const RESPAWN_TIMER_0C_CUSHION_TICKS = 2;
+
+export function computeRespawnTimerTicksFor0c(respawnTimer: number): number {
+  if (respawnTimer <= 0) return 0;
+  return Math.min(RESPAWN_MAX_TICKS, Math.round(respawnTimer) + RESPAWN_TIMER_0C_CUSHION_TICKS);
+}
 export const DESPAWN_GC_TICKS = 900; // 30.0s (`FUN_0045ada0`)
 export const VEHICLE_RESET_DISTANCE = Math.fround(1.5); // 1.5 wu (`FUN_00522e40`)
 export const DEFAULT_VEHICLE_RESPAWN_TICKS = 1800; // 60.0s (`DAT_005f54e0`)
@@ -453,6 +466,7 @@ export interface PlayerDiedEvent {
   suicides: number;
   betrayals: number;
   isBetrayal: boolean;
+  respawnTimer: number;
 }
 
 export interface WeaponSwappedEvent {
@@ -482,6 +496,17 @@ export interface GrenadeThrownEvent {
   definitionIndex: number;
   position: Vec3;
   velocity: Vec3;
+}
+
+export interface ProjectileCreatedEvent {
+  type: "projectile_created";
+  playerIndex: number;
+  parentObjectIndex: number;
+  projectileId: number;
+  definitionIndex: number;
+  position: Vec3;
+  velocity: Vec3;
+  usesObjectIndex: boolean;
 }
 
 export interface ProjectileDetonatedEvent {
@@ -664,6 +689,18 @@ export interface WeaponReloadScavengedEvent {
   roundsAdded: number;
 }
 
+export interface WeaponAmmoScavengedEvent {
+  type: "weapon_ammo_scavenged";
+  playerIndex: number;
+  objectIndex: number;
+  weaponObjectId: number;
+  definitionIndex: number;
+  magazineIndex: number;
+  roundsAdded: number;
+  roundsReserve: number;
+  isReloading: boolean;
+}
+
 export interface WeaponAgeUpdatedEvent {
   type: "weapon_age_updated";
   playerIndex: number;
@@ -689,9 +726,11 @@ export type WorldLifecycleEvent =
   | WeaponReloadedEvent
   | WeaponReloadInterruptedEvent
   | WeaponReloadScavengedEvent
+  | WeaponAmmoScavengedEvent
   | WeaponAgeUpdatedEvent
   | MeleeAttackEvent
   | GrenadeThrownEvent
+  | ProjectileCreatedEvent
   | ProjectileDetonatedEvent
   | VehicleEnteredEvent
   | VehicleExitedEvent
@@ -2605,6 +2644,7 @@ export class WorldState {
       z: Math.fround(veh.position.z + veh.up.z * 0.7 + aimZ * 1.2),
     };
 
+    const isClientPredicted = isWeaponTriggerClientPredicted(def, triggerIndex);
     for (let i = 0; i < count; i++) {
       const yawJitter = count > 1 ? ((i / (count - 1)) * 2 - 1) * err * 0.5 : 0;
       const pitchJitter = count > 1 ? ((i % 3) - 1) * err * 0.3 : 0;
@@ -2615,23 +2655,39 @@ export class WorldState {
       const dirY = Math.sin(yaw) * cosP;
       const dirZ = Math.sin(pitch);
 
+      const usesObjectIndex = !isClientPredicted;
+      const projId = usesObjectIndex ? this.allocateObjectIndex() : this.nextProjectileId++;
+      const projVel: Vec3 = {
+        x: Math.fround(dirX * speed),
+        y: Math.fround(dirY * speed),
+        z: Math.fround(dirZ * speed),
+      };
       this.activeProjectiles.push({
-        id: this.nextProjectileId++,
+        id: projId,
         ownerIndex: p.playerIndex,
         sourceVehicleId: veh.id,
         def: projDef,
         position: { x: muzzle.x, y: muzzle.y, z: muzzle.z },
-        velocity: {
-          x: Math.fround(dirX * speed),
-          y: Math.fround(dirY * speed),
-          z: Math.fround(dirZ * speed),
-        },
+        velocity: projVel,
         ageTicks: 0,
         fuseTicks: -1,
         bounced: false,
         stuckToPlayerIndex: null,
         stuckOffset: { x: 0, y: 0, z: 0 },
+        usesObjectIndex,
       });
+      if (usesObjectIndex) {
+        this.pendingEvents.push({
+          type: "projectile_created",
+          playerIndex: p.playerIndex,
+          parentObjectIndex: veh.objectIndex,
+          projectileId: projId,
+          definitionIndex: projDef.datum,
+          position: { x: muzzle.x, y: muzzle.y, z: muzzle.z },
+          velocity: { ...projVel },
+          usesObjectIndex: true,
+        });
+      }
     }
     return true;
   }
@@ -2680,6 +2736,7 @@ export class WorldState {
     );
     const speed = projDef.initialVelocity;
 
+    const isClientPredicted = isWeaponTriggerClientPredicted(def, triggerIndex);
     for (let i = 0; i < count; i++) {
       // Deterministic spread when count > 1, small/zero spread for single shots
       const yawJitter = count > 1 ? ((i / (count - 1)) * 2 - 1) * err * 0.5 : 0;
@@ -2691,22 +2748,38 @@ export class WorldState {
       const dirY = Math.sin(yaw) * cosP;
       const dirZ = Math.sin(pitch);
 
+      const usesObjectIndex = !isClientPredicted;
+      const projId = usesObjectIndex ? this.allocateObjectIndex() : this.nextProjectileId++;
+      const projVel: Vec3 = {
+        x: Math.fround(dirX * speed),
+        y: Math.fround(dirY * speed),
+        z: Math.fround(dirZ * speed),
+      };
       this.activeProjectiles.push({
-        id: this.nextProjectileId++,
+        id: projId,
         ownerIndex: p.playerIndex,
         def: projDef,
         position: { x: eye.x, y: eye.y, z: eye.z },
-        velocity: {
-          x: Math.fround(dirX * speed),
-          y: Math.fround(dirY * speed),
-          z: Math.fround(dirZ * speed),
-        },
+        velocity: projVel,
         ageTicks: 0,
         fuseTicks: -1,
         bounced: false,
         stuckToPlayerIndex: null,
         stuckOffset: { x: 0, y: 0, z: 0 },
+        usesObjectIndex,
       });
+      if (usesObjectIndex) {
+        this.pendingEvents.push({
+          type: "projectile_created",
+          playerIndex: p.playerIndex,
+          parentObjectIndex: p.objectIndex,
+          projectileId: projId,
+          definitionIndex: projDef.datum,
+          position: { x: eye.x, y: eye.y, z: eye.z },
+          velocity: { ...projVel },
+          usesObjectIndex: true,
+        });
+      }
     }
   }
 
@@ -3463,6 +3536,7 @@ export class WorldState {
             projectileId: proj.id,
             position: { x: point.x, y: point.y, z: point.z },
             grenadeType: "rocket",
+            usesObjectIndex: Boolean(proj.usesObjectIndex),
           });
         } else if (dmgDef) {
           const speed = Math.hypot(proj.velocity.x, proj.velocity.y, proj.velocity.z) || 1;
@@ -3471,6 +3545,9 @@ export class WorldState {
             attackerIndex: proj.ownerIndex,
             damageDir: { x: proj.velocity.x / speed, y: proj.velocity.y / speed, z: proj.velocity.z / speed },
           });
+        }
+        if (proj.usesObjectIndex) {
+          this.freeObjectIndex(proj.id);
         }
         proj.dead = true;
         continue;
@@ -3518,7 +3595,11 @@ export class WorldState {
             projectileId: proj.id,
             position: { x: worldHit.point.x, y: worldHit.point.y, z: worldHit.point.z },
             grenadeType: "rocket",
+            usesObjectIndex: Boolean(proj.usesObjectIndex),
           });
+        }
+        if (proj.usesObjectIndex) {
+          this.freeObjectIndex(proj.id);
         }
         proj.dead = true;
         continue;
@@ -3975,6 +4056,7 @@ export class WorldState {
         suicides: p.suicides,
         betrayals: p.betrayals,
         isBetrayal,
+        respawnTimer: p.respawnTimer,
       });
       this.onPlayerDiedCb?.(p, cause);
     }
@@ -5435,8 +5517,12 @@ export class WorldState {
           break;
       }
       if (picked) {
+        const respawnSec =
+          sp.spawn.effectiveSpawnTimeSeconds > 0
+            ? sp.spawn.effectiveSpawnTimeSeconds
+            : DEFAULT_EQUIPMENT_RESPAWN_SECONDS;
         sp.active = false;
-        sp.respawnTicks = sp.spawn.effectiveSpawnTimeSeconds * 30;
+        sp.respawnTicks = respawnSec * 30;
         this.pendingEvents.push({
           type: "item_picked_up",
           playerIndex: p.playerIndex,
@@ -5458,6 +5544,119 @@ export class WorldState {
             damageFlags: p.damageFlags,
           });
         }
+      }
+    }
+
+    // Walk-over ammo scavenging from unattached ground weapons (both spawners and dropped weapons)
+    // whose weaponTagDatum matches one of the player's carried ballistic weapons.
+    for (const sp of this.equipmentSpawners) {
+      if (!sp.active || !sp.activePermutation || sp.activePermutation.itemClass !== "weap") {
+        continue;
+      }
+      const dx = p.position.x - sp.spawn.position.x;
+      const dy = p.position.y - sp.spawn.position.y;
+      const dz = p.position.z - sp.spawn.position.z;
+      if (dx * dx + dy * dy + dz * dz > r2) continue;
+
+      const carried = p.weapons.find(
+        (w) =>
+          w.definitionIndex === sp.activePermutation!.itemDatum &&
+          !w.def.isBattery &&
+          w.roundsReserve < w.def.magMax,
+      );
+      if (!carried) continue;
+
+      const groundTotal = sp.activeWeaponAmmoReserve + sp.activeWeaponAmmoLoaded;
+      if (groundTotal <= 0) continue;
+
+      const space = carried.def.magMax - carried.roundsReserve;
+      const roundsAdded = Math.min(groundTotal, space);
+      if (roundsAdded <= 0) continue;
+
+      carried.roundsReserve += roundsAdded;
+      const fromUnloaded = Math.min(sp.activeWeaponAmmoReserve, roundsAdded);
+      sp.activeWeaponAmmoReserve -= fromUnloaded;
+      sp.activeWeaponAmmoLoaded -= roundsAdded - fromUnloaded;
+
+      this.pendingEvents.push({
+        type: "weapon_ammo_scavenged",
+        playerIndex: p.playerIndex,
+        objectIndex: p.objectIndex,
+        weaponObjectId: carried.objectIndex,
+        definitionIndex: carried.definitionIndex,
+        magazineIndex: 0,
+        roundsAdded,
+        roundsReserve: carried.roundsReserve,
+        isReloading: carried.reloadTimer > 0,
+      });
+
+      if (sp.activeWeaponAmmoReserve + sp.activeWeaponAmmoLoaded <= 0) {
+        const respawnSec =
+          sp.spawn.effectiveSpawnTimeSeconds > 0
+            ? sp.spawn.effectiveSpawnTimeSeconds
+            : DEFAULT_EQUIPMENT_RESPAWN_SECONDS;
+        sp.active = false;
+        sp.respawnTicks = respawnSec * 30;
+        this.pendingEvents.push({
+          type: "entity_despawned",
+          kind: "weapon",
+          objectIndex: sp.objectIndex,
+        });
+      }
+    }
+
+    for (let i = this.droppedWeapons.length - 1; i >= 0; i--) {
+      const dw = this.droppedWeapons[i];
+      if (dw.held) continue;
+      const dx = p.position.x - dw.position.x;
+      const dy = p.position.y - dw.position.y;
+      const dz = p.position.z - dw.position.z;
+      if (dx * dx + dy * dy + dz * dz > r2) continue;
+
+      const carried = p.weapons.find(
+        (w) =>
+          w.definitionIndex === dw.definitionIndex &&
+          !w.def.isBattery &&
+          w.roundsReserve < w.def.magMax,
+      );
+      if (!carried) continue;
+
+      let groundUnloaded = dw.roundsReserve ?? 0;
+      let groundLoaded = dw.roundsLoaded ?? 0;
+      const groundTotal = groundUnloaded + groundLoaded;
+      if (groundTotal <= 0) continue;
+
+      const space = carried.def.magMax - carried.roundsReserve;
+      const roundsAdded = Math.min(groundTotal, space);
+      if (roundsAdded <= 0) continue;
+
+      carried.roundsReserve += roundsAdded;
+      const fromUnloaded = Math.min(groundUnloaded, roundsAdded);
+      groundUnloaded -= fromUnloaded;
+      groundLoaded -= roundsAdded - fromUnloaded;
+      dw.roundsReserve = groundUnloaded;
+      dw.roundsLoaded = groundLoaded;
+
+      this.pendingEvents.push({
+        type: "weapon_ammo_scavenged",
+        playerIndex: p.playerIndex,
+        objectIndex: p.objectIndex,
+        weaponObjectId: carried.objectIndex,
+        definitionIndex: carried.definitionIndex,
+        magazineIndex: 0,
+        roundsAdded,
+        roundsReserve: carried.roundsReserve,
+        isReloading: carried.reloadTimer > 0,
+      });
+
+      if (groundUnloaded + groundLoaded <= 0) {
+        this.droppedWeapons.splice(i, 1);
+        this.freeObjectIndex(dw.objectIndex);
+        this.pendingEvents.push({
+          type: "entity_despawned",
+          kind: "weapon",
+          objectIndex: dw.objectIndex,
+        });
       }
     }
   }
@@ -5547,9 +5746,13 @@ export class WorldState {
       };
       // Allocate a fresh objectIndex for the spawner when it respawns so it
       // never collides with the weapon now held by the player.
+      const respawnSec =
+        sp.spawn.effectiveSpawnTimeSeconds > 0
+          ? sp.spawn.effectiveSpawnTimeSeconds
+          : DEFAULT_EQUIPMENT_RESPAWN_SECONDS;
       sp.objectIndex = this.allocateObjectIndex();
       sp.active = false;
-      sp.respawnTicks = sp.spawn.effectiveSpawnTimeSeconds * 30;
+      sp.respawnTicks = respawnSec * 30;
     } else {
       const { index, dw, def } = best;
       groundObjIdx = dw.objectIndex;

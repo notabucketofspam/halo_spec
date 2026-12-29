@@ -206,7 +206,11 @@ export interface ProjectileDef {
   materialResponseRestitution?: number; // from proj+0x240 material_responses
 }
 
+export const WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED = 0x2000; // weap_tag.triggers[i]+0x00 bit 13 (haloce.exe:0x004c72d0)
+export const DEFAULT_EQUIPMENT_RESPAWN_SECONDS = 30;
+
 export interface WeaponTriggerDef {
+  flags?: number; // trg+0x00 uint32 (bit 13 / 0x2000 = client-predicted projectile)
   rpsMin: number; // trg+0x04
   rpsMax: number; // trg+0x08
   projectilesPerShot: number; // trg+0x6e int16
@@ -224,6 +228,7 @@ export interface WeaponDef {
   magMax: number;
   magSize: number;
   chamberTimeSec: number; // +0x14
+  triggerFlags?: number; // trg[0]+0x00 uint32
   rpsMin: number; // trg+0x04
   rpsMax: number; // trg+0x08
   projectilesPerShot: number; // trg+0x6e int16
@@ -235,6 +240,19 @@ export interface WeaponDef {
   meleeDamageEffect?: DamageEffectDef;
   projectile?: ProjectileDef;
   isBattery: boolean;
+}
+
+/**
+ * Returns true when `weap_tag.triggers[triggerIndex].flags & 0x2000 !== 0`
+ * (client-predicted projectile: NO 0x1e / 0x01 / 0x30 broadcast per §5.3).
+ */
+export function isWeaponTriggerClientPredicted(def: WeaponDef, triggerIndex = 0): boolean {
+  const trg = def.triggers?.[triggerIndex];
+  const flags = trg?.flags ?? (triggerIndex === 0 ? def.triggerFlags : undefined);
+  if (flags !== undefined) {
+    return (flags & WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED) !== 0;
+  }
+  return true;
 }
 
 export interface MapCombatConfig {
@@ -547,6 +565,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       magMax: 120,
       magSize: 12,
       chamberTimeSec: Math.fround(2.17),
+      triggerFlags: WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
       rpsMin: 3.5,
       rpsMax: 3.5,
       projectilesPerShot: 1,
@@ -566,6 +585,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       magMax: 600,
       magSize: 60,
       chamberTimeSec: Math.fround(3.4),
+      triggerFlags: WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
       rpsMin: 15.0,
       rpsMax: 15.0,
       projectilesPerShot: 1,
@@ -585,6 +605,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       magMax: 24,
       magSize: 4,
       chamberTimeSec: 0,
+      triggerFlags: WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
       rpsMin: 2.0,
       rpsMax: 2.0,
       projectilesPerShot: 1,
@@ -604,6 +625,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       magMax: 60,
       magSize: 12,
       chamberTimeSec: Math.fround(0.4),
+      triggerFlags: WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
       rpsMin: 1.0,
       rpsMax: 1.0,
       projectilesPerShot: 15,
@@ -623,6 +645,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       magMax: 8,
       magSize: 2,
       chamberTimeSec: Math.fround(5.0),
+      triggerFlags: 0,
       rpsMin: 0.5,
       rpsMax: 0.5,
       projectilesPerShot: 1,
@@ -642,6 +665,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       magMax: 0,
       magSize: 0,
       chamberTimeSec: 0,
+      triggerFlags: WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
       rpsMin: 7.0,
       rpsMax: 10.0,
       projectilesPerShot: 1,
@@ -661,6 +685,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       magMax: 0,
       magSize: 0,
       chamberTimeSec: 0,
+      triggerFlags: WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
       rpsMin: 5.0,
       rpsMax: 5.0,
       projectilesPerShot: 1,
@@ -2566,7 +2591,9 @@ export function parseMapEquipment(buf: Buffer): MapEquipmentData {
           const effectiveSpawnTimeSeconds =
             spawnTimeSeconds > 0
               ? spawnTimeSeconds
-              : (collection?.spawnTimeSeconds ?? 0);
+              : (collection?.spawnTimeSeconds ?? 0) > 0
+                ? collection!.spawnTimeSeconds
+                : DEFAULT_EQUIPMENT_RESPAWN_SECONDS;
           spawns.push({
             index: i,
             flags,
@@ -3152,6 +3179,7 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
       }
     }
 
+    let triggerFlags = WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED;
     let rpsMin = 0;
     let rpsMax = 0;
     let projectilesPerShot = 1;
@@ -3166,6 +3194,7 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
       for (let t = 0; t < trgCount; t++) {
         const trgOff = trgBase + t * 0x114;
         if (trgOff < 0 || trgOff + 0x114 > buf.length) break;
+        const tFlags = buf.readUInt32LE(trgOff + 0x00);
         const tRpsMin = readFinite(trgOff + 0x04, 0);
         const tRpsMax = readFinite(trgOff + 0x08, 0);
         const tPps = buf.readInt16LE(trgOff + 0x6e);
@@ -3174,6 +3203,7 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
         const tErr = readFinite(trgOff + 0x80, 0);
         const tProjectileDatum = readTagRefDatum(trgOff + 0x94);
         triggers.push({
+          flags: tFlags,
           rpsMin: tRpsMin,
           rpsMax: tRpsMax,
           projectilesPerShot: tProjectilesPerShot,
@@ -3183,6 +3213,7 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
           projectile: projectilesByDatum.get(tProjectileDatum),
         });
         if (t === 0) {
+          triggerFlags = tFlags;
           rpsMin = tRpsMin;
           rpsMax = tRpsMax;
           projectilesPerShot = tProjectilesPerShot;
@@ -3202,6 +3233,7 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
       magMax,
       magSize,
       chamberTimeSec,
+      triggerFlags,
       rpsMin,
       rpsMax,
       projectilesPerShot,
