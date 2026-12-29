@@ -745,7 +745,11 @@ export interface MassPointDef {
   relativeMass: number; // +0x28 float32
   mass?: number; // +0x2c float32
   position: Vec3; // +0x38..+0x40 float32[3]
+  forward?: Vec3; // +0x44..+0x4c float32[3]
+  up?: Vec3; // +0x50..+0x58 float32[3]
   frictionType?: number; // +0x5c uint32 (0=point, 1=forward, 2=left, 3=up)
+  frictionParallelScale?: number; // +0x60 float32
+  frictionPerpendicularScale?: number; // +0x64 float32
   radius: number; // +0x68 float32
 }
 
@@ -1232,6 +1236,7 @@ export interface FloorSample {
   nz: number;
   walkable: boolean;
   source?: string;
+  surfaceFlags?: number;
 }
 
 export interface WallTri {
@@ -2877,7 +2882,19 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
               y: readFinite(eo + 0x3c),
               z: readFinite(eo + 0x40),
             },
+            forward: {
+              x: readFinite(eo + 0x44, 1.0),
+              y: readFinite(eo + 0x48, 0.0),
+              z: readFinite(eo + 0x4c, 0.0),
+            },
+            up: {
+              x: readFinite(eo + 0x50, 0.0),
+              y: readFinite(eo + 0x54, 0.0),
+              z: readFinite(eo + 0x58, 1.0),
+            },
             frictionType: buf.readUInt32LE(eo + 0x5c),
+            frictionParallelScale: readFinite(eo + 0x60, 1.0),
+            frictionPerpendicularScale: readFinite(eo + 0x64, 1.0),
             radius: readFinite(eo + 0x68),
           });
         }

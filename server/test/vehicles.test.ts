@@ -402,6 +402,8 @@ describe("Vehicle runtime simulation", () => {
     const expectedZ = 0.66473;
     assertClose(computeVehicleGroundClearance(def), expectedZ, 1e-3);
 
+    // Unoccupied Ghost has hoverPower == 0 and settles onto its hull mass points (~0.23 wu)
+    const hullClearance = computePhysicsMassPointClearance(def.physics);
     const veh = world.spawnVehicle({
       index: 0,
       typeIndex: 2,
@@ -411,11 +413,25 @@ describe("Vehicle runtime simulation", () => {
       vehicleDatum: def.datum,
       def,
     });
+    veh.atRest = false;
 
     for (let i = 0; i < 60; i++) {
       world.stepVehicles();
     }
-    assertClose(veh.position.z, expectedZ, 0.02);
+    assertClose(veh.hoverPower, 0, 1e-5);
+    assertClose(veh.position.z, hullClearance, 0.04);
+
+    // When a driver enters, hoverPower ramps -> 1.0 and Ghost lifts smoothly to antigrav equilibrium
+    const driver = world.spawnPlayer(0, "GhostDriver", 0);
+    veh.occupants[0] = driver.playerIndex;
+    driver.vehicleId = veh.id;
+    driver.seatIndex = 0;
+
+    for (let i = 0; i < 90; i++) {
+      world.stepVehicles();
+    }
+    assertClose(veh.hoverPower, 1.0, 1e-5);
+    assertClose(veh.position.z, expectedZ, 0.03);
     assert.ok(veh.position.z < 0.23 - 0.06 + 0.108 + 0.75, "Ghost must not float at full antigrav_height");
   });
 
@@ -941,5 +957,186 @@ describe("Vehicle runtime simulation", () => {
       Math.abs(latVel) > 1e-4,
       `Warthog should exhibit lateral inertia/drift on turns, got latVel=${latVel}`,
     );
+  });
+});
+
+describe("Mass-point rigid-body vehicle solver (haloceded.exe 30 Hz parity)", () => {
+  it("wakes a parked sleeping Warthog on frag grenade explosion, imparts worldUp x impulse * pi spin, sets forceImmediateSync05, and settles via 15-tick 0.835 decay", () => {
+    const buf = loadBloodgulchBuffer();
+    const data = parseMapVehicles(buf);
+    const warthogDef = data.palette.find((v) => v.name.includes("mp_warthog"))!;
+    assert.ok(warthogDef && warthogDef.physics && warthogDef.physics.massPoints.length === 15);
+
+    // Verify newly parsed anisotropic friction scales on Warthog tires
+    const frontTire = warthogDef.physics.massPoints.find((mp) => mp.name.includes("tire front"));
+    assert.ok(frontTire);
+    assertClose(frontTire.frictionParallelScale ?? 0, 0.75, 1e-4);
+    assertClose(frontTire.frictionPerpendicularScale ?? 0, 0.45, 1e-4);
+
+    const world = new WorldState(null);
+    const hog = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: warthogDef.datum,
+      def: warthogDef,
+    });
+    assert.equal(hog.atRest, true, "grounded unoccupied Warthog starts asleep");
+    assert.equal(hog.forceImmediateSync05, false);
+
+    // Detonate a frag grenade (instantaneousAcceleration = 4.0, flagsHi = 0x20) beside the Warthog
+    const imp = world.applyDamageImpulseToVehicle(hog, { x: 0, y: 1, z: 0 }, 4.0, 0x20);
+    assert.ok(imp, "frag grenade must impart non-null impulse");
+    assert.equal(hog.atRest, false, "explosion must wake sleeping Warthog");
+    assert.equal(hog.forceImmediateSync05, true, "explosion must set forceImmediateSync05 (obj+0x524 = 1)");
+    assert.ok(hog.velocity.y > 0.05 && hog.velocity.z > 0.02, "impulse imparts lateral and upward velocity");
+    // (worldUp x impulse) * pi = ((0,0,1) x (0, iy, iz)) * pi = (-iy * pi, 0, 0)
+    assertClose(hog.angularVelocity.x, -imp.y * Math.PI, 1e-4);
+    assertClose(hog.angularVelocity.y, imp.x * Math.PI, 1e-4);
+
+    // Simulate until Warthog lands and re-enters atRest = true with sleepTimer = 15
+    let enteredSleep = false;
+    let sawDecay = false;
+    for (let t = 0; t < 400; t++) {
+      const prevAtRest = hog.atRest;
+      const prevVx = hog.velocity.x;
+      const prevVy = hog.velocity.y;
+      const prevVz = hog.velocity.z;
+      const prevTimer = hog.sleepTimer;
+      world.stepVehicles();
+      if (!prevAtRest && hog.atRest) {
+        enteredSleep = true;
+        assert.equal(hog.sleepTimer, 15, "sleep transition must arm 15-tick settle timer");
+        assert.equal(hog.pendingSleepSync05, true, "sleep transition must queue final atRest=true 0x05");
+      } else if (prevAtRest && prevTimer > 1) {
+        const prevSpeed = Math.hypot(prevVx, prevVy, prevVz);
+        const curSpeed = Math.hypot(hog.velocity.x, hog.velocity.y, hog.velocity.z);
+        if (prevSpeed > 1e-5) {
+          assertClose(curSpeed / prevSpeed, 0.835, 1e-2);
+          sawDecay = true;
+        }
+      }
+      if (enteredSleep && hog.sleepTimer === 0) {
+        break;
+      }
+    }
+    assert.equal(enteredSleep, true, "Warthog must settle back to atRest = true");
+    assert.equal(hog.sleepTimer, 0, "15-tick settle timer must count down to 0");
+    assert.equal(hog.velocity.x, 0);
+    assert.equal(hog.velocity.y, 0);
+    assert.equal(hog.velocity.z, 0);
+    assert.equal(hog.angularVelocity.x, 0);
+    assert.equal(hog.angularVelocity.y, 0);
+    assert.equal(hog.angularVelocity.z, 0);
+    assert.ok(sawDecay || hog.atRest, "settled via 0.835 decay");
+  });
+
+  it("drives a Blood Gulch Warthog smoothly via mass-point forces with orthonormal (forward, up) and wall anti-tunneling", () => {
+    const buf = loadBloodgulchBuffer();
+    const data = parseMapVehicles(buf);
+    const warthogDef = data.palette.find((v) => v.name.includes("mp_warthog"))!;
+
+    // Flat ground at z = 0 with a vertical wall at x = 6.0
+    const wallSampler = {
+      bounds: { minX: -50, maxX: 50, minY: -50, maxY: 50, minZ: -10, maxZ: 50 },
+      sampleFloor: () => ({ z: 0, nx: 0, ny: 0, nz: 1, walkable: true }),
+      sampleFloorZ: () => 0,
+      raycastWorld: (origin: { x: number; y: number; z: number }, end: { x: number; y: number; z: number }) => {
+        if (origin.x < 6.0 && end.x >= 6.0) {
+          const t = (6.0 - origin.x) / (end.x - origin.x);
+          return {
+            t,
+            point: { x: 6.0, y: origin.y + (end.y - origin.y) * t, z: origin.z + (end.z - origin.z) * t },
+            nx: -1,
+            ny: 0,
+            nz: 0,
+          };
+        }
+        return null;
+      },
+    } as any;
+
+    const world = new WorldState(wallSampler);
+    const hog = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: warthogDef.datum,
+      def: warthogDef,
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    hog.occupants[0] = driver.playerIndex;
+    driver.vehicleId = hog.id;
+    driver.seatIndex = 0;
+
+    // Accelerate and steer left for 30 ticks
+    driver.digitalThrottle = { forward: true, back: false, left: true, right: false };
+    driver.yaw = 0.5;
+    for (let i = 0; i < 30; i++) {
+      world.stepVehicles();
+      const fLen = Math.hypot(hog.forward.x, hog.forward.y, hog.forward.z);
+      const uLen = Math.hypot(hog.up.x, hog.up.y, hog.up.z);
+      const dotFU =
+        hog.forward.x * hog.up.x + hog.forward.y * hog.up.y + hog.forward.z * hog.up.z;
+      assertClose(fLen, 1.0, 1e-4);
+      assertClose(uLen, 1.0, 1e-4);
+      assert.ok(Math.abs(dotFU) < 1e-4, `forward/up must stay orthogonal, dot=${dotFU}`);
+    }
+    assert.ok(hog.position.x > 0.8, `Warthog should accelerate forward, got x=${hog.position.x}`);
+    assert.ok(Math.atan2(hog.forward.y, hog.forward.x) > 0.05, "Warthog should turn left via 2-PMP steering");
+
+    // Now drive straight into the x = 6.0 wall for 80 ticks: must never tunnel past x = 6.0
+    driver.digitalThrottle = { forward: true, back: false, left: false, right: false };
+    driver.yaw = 0;
+    hog.forward = { x: 1, y: 0, z: 0 };
+    hog.up = { x: 0, y: 0, z: 1 };
+    for (let i = 0; i < 80; i++) {
+      world.stepVehicles();
+      assert.ok(hog.position.x < 6.0, `Warthog tunneled through wall at x=6.0 (x=${hog.position.x})`);
+    }
+  });
+
+  it("rests an unoccupied Blood Gulch Ghost on hull mass points (hoverPower == 0) and lifts to equilibrium when driver enters (hoverPower -> 1)", () => {
+    const buf = loadBloodgulchBuffer();
+    const data = parseMapVehicles(buf);
+    const ghostDef = data.palette.find((v) => v.name.includes("ghost_mp"))!;
+    assert.ok(ghostDef && ghostDef.physics && ghostDef.physics.massPoints.length === 5);
+
+    const world = new WorldState(null);
+    const ghost = world.spawnVehicle({
+      index: 0,
+      typeIndex: 2,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: ghostDef.datum,
+      def: ghostDef,
+    });
+    const hullRestZ = computePhysicsMassPointClearance(ghostDef.physics);
+    const hoverEqZ = computeVehicleGroundClearance(ghostDef);
+
+    // Unoccupied: hoverPower == 0, rests on hull mass points (~0.238 wu)
+    for (let i = 0; i < 30; i++) {
+      world.stepVehicles();
+    }
+    assertClose(ghost.hoverPower, 0.0, 1e-5);
+    assertClose(ghost.position.z, hullRestZ, 0.03);
+
+    // Driver enters: hoverPower ramps -> 1.0 and Ghost lifts smoothly to ~0.665 wu
+    const driver = world.spawnPlayer(0, "Pilot", 0);
+    ghost.occupants[0] = driver.playerIndex;
+    driver.vehicleId = ghost.id;
+    driver.seatIndex = 0;
+    ghost.atRest = false;
+
+    for (let i = 0; i < 90; i++) {
+      world.stepVehicles();
+    }
+    assertClose(ghost.hoverPower, 1.0, 1e-5);
+    assertClose(ghost.position.z, hoverEqZ, 0.04);
   });
 });

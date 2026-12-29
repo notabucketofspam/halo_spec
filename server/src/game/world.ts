@@ -25,6 +25,7 @@ import {
   NETGAME_FLAG_RACE_TRACK,
   NETGAME_FLAG_TELEPORT_FROM,
   NETGAME_FLAG_TELEPORT_TO,
+  SURFACE_FLAG_BREAKABLE,
   SURFACE_FLAG_CLIMBABLE,
   computePhysicsMassPointClearance,
   computeVehicleBoundingRadius,
@@ -149,6 +150,17 @@ export const VEHICLE_HIT_ENV_DATUM = 0xe8d3075d; // globals\vehicle_hit_environm
 export const LOCAL_PLAYER_VEHICLE_UPDATE_RATE = 15; // 2.0 Hz / 0.5 s
 export const REMOTE_PLAYER_VEHICLE_UPDATE_RATE = 15; // 2.0 Hz / 0.5 s
 export const VEHICLE_INCREMENTAL_RATE = 4; // 7.5 Hz / 0.133 s
+
+/** Verified `haloceded.exe:0x004f3120` / `0x005266d0` vehicle sleep & BSP sweep constants. */
+export const VEHICLE_SLEEP_VEL_SQ = Math.fround((1.0 / 30.0) * (1.0 / 30.0)); // 0.0011111111f
+export const VEHICLE_SLEEP_ANG_VEL_SQ = Math.fround((Math.PI / 60.0) * (Math.PI / 60.0)); // 0.0027415568f
+export const VEHICLE_SLEEP_ACCEL_SQ = Math.fround((1.0 / 1800.0) * (1.0 / 1800.0)); // 3.0864197e-7f
+export const VEHICLE_SLEEP_ANG_ACCEL_SQ = Math.fround((Math.PI / 1800.0) * (Math.PI / 1800.0)); // 3.0461742e-6f
+export const VEHICLE_SLEEP_DECAY = Math.fround(0.835); // 0x005266d0 settle decay per tick
+export const VEHICLE_SLEEP_TICKS = 15; // obj+0x4ce settle countdown
+export const VEHICLE_HOVER_POWER_RAMP = Math.fround(1.0 / 15.0); // vehi+0x338 hover power ramp per tick
+export const VEHICLE_BSP_PULLBACK = Math.fround(0.0078125); // 1/128 wu anti-tunneling pullback
+export const VEHICLE_BSP_PULLBACK_FALLBACK = Math.fround(0.03125); // 1/32 fallback when |dot(n, disp)| ~ 0
 
 // Phase 10A: Pickups, powerups, speed multipliers & gametype rules
 export const EQUIPMENT_PICKUP_RADIUS = Math.fround(0.6);
@@ -400,6 +412,16 @@ export interface VehicleWorldState {
   throttle: number;
   slide: number;
   steer: number;
+  hoverPower: number; // vehi+0x338 (0.0 unoccupied -> 1.0 occupied)
+  hoverFrac: number; // obj+0x4ec Ghost antigrav hit fraction
+  atRest: boolean; // obj+0x10 & 0x20 (at-rest sleep bit)
+  sleepTimer: number; // obj+0x4ce (15-tick 0.835x settle decay)
+  forceImmediateSync05: boolean; // *(uint8*)(obj + 0x524) == 1 (bypass 4-tick 0x05 throttle)
+  pendingSleepSync05: boolean; // emit one final atRest=true 0x05 on sleep transition
+  lastSync05Tick: number; // obj+0x0c (-1 until first 0x05 sent)
+  sync05Seq: number; // obj+0x527 (0..254)
+  extForce: Vec3; // obj+0x508..0x510 vehicle-vs-vehicle collision force accumulator
+  extTorque: Vec3; // obj+0x514..0x51c vehicle-vs-vehicle collision torque accumulator
   flags: number; // obj+0x4cc (bit 4 = 0x10 flipping)
   flipDir: number; // 1..4
   flipTimer: number; // max 30 ticks
@@ -774,6 +796,186 @@ export type WorldLifecycleEvent =
   | MapResetEvent
   | EntityDespawnedEvent
   | VehicleResetEvent;
+
+/**
+ * Halo CE normal-curve ramp `FUN_004f0d70(val, k0, k1)`: maps `val` linearly
+ * from `k0` (0.0) to `k1` (1.0), clamped to `[0, 1]`.
+ */
+function evalNormalCurve(val: number, k0: number, k1: number): number {
+  if (val <= k0) return 0;
+  if (val >= k1) return 1;
+  const denom = k1 - k0;
+  if (Math.abs(denom) < 1e-6) return val >= k1 ? 1 : 0;
+  return (val - k0) / denom;
+}
+
+/**
+ * Builds a right-handed orthonormal vehicle basis `(forward, left, up)` where
+ * `left = normalize(up x forward)` and `up` is Gram-Schmidt orthogonalized.
+ */
+function buildVehicleBasis(forward: Vec3, up: Vec3): {
+  fx: number;
+  fy: number;
+  fz: number;
+  lx: number;
+  ly: number;
+  lz: number;
+  ux: number;
+  uy: number;
+  uz: number;
+} {
+  const fLen = Math.hypot(forward.x, forward.y, forward.z) || 1;
+  const fx = forward.x / fLen;
+  const fy = forward.y / fLen;
+  const fz = forward.z / fLen;
+
+  // Orthogonalize up against forward
+  const dotFU = fx * up.x + fy * up.y + fz * up.z;
+  let ux = up.x - fx * dotFU;
+  let uy = up.y - fy * dotFU;
+  let uz = up.z - fz * dotFU;
+  let uLen = Math.hypot(ux, uy, uz);
+  if (uLen < 1e-6) {
+    // Degenerate fallback: pick world +Z or +X
+    const altX = Math.abs(fz) < 0.9 ? 0 : 1;
+    const altZ = Math.abs(fz) < 0.9 ? 1 : 0;
+    const dotFA = fx * altX + fz * altZ;
+    ux = altX - fx * dotFA;
+    uy = -fy * dotFA;
+    uz = altZ - fz * dotFA;
+    uLen = Math.hypot(ux, uy, uz) || 1;
+  }
+  ux /= uLen;
+  uy /= uLen;
+  uz /= uLen;
+
+  // left = up x forward
+  const lx = uy * fz - uz * fy;
+  const ly = uz * fx - ux * fz;
+  const lz = ux * fy - uy * fx;
+  const lLen = Math.hypot(lx, ly, lz) || 1;
+  return { fx, fy, fz, lx: lx / lLen, ly: ly / lLen, lz: lz / lLen, ux, uy, uz };
+}
+
+/**
+ * Rodrigues rotation of `(forward, up)` by `angVel` followed by Gram-Schmidt
+ * orthonormalization (`haloceded.exe:0x004f3030`).
+ */
+function rodriguesRotateOrientation(
+  forward: Vec3,
+  up: Vec3,
+  angVel: Vec3,
+): { forward: Vec3; up: Vec3 } {
+  const angle = Math.hypot(angVel.x, angVel.y, angVel.z);
+  let nfX = forward.x;
+  let nfY = forward.y;
+  let nfZ = forward.z;
+  let nuX = up.x;
+  let nuY = up.y;
+  let nuZ = up.z;
+
+  if (angle > 1e-7) {
+    const ax = angVel.x / angle;
+    const ay = angVel.y / angle;
+    const az = angVel.z / angle;
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    const omc = 1.0 - c;
+
+    // Rotate forward
+    const df = ax * forward.x + ay * forward.y + az * forward.z;
+    const cfX = ay * forward.z - az * forward.y;
+    const cfY = az * forward.x - ax * forward.z;
+    const cfZ = ax * forward.y - ay * forward.x;
+    nfX = forward.x * c + cfX * s + ax * df * omc;
+    nfY = forward.y * c + cfY * s + ay * df * omc;
+    nfZ = forward.z * c + cfZ * s + az * df * omc;
+
+    // Rotate up
+    const du = ax * up.x + ay * up.y + az * up.z;
+    const cuX = ay * up.z - az * up.y;
+    const cuY = az * up.x - ax * up.z;
+    const cuZ = ax * up.y - ay * up.x;
+    nuX = up.x * c + cuX * s + ax * du * omc;
+    nuY = up.y * c + cuY * s + ay * du * omc;
+    nuZ = up.z * c + cuZ * s + az * du * omc;
+  }
+
+  // Gram-Schmidt orthonormalization
+  const fLen = Math.hypot(nfX, nfY, nfZ) || 1;
+  nfX /= fLen;
+  nfY /= fLen;
+  nfZ /= fLen;
+
+  const dotFU = nfX * nuX + nfY * nuY + nfZ * nuZ;
+  nuX -= nfX * dotFU;
+  nuY -= nfY * dotFU;
+  nuZ -= nfZ * dotFU;
+  const uLen = Math.hypot(nuX, nuY, nuZ) || 1;
+  nuX /= uLen;
+  nuY /= uLen;
+  nuZ /= uLen;
+
+  return {
+    forward: { x: Math.fround(nfX), y: Math.fround(nfY), z: Math.fround(nfZ) },
+    up: { x: Math.fround(nuX), y: Math.fround(nuY), z: Math.fround(nuZ) },
+  };
+}
+
+/**
+ * Anisotropic friction projection (`haloceded.exe:0x004f1540`):
+ * splits force `f` into components parallel and perpendicular to the mass point's
+ * selected axis (`0=point`, `1=forward`, `2=left`, `3=up`) and scales by `fPar` / `fPerp`.
+ */
+function applyAnisotropicFriction(
+  fx: number,
+  fy: number,
+  fz: number,
+  mpFx: number,
+  mpFy: number,
+  mpFz: number,
+  mpLx: number,
+  mpLy: number,
+  mpLz: number,
+  mpUx: number,
+  mpUy: number,
+  mpUz: number,
+  frictionType: number,
+  fPar: number,
+  fPerp: number,
+): Vec3 {
+  if (frictionType === 0) {
+    return { x: fx * fPar, y: fy * fPar, z: fz * fPar };
+  }
+  let ax: number;
+  let ay: number;
+  let az: number;
+  if (frictionType === 1) {
+    ax = mpFx;
+    ay = mpFy;
+    az = mpFz;
+  } else if (frictionType === 2) {
+    ax = mpLx;
+    ay = mpLy;
+    az = mpLz;
+  } else {
+    ax = mpUx;
+    ay = mpUy;
+    az = mpUz;
+  }
+  const dot = fx * ax + fy * ay + fz * az;
+  const parX = ax * dot;
+  const parY = ay * dot;
+  const parZ = az * dot;
+  const perpX = fx - parX;
+  const perpY = fy - parY;
+  const perpZ = fz - parZ;
+  return {
+    x: parX * fPar + perpX * fPerp,
+    y: parY * fPar + perpY * fPerp,
+    z: parZ * fPar + perpZ * fPerp,
+  };
+}
 
 /**
  * Exact uphill/downhill speed multiplier from `haloce.exe` `FUN_00562490`
@@ -1208,6 +1410,12 @@ export class WorldState {
     const sinY = Math.sin(yaw);
     const seatCount = Math.max(1, def.seats.length);
     let spawnZ = spawn.position.z;
+    const isUnoccupiedHover =
+      def.type === VEHICLE_TYPE_GHOST && !!(def.physics?.massPoints && def.physics.massPoints.length >= 3);
+    const spawnClearance = isUnoccupiedHover
+      ? computePhysicsMassPointClearance(def.physics)
+      : computeVehicleGroundClearance(def);
+    let spawnedGrounded = false;
     if (this.floorSampler) {
       const floorSample = this.floorSampler.sampleFloor(
         spawn.position.x,
@@ -1216,10 +1424,22 @@ export class WorldState {
         2.0,
       );
       if (floorSample) {
-        const restZ = Math.fround(floorSample.z + computeVehicleGroundClearance(def));
+        const restZ = Math.fround(floorSample.z + spawnClearance);
+        if (spawnZ <= restZ + 0.05) {
+          spawnedGrounded = true;
+        }
         if (spawnZ < restZ) {
           spawnZ = restZ;
         }
+      }
+    } else if (def.physics?.massPoints && def.physics.massPoints.length >= 3) {
+      // Flat z = 0 ground plane in synthetic tests without a BSP floorSampler
+      const restZ = Math.fround(spawnClearance);
+      if (spawnZ <= restZ + 0.05) {
+        spawnedGrounded = true;
+      }
+      if (spawnZ < restZ) {
+        spawnZ = restZ;
       }
     }
     const weapons: WeaponRuntimeState[] = [];
@@ -1283,6 +1503,16 @@ export class WorldState {
       throttle: 0,
       slide: 0,
       steer: 0,
+      hoverPower: 0,
+      hoverFrac: 0,
+      atRest: spawnedGrounded,
+      sleepTimer: 0,
+      forceImmediateSync05: false,
+      pendingSleepSync05: false,
+      lastSync05Tick: -1,
+      sync05Seq: 0,
+      extForce: { x: 0, y: 0, z: 0 },
+      extTorque: { x: 0, y: 0, z: 0 },
       flags: 0,
       flipDir: 0,
       flipTimer: 0,
@@ -3313,17 +3543,21 @@ export class WorldState {
     v.velocity.y = Math.fround(v.velocity.y + imp.y);
     v.velocity.z = Math.fround(v.velocity.z + imp.z);
 
-    // Angular spin: normalize(up x impulse) * (||up x impulse|| * pi)
-    const cx = v.up.y * imp.z - v.up.z * imp.y;
-    const cy = v.up.z * imp.x - v.up.x * imp.z;
-    const cz = v.up.x * imp.y - v.up.y * imp.x;
-    const cLen = Math.hypot(cx, cy, cz);
+    // Angular spin: (worldUp x impulse) * pi using world +Z (0, 0, 1) (haloceded.exe:0x00523c10)
+    // (0, 0, 1) x (imp.x, imp.y, imp.z) = (-imp.y, imp.x, 0)
+    const cx = -imp.y;
+    const cy = imp.x;
+    const cLen = Math.hypot(cx, cy);
     if (cLen > 1e-6) {
-      const spin = Math.fround(cLen * Math.PI);
-      v.angularVelocity.x = Math.fround(v.angularVelocity.x + (cx / cLen) * spin);
-      v.angularVelocity.y = Math.fround(v.angularVelocity.y + (cy / cLen) * spin);
-      v.angularVelocity.z = Math.fround(v.angularVelocity.z + (cz / cLen) * spin);
+      v.angularVelocity.x = Math.fround(v.angularVelocity.x + cx * Math.PI);
+      v.angularVelocity.y = Math.fround(v.angularVelocity.y + cy * Math.PI);
     }
+
+    // Clear at-rest sleep bit (obj+0x10 &= ~0x20) and force immediate 0x05 broadcast (obj+0x524 = 1)
+    v.atRest = false;
+    v.sleepTimer = 0;
+    v.pendingSleepSync05 = false;
+    v.forceImmediateSync05 = true;
     return imp;
   }
 
@@ -4790,6 +5024,10 @@ export class WorldState {
       nearestFlip.flags |= VEHICLE_FLAG_FLIPPING;
       nearestFlip.flipTimer = 0;
       nearestFlip.flipDir = 1;
+      nearestFlip.atRest = false;
+      nearestFlip.sleepTimer = 0;
+      nearestFlip.pendingSleepSync05 = false;
+      nearestFlip.forceImmediateSync05 = true;
       this.pendingEvents.push({
         type: "vehicle_flipped",
         playerIndex: p.playerIndex,
@@ -4831,6 +5069,11 @@ export class WorldState {
     if (!bestVeh || bestSeat < 0) return false;
 
     bestVeh.occupants[bestSeat] = p.playerIndex;
+    if (this.isVehicleDriverSeat(bestVeh, bestSeat)) {
+      bestVeh.atRest = false;
+      bestVeh.sleepTimer = 0;
+      bestVeh.pendingSleepSync05 = false;
+    }
     bestVeh.prevPosition = { x: bestVeh.position.x, y: bestVeh.position.y, z: bestVeh.position.z };
     bestVeh.prevVelocity = { x: bestVeh.velocity.x, y: bestVeh.velocity.y, z: bestVeh.velocity.z };
     bestVeh.prevAngularVelocity = {
@@ -4862,12 +5105,17 @@ export class WorldState {
 
   /**
    * Advances all vehicles by one 30 Hz tick (driver input, flipping,
-   * class physics, occupant sync, falling terminal velocity, and splatters).
+   * mass-point rigid-body solver, vehicle-vs-vehicle collision, occupant sync,
+   * falling terminal velocity, and splatters).
    * Vehicles driven in lockstep by `stepPlayer()` (`0x0d` input ticks) are
    * skipped here to prevent server-timer vs. client-input double-stepping.
    */
   stepVehicles(): void {
-    for (const v of this.vehicles.values()) {
+    const all = Array.from(this.vehicles.values());
+    // Vehicle-vs-vehicle mass-point sphere separation (`haloceded.exe:0x004f2350` -> `0x004f2a00`)
+    this.resolveVehicleToVehicleCollisions(all);
+
+    for (const v of all) {
       const driver = this.getVehicleDriver(v);
       if (driver && v.driverInputDriven) {
         continue;
@@ -4879,15 +5127,130 @@ export class WorldState {
     }
   }
 
+  private resolveVehicleToVehicleCollisions(vehicles: VehicleWorldState[]): void {
+    const n = vehicles.length;
+    if (n < 2) return;
+    for (let i = 0; i < n; i++) {
+      const v1 = vehicles[i];
+      const r1Bound = computeVehicleBoundingRadius(v1.def) + 0.5;
+      for (let j = i + 1; j < n; j++) {
+        const v2 = vehicles[j];
+        if (v1.atRest && v2.atRest) continue;
+        const r2Bound = computeVehicleBoundingRadius(v2.def) + 0.5;
+        const dxB = v1.position.x - v2.position.x;
+        const dyB = v1.position.y - v2.position.y;
+        const dzB = v1.position.z - v2.position.z;
+        const maxDist = r1Bound + r2Bound;
+        if (dxB * dxB + dyB * dyB + dzB * dzB > maxDist * maxDist) continue;
+
+        const p1 = v1.def.physics;
+        const p2 = v2.def.physics;
+        const m1Total = p1 && p1.mass > 0 ? p1.mass : 5000;
+        const m2Total = p2 && p2.mass > 0 ? p2.mass : 5000;
+        const com1 = p1?.centerOfMass ?? { x: 0, y: 0, z: 0 };
+        const com2 = p2?.centerOfMass ?? { x: 0, y: 0, z: 0 };
+        const b1 = buildVehicleBasis(v1.forward, v1.up);
+        const b2 = buildVehicleBasis(v2.forward, v2.up);
+
+        const mps1 =
+          p1 && p1.massPoints.length > 0
+            ? p1.massPoints
+            : [{ position: com1, radius: Math.max(0.5, r1Bound * 0.5), mass: m1Total }];
+        const mps2 =
+          p2 && p2.massPoints.length > 0
+            ? p2.massPoints
+            : [{ position: com2, radius: Math.max(0.5, r2Bound * 0.5), mass: m2Total }];
+
+        let anyHit = false;
+        for (const mp1 of mps1) {
+          const r1 = mp1.radius > 0 ? mp1.radius : 0.3;
+          const l1x = mp1.position.x - com1.x;
+          const l1y = mp1.position.y - com1.y;
+          const l1z = mp1.position.z - com1.z;
+          const r1x = b1.fx * l1x + b1.lx * l1y + b1.ux * l1z;
+          const r1y = b1.fy * l1x + b1.ly * l1y + b1.uy * l1z;
+          const r1z = b1.fz * l1x + b1.lz * l1y + b1.uz * l1z;
+          const w1x = v1.position.x + r1x;
+          const w1y = v1.position.y + r1y;
+          const w1z = v1.position.z + r1z;
+          const m1 = mp1.mass && mp1.mass > 0 ? mp1.mass : m1Total / mps1.length;
+
+          for (const mp2 of mps2) {
+            const r2 = mp2.radius > 0 ? mp2.radius : 0.3;
+            const l2x = mp2.position.x - com2.x;
+            const l2y = mp2.position.y - com2.y;
+            const l2z = mp2.position.z - com2.z;
+            const r2x = b2.fx * l2x + b2.lx * l2y + b2.ux * l2z;
+            const r2y = b2.fy * l2x + b2.ly * l2y + b2.uy * l2z;
+            const r2z = b2.fz * l2x + b2.lz * l2y + b2.uz * l2z;
+            const w2x = v2.position.x + r2x;
+            const w2y = v2.position.y + r2y;
+            const w2z = v2.position.z + r2z;
+
+            const dx = w1x - w2x;
+            const dy = w1y - w2y;
+            const dz = w1z - w2z;
+            const dSq = dx * dx + dy * dy + dz * dz;
+            const rSum = r1 + r2;
+            if (dSq >= rSum * rSum || dSq < 1e-10) continue;
+
+            const d = Math.sqrt(dSq);
+            const pen = rSum - d;
+            const nx = dx / d;
+            const ny = dy / d;
+            const nz = dz / d;
+            const m2 = mp2.mass && mp2.mass > 0 ? mp2.mass : m2Total / mps2.length;
+            // F = 2 * (g / 0.2) * ((r1 + r2 - d) * 0.5) * sqrt(m1 * m2) (0x004f2a00)
+            const fMag = 2.0 * (GRAVITY_PER_TICK_SQ / 0.2) * (pen * 0.5) * Math.sqrt(m1 * m2);
+            const fx = nx * fMag;
+            const fy = ny * fMag;
+            const fz = nz * fMag;
+
+            v1.extForce.x = Math.fround(v1.extForce.x + fx);
+            v1.extForce.y = Math.fround(v1.extForce.y + fy);
+            v1.extForce.z = Math.fround(v1.extForce.z + fz);
+            v1.extTorque.x = Math.fround(v1.extTorque.x + (r1y * fz - r1z * fy));
+            v1.extTorque.y = Math.fround(v1.extTorque.y + (r1z * fx - r1x * fz));
+            v1.extTorque.z = Math.fround(v1.extTorque.z + (r1x * fy - r1y * fx));
+
+            v2.extForce.x = Math.fround(v2.extForce.x - fx);
+            v2.extForce.y = Math.fround(v2.extForce.y - fy);
+            v2.extForce.z = Math.fround(v2.extForce.z - fz);
+            v2.extTorque.x = Math.fround(v2.extTorque.x + (r2y * -fz - r2z * -fy));
+            v2.extTorque.y = Math.fround(v2.extTorque.y + (r2z * -fx - r2x * -fz));
+            v2.extTorque.z = Math.fround(v2.extTorque.z + (r2x * -fy - r2y * -fx));
+            anyHit = true;
+          }
+        }
+
+        if (anyHit) {
+          v1.atRest = false;
+          v1.sleepTimer = 0;
+          v1.pendingSleepSync05 = false;
+          v1.forceImmediateSync05 = true;
+          v2.atRest = false;
+          v2.sleepTimer = 0;
+          v2.pendingSleepSync05 = false;
+          v2.forceImmediateSync05 = true;
+        }
+      }
+    }
+  }
+
   private stepVehicle(v: VehicleWorldState): void {
       const def = v.def;
       const phys = def.physics;
       const gravityScale = phys?.gravityScale ?? 1.0;
       const airFriction = phys?.airFriction ?? 0.005;
       const groundFriction = phys?.groundFriction ?? 0.2;
+      const groundDepth = phys && phys.groundDepth > 0 ? phys.groundDepth : 0.15;
+      const groundDampFrac = phys?.groundDampFrac ?? 0.05;
+      const groundNormalK0 = phys?.groundNormalK0 ?? 0.5;
+      const groundNormalK1 = phys?.groundNormalK1 ?? 0.70710677;
 
       const driver = this.getVehicleDriver(v) ?? undefined;
       const driverId = driver ? driver.playerIndex : null;
+      const hasActiveDriver = !!(driver && !driver.dead && driver.vehicleExitAnimTicks === 0);
       const flipping = (v.flags & VEHICLE_FLAG_FLIPPING) !== 0;
 
       // Snapshot previous-tick vehicle state for 0x24 N - 1 temporal alignment
@@ -4905,87 +5268,23 @@ export class WorldState {
         v.lastSimulatedUpdateId = driver.updateId;
       }
 
-      // Resting unoccupied ground vehicles stay asleep until disturbed, flipped, or driven.
-      if (
-        !driver &&
-        !flipping &&
-        def.type !== VEHICLE_TYPE_GHOST &&
-        Math.abs(v.throttle) < 1e-6 &&
-        Math.abs(v.velocity.x) < 1e-6 &&
-        Math.abs(v.velocity.y) < 1e-6 &&
-        Math.abs(v.velocity.z) < 1e-6 &&
-        Math.abs(v.angularVelocity.x) < 1e-6 &&
-        Math.abs(v.angularVelocity.y) < 1e-6 &&
-        Math.abs(v.angularVelocity.z) < 1e-6
-      ) {
-        return;
+      // Ramp hoverPower (vehi+0x338) toward 1.0 when occupied by a driver and toward 0.0 when unoccupied
+      const prevHoverPower = v.hoverPower;
+      const targetHoverPower = hasActiveDriver ? 1.0 : 0.0;
+      if (v.hoverPower < targetHoverPower) {
+        v.hoverPower = Math.fround(Math.min(targetHoverPower, v.hoverPower + VEHICLE_HOVER_POWER_RAMP));
+      } else if (v.hoverPower > targetHoverPower) {
+        v.hoverPower = Math.fround(Math.max(targetHoverPower, v.hoverPower - VEHICLE_HOVER_POWER_RAMP));
       }
+      const hoverPowerChanging = Math.abs(v.hoverPower - prevHoverPower) > 1e-6;
 
-      const prevVx = v.velocity.x;
-      const prevVy = v.velocity.y;
-      const prevVz = v.velocity.z;
-      let hadGroundContact = false;
-
-      // Flipping sequence (`FUN_00522e40`)
-      if ((v.flags & VEHICLE_FLAG_FLIPPING) !== 0) {
-        const dirSign = v.flipDir === 2 || v.flipDir === 4 ? 0.3 : -0.3;
-        const rawRate = v.up.z * -2.0;
-        const clampedRate = Math.max(def.flipMin, Math.min(def.flipMax, rawRate));
-        const rate = Math.fround(clampedRate * dirSign);
-        const ax = v.forward.x;
-        const ay = v.forward.y;
-        const az = v.forward.z;
-        v.angularVelocity = {
-          x: Math.fround(ax * rate),
-          y: Math.fround(ay * rate),
-          z: Math.fround(az * rate),
-        };
-        // Integrate up vector via angular velocity cross up (fallback upright nudge if rate ~ 0)
-        const dux = v.angularVelocity.y * v.up.z - v.angularVelocity.z * v.up.y;
-        const duy = v.angularVelocity.z * v.up.x - v.angularVelocity.x * v.up.z;
-        const duz = v.angularVelocity.x * v.up.y - v.angularVelocity.y * v.up.x;
-        let nextUpX = Math.fround(v.up.x + dux);
-        let nextUpY = Math.fround(v.up.y + duy);
-        let nextUpZ = Math.fround(v.up.z + duz);
-        if (nextUpZ <= v.up.z + 0.01) {
-          nextUpZ = Math.min(1.0, Math.fround(v.up.z + Math.max(0.08, Math.abs(rate))));
-          const rem = Math.sqrt(Math.max(0, 1 - nextUpZ * nextUpZ));
-          const hLen = Math.hypot(nextUpX, nextUpY);
-          nextUpX = hLen > 1e-4 ? Math.fround((nextUpX / hLen) * rem) : 0;
-          nextUpY = hLen > 1e-4 ? Math.fround((nextUpY / hLen) * rem) : 0;
-        }
-        const upLen = Math.hypot(nextUpX, nextUpY, nextUpZ) || 1;
-        v.up = {
-          x: Math.fround(nextUpX / upLen),
-          y: Math.fround(nextUpY / upLen),
-          z: Math.fround(nextUpZ / upLen),
-        };
-        if (def.type === VEHICLE_TYPE_TANK) {
-          const dot = v.velocity.x * v.forward.x + v.velocity.y * v.forward.y + v.velocity.z * v.forward.z;
-          v.velocity = {
-            x: Math.fround(v.forward.x * dot),
-            y: Math.fround(v.forward.y * dot),
-            z: Math.fround(v.forward.z * dot),
-          };
-        } else if (def.type === VEHICLE_TYPE_BANSHEE) {
-          v.velocity.z = Math.max(v.velocity.z, -0.01);
-        }
-        v.flipTimer += 1;
-        if (v.up.z >= VEHICLE_FLIP_UPRIGHT_Z || v.flipTimer >= VEHICLE_FLIP_MAX_TICKS) {
-          v.flags &= ~VEHICLE_FLAG_FLIPPING;
-          v.flipDir = 0;
-          v.flipTimer = 0;
-          v.angularVelocity = { x: 0, y: 0, z: 0 };
-        }
-      }
-
-      // Driver input routing & control smoothing (haloce.exe:0x005745f0 / 0x0050ed70 / 0x0050ec00)
+      // Driver input routing & control smoothing (haloceded.exe:0x00522e40 / 0x004f4da0 / 0x004f4c30)
       let desiredThrottle = 0;
       let desiredSlide = 0;
       let desiredSteer = 0;
       let handbrake = false;
       let yawErr = 0;
-      if (driver && !driver.dead && driver.vehicleExitAnimTicks === 0) {
+      if (hasActiveDriver && driver) {
         desiredThrottle = (driver.digitalThrottle.forward ? 1 : 0) - (driver.digitalThrottle.back ? 1 : 0);
         desiredSlide = (driver.digitalThrottle.left ? 1 : 0) - (driver.digitalThrottle.right ? 1 : 0);
         desiredSteer = desiredSlide;
@@ -5067,189 +5366,516 @@ export class WorldState {
         }
       }
 
-      // Floor sample
-      const floorSample = this.floorSampler
-        ? this.floorSampler.sampleFloor(v.position.x, v.position.y, v.position.z + 1.0, 2.0)
-        : null;
-      const floorZ = floorSample ? floorSample.z : 0;
-      const groundClearance = computeVehicleGroundClearance(def);
-      const mpClearance = computePhysicsMassPointClearance(phys);
-      const restZ = Math.fround(floorZ + groundClearance);
+      // Sleep-wake gate (`haloceded.exe:0x00522e40`):
+      // Wake on flip, driver controls matching vehi+0x2f0 mask, hover power active/ramping, or ext collision force
+      const hasExtForce =
+        Math.abs(v.extForce.x) > 1e-6 ||
+        Math.abs(v.extForce.y) > 1e-6 ||
+        Math.abs(v.extForce.z) > 1e-6 ||
+        Math.abs(v.extTorque.x) > 1e-6 ||
+        Math.abs(v.extTorque.y) > 1e-6 ||
+        Math.abs(v.extTorque.z) > 1e-6;
+      const isHoverVehicle =
+        def.type === VEHICLE_TYPE_GHOST || def.type === VEHICLE_TYPE_BANSHEE;
+      const hasDriverControlWake =
+        Math.abs(v.throttle) > 1e-6 ||
+        Math.abs(v.slide) > 1e-6 ||
+        (hasActiveDriver && Math.abs(v.steer) > 1e-6) ||
+        (isHoverVehicle && (v.hoverPower > 1e-6 || hoverPowerChanging));
 
-      if (def.type === VEHICLE_TYPE_GHOST) {
-        // Antigravity hover spring-damper & alien_scout yaw/strafe (haloce.exe:0x00576bc0 / 0x0050b5d0)
-        const comZ = Number.isFinite(phys?.centerOfMass?.z) ? phys!.centerOfMass!.z : 0;
-        const hoverPoints: Array<{ baseZ: number; agH: number; agStr: number; agDamp: number }> = [];
-        if (phys && phys.poweredMassPoints.length > 0) {
-          for (const mp of phys.massPoints) {
-            const pmpIdx = mp.poweredMassPointIndex;
-            if (pmpIdx < 0 || pmpIdx >= phys.poweredMassPoints.length) continue;
-            const pmp = phys.poweredMassPoints[pmpIdx];
-            if ((pmp.flags & 0x40) === 0 || !Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) {
-              continue;
-            }
-            const agStr =
-              Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
-                ? pmp.antigravStrength
-                : 0;
-            const agDamp = Number.isFinite(pmp.antigravDampFrac) ? pmp.antigravDampFrac : 0.02;
-            hoverPoints.push({
-              baseZ: mp.radius - mp.position.z + comZ,
-              agH: pmp.antigravHeight,
-              agStr,
-              agDamp,
-            });
-          }
-          if (hoverPoints.length === 0) {
-            for (const pmp of phys.poweredMassPoints) {
-              if ((pmp.flags & 0x40) === 0 || !Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) {
-                continue;
-              }
-              const agStr =
-                Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
-                  ? pmp.antigravStrength
-                  : 0;
-              const agDamp = Number.isFinite(pmp.antigravDampFrac) ? pmp.antigravDampFrac : 0.02;
-              hoverPoints.push({ baseZ: comZ, agH: pmp.antigravHeight, agStr, agDamp });
-            }
+      if (flipping || hasDriverControlWake || hasExtForce) {
+        v.atRest = false;
+        v.sleepTimer = 0;
+        v.pendingSleepSync05 = false;
+      }
+
+      const prevVx = v.velocity.x;
+      const prevVy = v.velocity.y;
+      const prevVz = v.velocity.z;
+      let hadGroundContact = false;
+
+      // Sleeping vehicle path (`haloceded.exe:0x005266d0`): skip rigid-body solver and run 15-tick 0.835x settle decay
+      if (v.atRest) {
+        if (v.sleepTimer > 0) {
+          v.sleepTimer -= 1;
+          v.velocity.x = Math.fround(v.velocity.x * VEHICLE_SLEEP_DECAY);
+          v.velocity.y = Math.fround(v.velocity.y * VEHICLE_SLEEP_DECAY);
+          v.velocity.z = Math.fround(v.velocity.z * VEHICLE_SLEEP_DECAY);
+          v.angularVelocity.x = Math.fround(v.angularVelocity.x * VEHICLE_SLEEP_DECAY);
+          v.angularVelocity.y = Math.fround(v.angularVelocity.y * VEHICLE_SLEEP_DECAY);
+          v.angularVelocity.z = Math.fround(v.angularVelocity.z * VEHICLE_SLEEP_DECAY);
+          v.position.x = Math.fround(v.position.x + v.velocity.x);
+          v.position.y = Math.fround(v.position.y + v.velocity.y);
+          v.position.z = Math.fround(v.position.z + v.velocity.z);
+          const rot = rodriguesRotateOrientation(v.forward, v.up, v.angularVelocity);
+          v.forward = rot.forward;
+          v.up = rot.up;
+          if (v.sleepTimer === 0) {
+            v.velocity = { x: 0, y: 0, z: 0 };
+            v.angularVelocity = { x: 0, y: 0, z: 0 };
           }
         }
-        if (hoverPoints.length === 0) {
-          for (let i = 0; i < 3; i++) {
-            hoverPoints.push({ baseZ: comZ, agH: 0.75, agStr: 1.5, agDamp: 0.02 });
+      } else {
+
+      // Flipping sequence (`FUN_00522e40`)
+      if ((v.flags & VEHICLE_FLAG_FLIPPING) !== 0) {
+        const dirSign = v.flipDir === 2 || v.flipDir === 4 ? 0.3 : -0.3;
+        const rawRate = v.up.z * -2.0;
+        const clampedRate = Math.max(def.flipMin, Math.min(def.flipMax, rawRate));
+        const rate = Math.fround(clampedRate * dirSign);
+        const ax = v.forward.x;
+        const ay = v.forward.y;
+        const az = v.forward.z;
+        v.angularVelocity = {
+          x: Math.fround(ax * rate),
+          y: Math.fround(ay * rate),
+          z: Math.fround(az * rate),
+        };
+        // Integrate up vector via angular velocity cross up (fallback upright nudge if rate ~ 0)
+        const dux = v.angularVelocity.y * v.up.z - v.angularVelocity.z * v.up.y;
+        const duy = v.angularVelocity.z * v.up.x - v.angularVelocity.x * v.up.z;
+        const duz = v.angularVelocity.x * v.up.y - v.angularVelocity.y * v.up.x;
+        let nextUpX = Math.fround(v.up.x + dux);
+        let nextUpY = Math.fround(v.up.y + duy);
+        let nextUpZ = Math.fround(v.up.z + duz);
+        if (nextUpZ <= v.up.z + 0.01) {
+          nextUpZ = Math.min(1.0, Math.fround(v.up.z + Math.max(0.08, Math.abs(rate))));
+          const rem = Math.sqrt(Math.max(0, 1 - nextUpZ * nextUpZ));
+          const hLen = Math.hypot(nextUpX, nextUpY);
+          nextUpX = hLen > 1e-4 ? Math.fround((nextUpX / hLen) * rem) : 0;
+          nextUpY = hLen > 1e-4 ? Math.fround((nextUpY / hLen) * rem) : 0;
+        }
+        const upLen = Math.hypot(nextUpX, nextUpY, nextUpZ) || 1;
+        v.up = {
+          x: Math.fround(nextUpX / upLen),
+          y: Math.fround(nextUpY / upLen),
+          z: Math.fround(nextUpZ / upLen),
+        };
+        if (def.type === VEHICLE_TYPE_TANK) {
+          const dot = v.velocity.x * v.forward.x + v.velocity.y * v.forward.y + v.velocity.z * v.forward.z;
+          v.velocity = {
+            x: Math.fround(v.forward.x * dot),
+            y: Math.fround(v.forward.y * dot),
+            z: Math.fround(v.forward.z * dot),
+          };
+        } else if (def.type === VEHICLE_TYPE_BANSHEE) {
+          v.velocity.z = Math.max(v.velocity.z, -0.01);
+        }
+        v.flipTimer += 1;
+        if (v.up.z >= VEHICLE_FLIP_UPRIGHT_Z || v.flipTimer >= VEHICLE_FLIP_MAX_TICKS) {
+          v.flags &= ~VEHICLE_FLAG_FLIPPING;
+          v.flipDir = 0;
+          v.flipTimer = 0;
+          v.angularVelocity = { x: 0, y: 0, z: 0 };
+        }
+      }
+
+      const useMassPointSolver = !!(phys && phys.massPoints && phys.massPoints.length >= 3);
+
+      if (useMassPointSolver && phys) {
+        // =====================================================================
+        // Full 30 Hz Mass-Point Rigid-Body Solver
+        // (`haloceded.exe:0x004f0df0` -> `0x004f1180` -> `0x004f1600` -> `0x004f3120`)
+        // =====================================================================
+        const physMass = phys.mass > 0 ? phys.mass : 1000;
+        const com = phys.centerOfMass ?? { x: 0, y: 0, z: 0 };
+        const basis = buildVehicleBasis(v.forward, v.up);
+        const { fx, fy, fz, lx, ly, lz, ux, uy, uz } = basis;
+
+        // Per-PMP drive speed, Z-rotation steering angle, and antigrav power
+        const pmpCount = phys.poweredMassPoints.length;
+        const pmpDriveSpeed = new Float64Array(pmpCount);
+        const pmpSteerYaw = new Float64Array(pmpCount);
+        const pmpAgPower = new Float64Array(pmpCount);
+
+        if (def.type === VEHICLE_TYPE_TANK) {
+          if (pmpCount >= 1) pmpDriveSpeed[0] = v.throttle - v.steer;
+          if (pmpCount >= 2) pmpDriveSpeed[1] = v.throttle + v.steer;
+        } else if (def.type === VEHICLE_TYPE_JEEP) {
+          if (pmpCount >= 1) {
+            pmpDriveSpeed[0] = v.throttle;
+            pmpSteerYaw[0] = v.steer * 0.5;
+          }
+          if (pmpCount >= 2) {
+            pmpDriveSpeed[1] = v.throttle;
+            pmpSteerYaw[1] = -v.steer * 0.5;
+          }
+        } else if (def.type === VEHICLE_TYPE_GHOST || def.type === VEHICLE_TYPE_BANSHEE) {
+          for (let i = 0; i < pmpCount; i++) {
+            pmpAgPower[i] = v.hoverPower;
           }
         }
 
-        if (driver && !driver.dead) {
-          // Yaw tracking torque/rate (haloce.exe:0x00576bc0)
+        // Inertia diagonal (for external torque scaling) and inverse inertia tensor
+        const ixx = phys.inertia && phys.inertia.x > 1e-3 ? phys.inertia.x : physMass * 0.25;
+        const iyy = phys.inertia && phys.inertia.y > 1e-3 ? phys.inertia.y : physMass * 0.35;
+        const izz = phys.inertia && phys.inertia.z > 1e-3 ? phys.inertia.z : physMass * 0.4;
+
+        // Total force & torque accumulators (initialized with gravity)
+        let totalFx = 0;
+        let totalFy = 0;
+        let totalFz = -GRAVITY_PER_TICK_SQ * gravityScale * physMass;
+        let totalTx = 0;
+        let totalTy = 0;
+        let totalTz = 0;
+
+        // Vehicle-type external thrust & torque (`alien_scout` 0x00525420 / `alien_fighter` 0x00525e30)
+        if (def.type === VEHICLE_TYPE_GHOST && hasActiveDriver && driver && v.up.z > -0.2 && v.hoverPower > 0.01) {
+          const vMax = maxFwd * (handbrake ? 0.8 : 1.0);
+          const desVx = fx * (vMax * desiredThrottle) + lx * (vMax * desiredSlide);
+          const desVy = fy * (vMax * desiredThrottle) + ly * (vMax * desiredSlide);
+          let dvx = desVx - v.velocity.x;
+          let dvy = desVy - v.velocity.y;
+          const dvLen = Math.hypot(dvx, dvy);
+          if (dvLen > accel && dvLen > 1e-6) {
+            const s = accel / dvLen;
+            dvx *= s;
+            dvy *= s;
+          }
+          totalFx += dvx * physMass * v.hoverPower;
+          totalFy += dvy * physMass * v.hoverPower;
+
+          // Yaw tracking torque
           const absYawErr = Math.abs(yawErr);
           let wDes = absYawErr > 1e-6 ? Math.sign(yawErr) * Math.sqrt(absYawErr * 0.0069813174) : 0;
           if (Math.abs(wDes) > 1e-6 && Math.abs(yawErr / wDes) < 2) {
             wDes = 0.5 * yawErr;
           }
           const dw = Math.max(-0.0034906587, Math.min(0.0034906587, wDes - v.angularVelocity.z));
-          v.angularVelocity.z = Math.fround(v.angularVelocity.z + dw);
-          const nextYaw = Math.atan2(v.forward.y, v.forward.x) + v.angularVelocity.z;
-          v.forward = { x: Math.fround(Math.cos(nextYaw)), y: Math.fround(Math.sin(nextYaw)), z: 0 };
-        } else {
-          v.angularVelocity.z = Math.fround(v.angularVelocity.z * (1 - airFriction));
-        }
-        const lx = -v.forward.y;
-        const ly = v.forward.x;
-        const vMax = maxFwd * (handbrake ? 0.8 : 1.0);
-        const desVx = v.forward.x * (vMax * desiredThrottle) + lx * (vMax * desiredSlide);
-        const desVy = v.forward.y * (vMax * desiredThrottle) + ly * (vMax * desiredSlide);
-        const dvx = desVx - v.velocity.x;
-        const dvy = desVy - v.velocity.y;
-        const dvLen = Math.hypot(dvx, dvy);
-        if (dvLen <= accel) {
-          v.velocity.x = Math.fround(desVx);
-          v.velocity.y = Math.fround(desVy);
-        } else if (dvLen > 0) {
-          const s = accel / dvLen;
-          v.velocity.x = Math.fround(v.velocity.x + dvx * s);
-          v.velocity.y = Math.fround(v.velocity.y + dvy * s);
-        }
+          totalTz += dw * izz * v.hoverPower;
 
-        const heightAboveFloor = v.position.z - floorZ;
-        let totalAntigravAccel = 0;
-        for (const hp of hoverPoints) {
-          if (hp.agH <= 0 || hp.agStr <= 0) continue;
-          const h = heightAboveFloor - hp.baseZ;
-          if (h < hp.agH) {
-            const clampedH = Math.max(0, h);
-            const springFrac = 1 - clampedH / hp.agH;
-            totalAntigravAccel +=
-              (springFrac * springFrac * GRAVITY_PER_TICK_SQ -
-                v.velocity.z * Math.max(hp.agDamp, 0.02)) *
-              hp.agStr;
-          }
-        }
-        const netZAccel = totalAntigravAccel - GRAVITY_PER_TICK_SQ * gravityScale;
-        if (Math.abs(netZAccel) < 1e-6 && Math.abs(v.velocity.z) < 1e-5) {
-          v.velocity.z = 0;
-        } else {
-          v.velocity.z = Math.fround(v.velocity.z + netZAccel);
-        }
-      } else if (def.type === VEHICLE_TYPE_BANSHEE) {
-        // Pitch-driven 3D flight thrust, aerodynamic lift/glide & altitude soft-clamp
-        // (haloce.exe:0x005775d0 / 0x00577650 / 0x00577b50 / 0x005745f0).
-        // When parked / zero-throttle on the ground, Banshee rests on its hull/wing mass points.
-        const isAirborne = v.position.z > restZ + 0.05;
-        if (driver && !driver.dead) {
+          // Upright pitch/roll leveling torque when hovering
+          const levelX = uy; // cross(up, (0,0,1)).x
+          const levelY = -ux; // cross(up, (0,0,1)).y
+          totalTx += (levelX * 0.04 - v.angularVelocity.x * 0.25) * ixx * v.hoverPower;
+          totalTy += (levelY * 0.04 - v.angularVelocity.y * 0.25) * iyy * v.hoverPower;
+        } else if (def.type === VEHICLE_TYPE_BANSHEE && hasActiveDriver && driver && v.hoverPower > 0.01) {
+          const avgI = ((ixx + iyy + izz) / 3) * v.hoverPower;
           const cosP = Math.cos(driver.pitch);
           const sinP = Math.sin(driver.pitch);
           const cy = Math.cos(driver.yaw);
           const sy = Math.sin(driver.yaw);
-          v.forward = {
-            x: Math.fround(cosP * cy),
-            y: Math.fround(cosP * sy),
-            z: Math.fround(sinP),
-          };
-          v.up = {
-            x: Math.fround(-sinP * cy),
-            y: Math.fround(-sinP * sy),
-            z: Math.fround(cosP),
-          };
-          const hasAeroRadius = phys && typeof phys.radius === "number" && phys.radius > 0;
-          if (isAirborne && hasAeroRadius) {
-            // 0x00577b50 aerodynamic thrust + lift model
-            const vFwd =
-              v.velocity.x * v.forward.x +
-              v.velocity.y * v.forward.y +
-              v.velocity.z * v.forward.z;
-            const thrust = (v.throttle - vFwd) * 0.05;
-            const speedFrac = Math.max(0, Math.min(1, Math.abs(vFwd) / (maxFwd || 0.22)));
-            const lift = speedFrac * GRAVITY_PER_TICK_SQ * gravityScale * 1.05;
-            const damp = 1 - airFriction;
-            v.velocity.x = Math.fround(
-              (v.velocity.x + v.forward.x * thrust + v.up.x * lift) * damp,
-            );
-            v.velocity.y = Math.fround(
-              (v.velocity.y + v.forward.y * thrust + v.up.y * lift) * damp,
-            );
-            v.velocity.z = Math.fround(
-              (v.velocity.z + v.forward.z * thrust + v.up.z * lift - GRAVITY_PER_TICK_SQ * gravityScale) *
-                damp,
-            );
-          } else if (Math.abs(v.throttle) > 1e-4) {
-            // 0x00577650 active 3D thruster velocity
-            v.velocity.x = Math.fround(v.forward.x * v.throttle);
-            v.velocity.y = Math.fround(v.forward.y * v.throttle);
-            v.velocity.z = Math.fround(v.forward.z * v.throttle);
-          } else if (isAirborne) {
-            // Airborne with throttle == 0: preserve glide momentum & apply aerodynamic lift /
-            // gentle powered hover-glide sink instead of dropping straight down at full -g.
-            const glideDrag = 1 - Math.max(airFriction, 0.015);
-            v.velocity.x = Math.fround(v.velocity.x * glideDrag);
-            v.velocity.y = Math.fround(v.velocity.y * glideDrag);
-            const horizSpeed = Math.hypot(v.velocity.x, v.velocity.y);
-            const speedFrac = Math.max(0, Math.min(1, horizSpeed / (maxFwd || 0.22)));
-            const lift = Math.max(0.85, speedFrac * 1.05) * GRAVITY_PER_TICK_SQ * gravityScale;
-            const netZAccel = lift - GRAVITY_PER_TICK_SQ * gravityScale;
-            v.velocity.z = Math.fround(Math.max(-0.02, v.velocity.z * 0.96 + netZAccel));
-          } else {
-            // Grounded & zero throttle: settle onto hull/wing resting Z
-            v.velocity.x = Math.fround(v.velocity.x * (1 - groundFriction));
-            v.velocity.y = Math.fround(v.velocity.y * (1 - groundFriction));
-            if (Math.abs(v.velocity.x) < 1e-5) v.velocity.x = 0;
-            if (Math.abs(v.velocity.y) < 1e-5) v.velocity.y = 0;
-            v.position.z = restZ;
-            v.velocity.z = 0;
+          const aimFx = cosP * cy;
+          const aimFy = cosP * sy;
+          const aimFz = sinP;
+          // Torque to align forward -> aimForward
+          const alignTx = fy * aimFz - fz * aimFy;
+          const alignTy = fz * aimFx - fx * aimFz;
+          const alignTz = fx * aimFy - fy * aimFx;
+          const alignGain = def.turnRate > 0 ? Math.min(0.5, def.turnRate) : 0.13;
+          totalTx += (alignTx * alignGain - v.angularVelocity.x * 0.35) * avgI;
+          totalTy += (alignTy * alignGain - v.angularVelocity.y * 0.35) * avgI;
+          totalTz += (alignTz * alignGain - v.angularVelocity.z * 0.35) * avgI;
+
+          // Forward thrust & aerodynamic lift (`0x00525e30` -> `0x005249e0`)
+          if (Math.abs(v.throttle) > 1e-4) {
+            const vFwd = v.velocity.x * fx + v.velocity.y * fy + v.velocity.z * fz;
+            const thrustDelta = v.throttle - vFwd;
+            totalFx += fx * thrustDelta * physMass;
+            totalFy += fy * thrustDelta * physMass;
+            totalFz += fz * thrustDelta * physMass;
+            const liftForce = GRAVITY_PER_TICK_SQ * gravityScale * physMass;
+            totalFx += ux * liftForce;
+            totalFy += uy * liftForce;
+            totalFz += uz * liftForce;
           }
-        } else {
-          if (v.position.z > restZ + 0.01) {
-            v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
-          } else {
-            v.position.z = restZ;
-            v.velocity.z = 0;
-          }
-          v.velocity.x = Math.fround(v.velocity.x * (1 - airFriction));
-          v.velocity.y = Math.fround(v.velocity.y * (1 - airFriction));
         }
 
-        // Altitude ceiling/floor soft clamp (`haloce.exe:0x005745f0`, type == 5) — active in flight only
-        if (driver && !driver.dead && (Math.abs(v.throttle) > 1e-4 || isAirborne)) {
+        // Precompute total mass of powered drive mass points for stable traction scaling
+        let poweredDriveMassSum = 0;
+        for (let i = 0; i < phys.massPoints.length; i++) {
+          const mp = phys.massPoints[i];
+          const pmpIdx = mp.poweredMassPointIndex;
+          if (pmpIdx >= 0 && pmpIdx < pmpCount && (phys.poweredMassPoints[pmpIdx].flags & 1) !== 0) {
+            poweredDriveMassSum += mp.mass && mp.mass > 0 ? mp.mass : physMass / phys.massPoints.length;
+          }
+        }
+
+        // Per-mass-point force & torque accumulation (`0x004f1600`)
+        let allMpSlow = true;
+        let groundContactCount = 0;
+        let dynamicOrBreakableCount = 0;
+        let agHitCount = 0;
+        const mpCount = phys.massPoints.length;
+
+        for (let i = 0; i < mpCount; i++) {
+          const mp = phys.massPoints[i];
+          const mpMass = mp.mass && mp.mass > 0 ? mp.mass : physMass / mpCount;
+          const mpRadius = mp.radius > 0 ? mp.radius : 0.25;
+          const pmpIdx = mp.poweredMassPointIndex;
+          const pmp =
+            pmpIdx >= 0 && pmpIdx < pmpCount ? phys.poweredMassPoints[pmpIdx] : undefined;
+
+          // COM-shifted lever arm r = R * (mp.position - phys.centerOfMass)
+          const lmx = mp.position.x - com.x;
+          const lmy = mp.position.y - com.y;
+          const lmz = mp.position.z - com.z;
+          const rx = fx * lmx + lx * lmy + ux * lmz;
+          const ry = fy * lmx + ly * lmy + uy * lmz;
+          const rz = fz * lmx + lz * lmy + uz * lmz;
+          const px = v.position.x + rx;
+          const py = v.position.y + ry;
+          const pz = v.position.z + rz;
+
+          // Mass-point velocity v_mp = vel + cross(angVel, r)
+          const vmx = v.velocity.x + (v.angularVelocity.y * rz - v.angularVelocity.z * ry);
+          const vmy = v.velocity.y + (v.angularVelocity.z * rx - v.angularVelocity.x * rz);
+          const vmz = v.velocity.z + (v.angularVelocity.x * ry - v.angularVelocity.y * rx);
+          if (vmx * vmx + vmy * vmy + vmz * vmz >= VEHICLE_SLEEP_VEL_SQ) {
+            allMpSlow = false;
+          }
+
+          // Mass-point world axes (rotated by PMP Z-steering quaternion if powered)
+          let mpFx = fx;
+          let mpFy = fy;
+          let mpFz = fz;
+          let mpLx = lx;
+          let mpLy = ly;
+          let mpLz = lz;
+          const mpUx = ux;
+          const mpUy = uy;
+          const mpUz = uz;
+          if (pmp && Math.abs(pmpSteerYaw[pmpIdx]) > 1e-6) {
+            const cs = Math.cos(pmpSteerYaw[pmpIdx]);
+            const sn = Math.sin(pmpSteerYaw[pmpIdx]);
+            mpFx = fx * cs + lx * sn;
+            mpFy = fy * cs + ly * sn;
+            mpFz = fz * cs + lz * sn;
+            mpLx = -fx * sn + lx * cs;
+            mpLy = -fy * sn + ly * cs;
+            mpLz = -fz * sn + lz * cs;
+          }
+
+          const fType = mp.frictionType ?? 0;
+          const fPar = mp.frictionParallelScale ?? 1.0;
+          const fPerp = mp.frictionPerpendicularScale ?? 1.0;
+
+          let mFx = 0;
+          let mFy = 0;
+          let mFz = 0;
+
+          // 1) Ground sphere contact (`0x004f1400`)
+          let contactFloorZ = 0;
+          let contactNx = 0;
+          let contactNy = 0;
+          let contactNz = 1;
+          let contactFlags = 0;
+          let hasSurface = true;
+          if (this.floorSampler) {
+            const fs = this.floorSampler.sampleFloor(px, py, pz + mpRadius + 0.5, 1.0);
+            if (fs) {
+              contactFloorZ = fs.z;
+              contactNx = fs.nx;
+              contactNy = fs.ny;
+              contactNz = fs.nz;
+              contactFlags = fs.surfaceFlags ?? 0;
+            } else {
+              hasSurface = false;
+            }
+          }
+          if (hasSurface) {
+            const distToPlane = (pz - contactFloorZ) * contactNz;
+            const rawPen = mpRadius - distToPlane;
+            if (rawPen > 0 && pz - mpRadius <= contactFloorZ + 0.5) {
+              hadGroundContact = true;
+              groundContactCount += 1;
+              if ((contactFlags & SURFACE_FLAG_BREAKABLE) !== 0) {
+                dynamicOrBreakableCount += 1;
+              }
+              const pen = Math.min(rawPen, mpRadius + groundDepth);
+              const vn = vmx * contactNx + vmy * contactNy + vmz * contactNz;
+              const fnMag = Math.max(
+                0,
+                ((pen / groundDepth) * GRAVITY_PER_TICK_SQ - vn * groundDampFrac) * physMass,
+              );
+              mFx += contactNx * fnMag;
+              mFy += contactNy * fnMag;
+              mFz += contactNz * fnMag;
+
+              // Tangential ground friction & powered wheel/tread drive
+              let vRelX = vmx;
+              let vRelY = vmy;
+              let vRelZ = vmz;
+              if (pmp && (pmp.flags & 1) !== 0) {
+                const nCurve = evalNormalCurve(contactNz, groundNormalK0, groundNormalK1);
+                const upDot = Math.max(
+                  0,
+                  Math.min(1, contactNx * mpUx + contactNy * mpUy + contactNz * mpUz),
+                );
+                const driveScale = nCurve * nCurve * upDot * upDot;
+                const driveV = pmpDriveSpeed[pmpIdx] * driveScale;
+                vRelX -= mpFx * driveV;
+                vRelY -= mpFy * driveV;
+                vRelZ -= mpFz * driveV;
+              }
+              const vRelN = vRelX * contactNx + vRelY * contactNy + vRelZ * contactNz;
+              const vtX = vRelX - contactNx * vRelN;
+              const vtY = vRelY - contactNy * vRelN;
+              const vtZ = vRelZ - contactNz * vRelN;
+              const isPoweredDrive = !!(pmp && (pmp.flags & 1) !== 0 && poweredDriveMassSum > 0);
+              const effFricMass = isPoweredDrive
+                ? (mpMass / poweredDriveMassSum) * physMass * 4.2
+                : mpMass;
+              const gfScale = -(groundFriction * effFricMass);
+              const fric = applyAnisotropicFriction(
+                vtX * gfScale,
+                vtY * gfScale,
+                vtZ * gfScale,
+                mpFx, mpFy, mpFz,
+                mpLx, mpLy, mpLz,
+                mpUx, mpUy, mpUz,
+                fType,
+                fPar,
+                fPerp,
+              );
+              mFx += fric.x;
+              mFy += fric.y;
+              mFz += fric.z;
+            }
+          }
+
+          // 2) Air friction (`0x004f1540`)
+          const afScale = -(mpMass * airFriction);
+          const airFric = applyAnisotropicFriction(
+            vmx * afScale,
+            vmy * afScale,
+            vmz * afScale,
+            mpFx, mpFy, mpFz,
+            mpLx, mpLy, mpLz,
+            mpUx, mpUy, mpUz,
+            fType,
+            fPar,
+            fPerp,
+          );
+          mFx += airFric.x;
+          mFy += airFric.y;
+          mFz += airFric.z;
+
+          // 3) Quadratic antigravity raycast (`pmp.flags & 0x40`, Ghost/Banshee)
+          if (pmp && (pmp.flags & 0x40) !== 0 && pmpAgPower[pmpIdx] > 0 && pmp.antigravHeight > 0) {
+            const rayLen = pmp.antigravHeight + mpRadius;
+            let hitT = -1;
+            let hitNx = 0;
+            let hitNy = 0;
+            let hitNz = 1;
+            if (this.floorSampler) {
+              if (typeof this.floorSampler.raycastWorld === "function") {
+                const hit = this.floorSampler.raycastWorld(
+                  { x: px, y: py, z: pz },
+                  { x: px, y: py, z: pz - rayLen },
+                );
+                if (hit && hit.t >= 0 && hit.t <= 1) {
+                  hitT = hit.t;
+                  hitNx = hit.nx;
+                  hitNy = hit.ny;
+                  hitNz = hit.nz;
+                }
+              }
+              if (hitT < 0) {
+                const fs = this.floorSampler.sampleFloor(px, py, pz + 0.5, rayLen + 0.5);
+                if (fs) {
+                  const dzHit = pz - fs.z;
+                  if (dzHit >= 0 && dzHit <= rayLen) {
+                    hitT = dzHit / rayLen;
+                    hitNx = fs.nx;
+                    hitNy = fs.ny;
+                    hitNz = fs.nz;
+                  }
+                }
+              }
+            } else {
+              // Flat z = 0 ground plane
+              if (pz >= 0 && pz <= rayLen) {
+                hitT = pz / rayLen;
+                hitNx = 0;
+                hitNy = 0;
+                hitNz = 1;
+              }
+            }
+
+            if (hitT >= 0 && hitT <= 1) {
+              agHitCount += 1;
+              const h = rayLen * hitT - mpRadius;
+              const c = h <= 0 ? 1.0 : Math.max(0, Math.min(1, 1.0 - h / pmp.antigravHeight));
+              const agCurve = evalNormalCurve(mpUz, pmp.antigravNormalK0, pmp.antigravNormalK1);
+              const vnAg = vmx * hitNx + vmy * hitNy + vmz * hitNz;
+              const fAg =
+                (c * c * GRAVITY_PER_TICK_SQ - vnAg * pmp.antigravDampFrac) *
+                pmpAgPower[pmpIdx] *
+                pmp.antigravStrength *
+                physMass *
+                agCurve;
+              mFx += hitNx * fAg;
+              mFy += hitNy * fAg;
+              mFz += hitNz * fAg;
+            }
+          }
+
+          totalFx += mFx;
+          totalFy += mFy;
+          totalFz += mFz;
+          totalTx += ry * mFz - rz * mFy;
+          totalTy += rz * mFx - rx * mFz;
+          totalTz += rx * mFy - ry * mFx;
+        }
+
+        // Update Ghost hover_frac (obj+0x4ec)
+        if (def.type === VEHICLE_TYPE_GHOST) {
+          const targetFrac = (agHitCount > 0 ? 1.0 : 0.0) * Math.max(v.up.z, 0.4);
+          if (v.hoverFrac < targetFrac) {
+            v.hoverFrac = Math.fround(Math.min(targetFrac, v.hoverFrac + 0.1));
+          } else if (v.hoverFrac > targetFrac) {
+            v.hoverFrac = Math.fround(Math.max(targetFrac, v.hoverFrac - 0.1));
+          }
+        }
+
+        // Add and clear vehicle-vs-vehicle external force/torque accumulators (obj+0x508..0x51c)
+        totalFx += v.extForce.x;
+        totalFy += v.extForce.y;
+        totalFz += v.extForce.z;
+        totalTx += v.extTorque.x;
+        totalTy += v.extTorque.y;
+        totalTz += v.extTorque.z;
+        v.extForce = { x: 0, y: 0, z: 0 };
+        v.extTorque = { x: 0, y: 0, z: 0 };
+
+        // Linear & angular integration (`0x004f3120`)
+        const linAx = totalFx / physMass;
+        const linAy = totalFy / physMass;
+        const linAz = totalFz / physMass;
+        v.velocity.x = Math.fround(v.velocity.x + linAx);
+        v.velocity.y = Math.fround(v.velocity.y + linAy);
+        v.velocity.z = Math.fround(v.velocity.z + linAz);
+
+        // World inverse inertia: alpha = R * I_local^-1 * R^T * torque
+        const tLocX = fx * totalTx + fy * totalTy + fz * totalTz;
+        const tLocY = lx * totalTx + ly * totalTy + lz * totalTz;
+        const tLocZ = ux * totalTx + uy * totalTy + uz * totalTz;
+        let aLocX: number;
+        let aLocY: number;
+        let aLocZ: number;
+        const im = phys.inertialMatrixAndInverse;
+        if (im && im.length >= 18) {
+          aLocX = im[9] * tLocX + im[10] * tLocY + im[11] * tLocZ;
+          aLocY = im[12] * tLocX + im[13] * tLocY + im[14] * tLocZ;
+          aLocZ = im[15] * tLocX + im[16] * tLocY + im[17] * tLocZ;
+        } else {
+          aLocX = tLocX / ixx;
+          aLocY = tLocY / iyy;
+          aLocZ = tLocZ / izz;
+        }
+        const angAx = fx * aLocX + lx * aLocY + ux * aLocZ;
+        const angAy = fy * aLocX + ly * aLocY + uy * aLocZ;
+        const angAz = fz * aLocX + lz * aLocY + uz * aLocZ;
+
+        if (!flipping) {
+          v.angularVelocity.x = Math.fround(v.angularVelocity.x + angAx);
+          v.angularVelocity.y = Math.fround(v.angularVelocity.y + angAy);
+          v.angularVelocity.z = Math.fround(v.angularVelocity.z + angAz);
+        }
+
+        // Banshee altitude soft-clamp (`haloceded.exe:0x00522e40`, type == 5)
+        if (def.type === VEHICLE_TYPE_BANSHEE && hasActiveDriver) {
           const vehFloor = this.floorSampler?.vehicleFloor ?? null;
           const vehCeiling = this.floorSampler?.vehicleCeiling ?? null;
           if (vehFloor !== null && v.position.z < vehFloor && Math.abs(v.throttle) > 1e-4) {
@@ -5262,236 +5888,486 @@ export class WorldState {
             );
           }
         }
-      } else {
-        // Ground vehicles: Warthog (human_jeep=1), Scorpion (human_tank=0), etc.
-        if (def.type === VEHICLE_TYPE_JEEP) {
-          // 4-wheel steering (q_z(±steer/2)): cannot rotate in place when stationary;
-          // yaw rate scales with signed forward/reverse velocity × steering angle,
-          // bounded by wheelbase and vehi+0x314 turn_rate so it doesn't over-rotate.
-          const forwardSpeed = v.throttle;
-          if (driver && !driver.dead && Math.abs(forwardSpeed) >= 1e-4 && Math.abs(v.steer) > 1e-4) {
-            let wheelbase = 1.3;
-            if (phys && phys.massPoints.length > 0) {
-              let minWheelX = Infinity;
-              let maxWheelX = -Infinity;
-              for (const mp of phys.massPoints) {
-                if (mp.poweredMassPointIndex >= 0) {
-                  if (mp.position.x < minWheelX) minWheelX = mp.position.x;
-                  if (mp.position.x > maxWheelX) maxWheelX = mp.position.x;
-                }
-              }
-              if (Number.isFinite(minWheelX) && Number.isFinite(maxWheelX) && maxWheelX - minWheelX > 0.2) {
-                wheelbase = maxWheelX - minWheelX;
-              }
-            }
-            const turnRateDegPerSec = def.turnRate > 0 ? def.turnRate : 180;
-            const maxAngVelZ = Math.min(0.035, turnRateDegPerSec * (Math.PI / 180) * TICK_DT * 0.35);
-            const speedRatio = forwardSpeed / (maxFwd || 0.275);
-            const rawTurnStep = v.steer * (0.072 / Math.max(0.8, wheelbase)) * speedRatio;
-            const turnStep = Math.fround(
-              Math.max(-maxAngVelZ, Math.min(maxAngVelZ, rawTurnStep)),
+
+        // Up to 4 swept BSP anti-tunneling passes (`0x004f3120`)
+        const oldPos: Vec3 = { x: v.position.x, y: v.position.y, z: v.position.z };
+        let nextFwd = v.forward;
+        let nextUp = v.up;
+        let nextPos: Vec3 = {
+          x: Math.fround(oldPos.x + v.velocity.x),
+          y: Math.fround(oldPos.y + v.velocity.y),
+          z: Math.fround(oldPos.z + v.velocity.z),
+        };
+
+        const hasRaycast =
+          this.floorSampler && typeof this.floorSampler.raycastWorld === "function";
+        const maxPasses = hasRaycast ? 4 : 1;
+        for (let pass = 0; pass < maxPasses; pass++) {
+          const rot = rodriguesRotateOrientation(v.forward, v.up, v.angularVelocity);
+          nextFwd = rot.forward;
+          nextUp = rot.up;
+          nextPos = {
+            x: Math.fround(oldPos.x + v.velocity.x),
+            y: Math.fround(oldPos.y + v.velocity.y),
+            z: Math.fround(oldPos.z + v.velocity.z),
+          };
+          if (!hasRaycast || !this.floorSampler) break;
+
+          const newBasis = buildVehicleBasis(nextFwd, nextUp);
+          let bestT = Infinity;
+          let bestNx = 0;
+          let bestNy = 0;
+          let bestNz = 0;
+          let bestDispX = 0;
+          let bestDispY = 0;
+          let bestDispZ = 0;
+
+          for (let i = 0; i < mpCount; i++) {
+            const mp = phys.massPoints[i];
+            const lmx = mp.position.x - com.x;
+            const lmy = mp.position.y - com.y;
+            const lmz = mp.position.z - com.z;
+            const pOldX = oldPos.x + fx * lmx + lx * lmy + ux * lmz;
+            const pOldY = oldPos.y + fy * lmx + ly * lmy + uy * lmz;
+            const pOldZ = oldPos.z + fz * lmx + lz * lmy + uz * lmz;
+            const pNewX = nextPos.x + newBasis.fx * lmx + newBasis.lx * lmy + newBasis.ux * lmz;
+            const pNewY = nextPos.y + newBasis.fy * lmx + newBasis.ly * lmy + newBasis.uy * lmz;
+            const pNewZ = nextPos.z + newBasis.fz * lmx + newBasis.lz * lmy + newBasis.uz * lmz;
+            const dispX = pNewX - pOldX;
+            const dispY = pNewY - pOldY;
+            const dispZ = pNewZ - pOldZ;
+            if (dispX * dispX + dispY * dispY + dispZ * dispZ < 1e-10) continue;
+
+            const hit = this.floorSampler.raycastWorld(
+              { x: pOldX, y: pOldY, z: pOldZ },
+              { x: pNewX, y: pNewY, z: pNewZ },
             );
-            const curYaw = Math.atan2(v.forward.y, v.forward.x) + turnStep;
-            v.forward = {
-              x: Math.fround(Math.cos(curYaw)),
-              y: Math.fround(Math.sin(curYaw)),
-              z: 0,
-            };
-            if (!flipping) {
-              v.angularVelocity.z = turnStep;
+            if (hit && hit.t >= 0 && hit.t < bestT && hit.t <= 1.0) {
+              bestT = hit.t;
+              bestNx = hit.nx;
+              bestNy = hit.ny;
+              bestNz = hit.nz;
+              bestDispX = dispX;
+              bestDispY = dispY;
+              bestDispZ = dispZ;
             }
-          } else if (!flipping) {
-            v.angularVelocity.z = 0;
           }
 
-          // Blend lateral velocity using phys.groundFriction so the Warthog has realistic
-          // lateral inertia / powerslide drift on turns (haloce.exe:0x0050b5d0) while keeping
-          // straight-line acceleration exact.
+          if (!Number.isFinite(bestT)) break;
+          hadGroundContact = true;
+          const denom = Math.abs(bestNx * bestDispX + bestNy * bestDispY + bestNz * bestDispZ);
+          const pullback =
+            denom > 1e-5 ? VEHICLE_BSP_PULLBACK / denom : VEHICLE_BSP_PULLBACK_FALLBACK;
+          const tPrime = Math.max(0, bestT - pullback);
+          const vn = bestNx * v.velocity.x + bestNy * v.velocity.y + bestNz * v.velocity.z;
+          if (vn < 0) {
+            const clip = (tPrime - 1.0) * vn;
+            v.velocity.x = Math.fround(v.velocity.x + clip * bestNx);
+            v.velocity.y = Math.fround(v.velocity.y + clip * bestNy);
+            v.velocity.z = Math.fround(v.velocity.z + clip * bestNz);
+          }
+          v.angularVelocity.x = Math.fround(v.angularVelocity.x * tPrime);
+          v.angularVelocity.y = Math.fround(v.angularVelocity.y * tPrime);
+          v.angularVelocity.z = Math.fround(v.angularVelocity.z * tPrime);
+        }
+
+        v.position = nextPos;
+        v.forward = nextFwd;
+        v.up = nextUp;
+
+        // Evaluate the 7 at-rest sleep conditions (`haloceded.exe:0x004f3120`)
+        const velSq =
+          v.velocity.x * v.velocity.x +
+          v.velocity.y * v.velocity.y +
+          v.velocity.z * v.velocity.z;
+        const angVelSq =
+          v.angularVelocity.x * v.angularVelocity.x +
+          v.angularVelocity.y * v.angularVelocity.y +
+          v.angularVelocity.z * v.angularVelocity.z;
+        const accelSq = linAx * linAx + linAy * linAy + linAz * linAz;
+        const angAccelSq = angAx * angAx + angAy * angAy + angAz * angAz;
+
+        if (
+          !flipping &&
+          !hasDriverControlWake &&
+          !hoverPowerChanging &&
+          allMpSlow &&
+          groundContactCount >= 3 &&
+          dynamicOrBreakableCount === 0 &&
+          velSq < VEHICLE_SLEEP_VEL_SQ &&
+          angVelSq < VEHICLE_SLEEP_ANG_VEL_SQ &&
+          accelSq < VEHICLE_SLEEP_ACCEL_SQ &&
+          angAccelSq < VEHICLE_SLEEP_ANG_ACCEL_SQ
+        ) {
+          v.atRest = true;
+          v.sleepTimer = VEHICLE_SLEEP_TICKS;
+          v.pendingSleepSync05 = true;
+        }
+      } else {
+        // =====================================================================
+        // Fallback kinematic solver for synthetic unit-test VehicleDefs with <3 mass points
+        // =====================================================================
+        v.extForce = { x: 0, y: 0, z: 0 };
+        v.extTorque = { x: 0, y: 0, z: 0 };
+
+        // Floor sample
+        const floorSample = this.floorSampler
+          ? this.floorSampler.sampleFloor(v.position.x, v.position.y, v.position.z + 1.0, 2.0)
+          : null;
+        const floorZ = floorSample ? floorSample.z : 0;
+        const groundClearance = computeVehicleGroundClearance(def);
+        const mpClearance = computePhysicsMassPointClearance(phys);
+        const restZ = Math.fround(floorZ + groundClearance);
+
+        if (def.type === VEHICLE_TYPE_GHOST) {
+          const comZ = Number.isFinite(phys?.centerOfMass?.z) ? phys!.centerOfMass!.z : 0;
+          const hoverPoints: Array<{ baseZ: number; agH: number; agStr: number; agDamp: number }> = [];
+          if (phys && phys.poweredMassPoints.length > 0) {
+            for (const pmp of phys.poweredMassPoints) {
+              if ((pmp.flags & 0x40) === 0 || !Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) {
+                continue;
+              }
+              const agStr = Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0 ? pmp.antigravStrength : 0;
+              const agDamp = Number.isFinite(pmp.antigravDampFrac) ? pmp.antigravDampFrac : 0.02;
+              hoverPoints.push({ baseZ: comZ, agH: pmp.antigravHeight, agStr, agDamp });
+            }
+          }
+          if (hoverPoints.length === 0) {
+            for (let i = 0; i < 3; i++) {
+              hoverPoints.push({ baseZ: comZ, agH: 0.75, agStr: 1.5, agDamp: 0.02 });
+            }
+          }
+
+          if (driver && !driver.dead) {
+            const absYawErr = Math.abs(yawErr);
+            let wDes = absYawErr > 1e-6 ? Math.sign(yawErr) * Math.sqrt(absYawErr * 0.0069813174) : 0;
+            if (Math.abs(wDes) > 1e-6 && Math.abs(yawErr / wDes) < 2) {
+              wDes = 0.5 * yawErr;
+            }
+            const dw = Math.max(-0.0034906587, Math.min(0.0034906587, wDes - v.angularVelocity.z));
+            v.angularVelocity.z = Math.fround(v.angularVelocity.z + dw);
+            const nextYaw = Math.atan2(v.forward.y, v.forward.x) + v.angularVelocity.z;
+            v.forward = { x: Math.fround(Math.cos(nextYaw)), y: Math.fround(Math.sin(nextYaw)), z: 0 };
+          } else {
+            v.angularVelocity.z = Math.fround(v.angularVelocity.z * (1 - airFriction));
+          }
           const lx = -v.forward.y;
           const ly = v.forward.x;
-          const curLat = v.velocity.x * lx + v.velocity.y * ly;
-          const latGrip = Math.max(0.05, Math.min(0.95, groundFriction * (handbrake ? 0.35 : 1.0)));
-          const nextLat = Math.abs(curLat) > 1e-6 ? curLat * (1 - latGrip) : 0;
-          v.velocity.x = Math.fround(v.forward.x * v.throttle + lx * nextLat);
-          v.velocity.y = Math.fround(v.forward.y * v.throttle + ly * nextLat);
-        } else {
-          if (driver && !driver.dead && Math.abs(v.steer) > 1e-4) {
-            const turnStep =
-              def.type === VEHICLE_TYPE_TANK
-                ? (v.steer / (maxFwd || 1)) * 0.04
-                : v.steer * 0.1;
-            const curYaw = Math.atan2(v.forward.y, v.forward.x) + turnStep;
+          const vMax = maxFwd * (handbrake ? 0.8 : 1.0);
+          const desVx = v.forward.x * (vMax * desiredThrottle) + lx * (vMax * desiredSlide);
+          const desVy = v.forward.y * (vMax * desiredThrottle) + ly * (vMax * desiredSlide);
+          const dvx = desVx - v.velocity.x;
+          const dvy = desVy - v.velocity.y;
+          const dvLen = Math.hypot(dvx, dvy);
+          if (dvLen <= accel) {
+            v.velocity.x = Math.fround(desVx);
+            v.velocity.y = Math.fround(desVy);
+          } else if (dvLen > 0) {
+            const s = accel / dvLen;
+            v.velocity.x = Math.fround(v.velocity.x + dvx * s);
+            v.velocity.y = Math.fround(v.velocity.y + dvy * s);
+          }
+
+          const heightAboveFloor = v.position.z - floorZ;
+          let totalAntigravAccel = 0;
+          for (const hp of hoverPoints) {
+            if (hp.agH <= 0 || hp.agStr <= 0) continue;
+            const h = heightAboveFloor - hp.baseZ;
+            if (h < hp.agH) {
+              const clampedH = Math.max(0, h);
+              const springFrac = 1 - clampedH / hp.agH;
+              totalAntigravAccel +=
+                (springFrac * springFrac * GRAVITY_PER_TICK_SQ -
+                  v.velocity.z * Math.max(hp.agDamp, 0.02)) *
+                hp.agStr *
+                v.hoverPower;
+            }
+          }
+          const netZAccel = totalAntigravAccel - GRAVITY_PER_TICK_SQ * gravityScale;
+          if (Math.abs(netZAccel) < 1e-6 && Math.abs(v.velocity.z) < 1e-5) {
+            v.velocity.z = 0;
+          } else {
+            v.velocity.z = Math.fround(v.velocity.z + netZAccel);
+          }
+        } else if (def.type === VEHICLE_TYPE_BANSHEE) {
+          const isAirborne = v.position.z > restZ + 0.05;
+          if (driver && !driver.dead) {
+            const cosP = Math.cos(driver.pitch);
+            const sinP = Math.sin(driver.pitch);
+            const cy = Math.cos(driver.yaw);
+            const sy = Math.sin(driver.yaw);
             v.forward = {
-              x: Math.fround(Math.cos(curYaw)),
-              y: Math.fround(Math.sin(curYaw)),
-              z: 0,
+              x: Math.fround(cosP * cy),
+              y: Math.fround(cosP * sy),
+              z: Math.fround(sinP),
             };
-          }
-          v.velocity.x = Math.fround(v.forward.x * v.throttle);
-          v.velocity.y = Math.fround(v.forward.y * v.throttle);
-        }
-
-        if (v.position.z > restZ + 0.01) {
-          v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
-        } else {
-          v.position.z = restZ;
-          v.velocity.z = 0;
-          if (!driver) {
-            v.velocity.x = Math.fround(v.velocity.x * (1 - groundFriction));
-            v.velocity.y = Math.fround(v.velocity.y * (1 - groundFriction));
-          }
-        }
-      }
-
-      // Horizontal BSP wall collision & step-up rejection before integrating position
-      // (prevents vehicles from penetrating walls and snapping onto roofs).
-      const oldPos: Vec3 = { x: v.position.x, y: v.position.y, z: v.position.z };
-      let newX = Math.fround(oldPos.x + v.velocity.x);
-      let newY = Math.fround(oldPos.y + v.velocity.y);
-      const newZ = Math.fround(oldPos.z + v.velocity.z);
-      if (this.floorSampler) {
-        const moveX = newX - oldPos.x;
-        const moveY = newY - oldPos.y;
-        const moveDist = Math.hypot(moveX, moveY);
-        if (moveDist > 1e-6) {
-          const bounds = computeVehicleLocalBounds(def);
-          const vehRadius = Math.max(
-            0.5,
-            Math.min(
-              2.0,
-              Math.max(
-                Math.abs(bounds.minX),
-                Math.abs(bounds.maxX),
-                Math.abs(bounds.minY),
-                Math.abs(bounds.maxY),
-              ),
-            ),
-          );
-          const dirX = moveX / moveDist;
-          const dirY = moveY / moveDist;
-          const rayLen = moveDist + vehRadius;
-          const wallHit =
-            typeof this.floorSampler.raycastWorld === "function"
-              ? this.floorSampler.raycastWorld(
-                  { x: oldPos.x, y: oldPos.y, z: oldPos.z },
-                  { x: oldPos.x + dirX * rayLen, y: oldPos.y + dirY * rayLen, z: oldPos.z },
-                )
-              : null;
-          if (wallHit && Math.abs(wallHit.nz) < 0.7) {
-            let wnx = wallHit.nx;
-            let wny = wallHit.ny;
-            const wnLen = Math.hypot(wnx, wny);
-            if (wnLen > 1e-6) {
-              wnx /= wnLen;
-              wny /= wnLen;
+            v.up = {
+              x: Math.fround(-sinP * cy),
+              y: Math.fround(-sinP * sy),
+              z: Math.fround(cosP),
+            };
+            const hasAeroRadius = phys && typeof phys.radius === "number" && phys.radius > 0;
+            if (isAirborne && hasAeroRadius) {
+              const vFwd =
+                v.velocity.x * v.forward.x +
+                v.velocity.y * v.forward.y +
+                v.velocity.z * v.forward.z;
+              const thrust = (v.throttle - vFwd) * 0.05;
+              const speedFrac = Math.max(0, Math.min(1, Math.abs(vFwd) / (maxFwd || 0.22)));
+              const lift = speedFrac * GRAVITY_PER_TICK_SQ * gravityScale * 1.05;
+              const damp = 1 - airFriction;
+              v.velocity.x = Math.fround((v.velocity.x + v.forward.x * thrust + v.up.x * lift) * damp);
+              v.velocity.y = Math.fround((v.velocity.y + v.forward.y * thrust + v.up.y * lift) * damp);
+              v.velocity.z = Math.fround(
+                (v.velocity.z + v.forward.z * thrust + v.up.z * lift - GRAVITY_PER_TICK_SQ * gravityScale) * damp,
+              );
+            } else if (Math.abs(v.throttle) > 1e-4) {
+              v.velocity.x = Math.fround(v.forward.x * v.throttle);
+              v.velocity.y = Math.fround(v.forward.y * v.throttle);
+              v.velocity.z = Math.fround(v.forward.z * v.throttle);
+            } else if (isAirborne) {
+              const glideDrag = 1 - Math.max(airFriction, 0.015);
+              v.velocity.x = Math.fround(v.velocity.x * glideDrag);
+              v.velocity.y = Math.fround(v.velocity.y * glideDrag);
+              const horizSpeed = Math.hypot(v.velocity.x, v.velocity.y);
+              const speedFrac = Math.max(0, Math.min(1, horizSpeed / (maxFwd || 0.22)));
+              const lift = Math.max(0.85, speedFrac * 1.05) * GRAVITY_PER_TICK_SQ * gravityScale;
+              const netZAccel = lift - GRAVITY_PER_TICK_SQ * gravityScale;
+              v.velocity.z = Math.fround(Math.max(-0.02, v.velocity.z * 0.96 + netZAccel));
             } else {
-              wnx = -dirX;
-              wny = -dirY;
+              v.velocity.x = Math.fround(v.velocity.x * (1 - groundFriction));
+              v.velocity.y = Math.fround(v.velocity.y * (1 - groundFriction));
+              if (Math.abs(v.velocity.x) < 1e-5) v.velocity.x = 0;
+              if (Math.abs(v.velocity.y) < 1e-5) v.velocity.y = 0;
+              v.position.z = restZ;
+              v.velocity.z = 0;
             }
-            // Ensure wall normal opposes incoming horizontal motion
-            if (wnx * dirX + wny * dirY > 0) {
-              wnx = -wnx;
-              wny = -wny;
+          } else {
+            if (v.position.z > restZ + 0.01) {
+              v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
+            } else {
+              v.position.z = restZ;
+              v.velocity.z = 0;
             }
-            const vn = v.velocity.x * wnx + v.velocity.y * wny;
-            if (vn < 0) {
-              v.velocity.x = Math.fround(v.velocity.x - vn * wnx);
-              v.velocity.y = Math.fround(v.velocity.y - vn * wny);
-            }
-            const hitDist = wallHit.t * rayLen;
-            const safeDist = Math.max(0, hitDist - vehRadius - 0.01);
-            const remFrac = Math.max(0, 1 - safeDist / moveDist);
-            newX = Math.fround(oldPos.x + dirX * safeDist + v.velocity.x * remFrac);
-            newY = Math.fround(oldPos.y + dirY * safeDist + v.velocity.y * remFrac);
+            v.velocity.x = Math.fround(v.velocity.x * (1 - airFriction));
+            v.velocity.y = Math.fround(v.velocity.y * (1 - airFriction));
           }
 
-          // Reject any horizontal move onto a ledge/roof where newFloorZ - oldFloorZ > MAX_VEHICLE_STEP_UP
-          // while the vehicle is below the ledge top.
-          const candFloor = this.floorSampler.sampleFloor(
-            newX,
-            newY,
-            Math.max(oldPos.z, newZ) + 1.0,
-            2.0,
-          );
-          if (
-            floorSample &&
-            candFloor &&
-            candFloor.z - floorZ > MAX_VEHICLE_STEP_UP &&
-            oldPos.z < candFloor.z + groundClearance - MAX_VEHICLE_STEP_UP
-          ) {
-            const slideXFloor = this.floorSampler.sampleFloor(
-              newX,
-              oldPos.y,
-              Math.max(oldPos.z, newZ) + 1.0,
-              2.0,
+          if (driver && !driver.dead && (Math.abs(v.throttle) > 1e-4 || isAirborne)) {
+            const vehFloor = this.floorSampler?.vehicleFloor ?? null;
+            const vehCeiling = this.floorSampler?.vehicleCeiling ?? null;
+            if (vehFloor !== null && v.position.z < vehFloor && Math.abs(v.throttle) > 1e-4) {
+              v.velocity.z = Math.fround(
+                v.velocity.z + (vehFloor - v.position.z) * 0.015625 - v.velocity.z * 0.0625,
+              );
+            } else if (vehCeiling !== null && v.position.z > vehCeiling) {
+              v.velocity.z = Math.fround(
+                v.velocity.z - ((v.position.z - vehCeiling) * 0.015625 + v.velocity.z * 0.0625),
+              );
+            }
+          }
+        } else {
+          if (def.type === VEHICLE_TYPE_JEEP) {
+            const forwardSpeed = v.throttle;
+            if (driver && !driver.dead && Math.abs(forwardSpeed) >= 1e-4 && Math.abs(v.steer) > 1e-4) {
+              const wheelbase = 1.3;
+              const turnRateDegPerSec = def.turnRate > 0 ? def.turnRate : 180;
+              const maxAngVelZ = Math.min(0.035, turnRateDegPerSec * (Math.PI / 180) * TICK_DT * 0.35);
+              const speedRatio = forwardSpeed / (maxFwd || 0.275);
+              const rawTurnStep = v.steer * (0.072 / Math.max(0.8, wheelbase)) * speedRatio;
+              const turnStep = Math.fround(Math.max(-maxAngVelZ, Math.min(maxAngVelZ, rawTurnStep)));
+              const curYaw = Math.atan2(v.forward.y, v.forward.x) + turnStep;
+              v.forward = { x: Math.fround(Math.cos(curYaw)), y: Math.fround(Math.sin(curYaw)), z: 0 };
+              if (!flipping) v.angularVelocity.z = turnStep;
+            } else if (!flipping && driver) {
+              v.angularVelocity.z = 0;
+            }
+
+            if (driver || Math.abs(v.throttle) > 1e-6) {
+              const lx = -v.forward.y;
+              const ly = v.forward.x;
+              const curLat = v.velocity.x * lx + v.velocity.y * ly;
+              const latGrip = Math.max(0.05, Math.min(0.95, groundFriction * (handbrake ? 0.35 : 1.0)));
+              const nextLat = Math.abs(curLat) > 1e-6 ? curLat * (1 - latGrip) : 0;
+              v.velocity.x = Math.fround(v.forward.x * v.throttle + lx * nextLat);
+              v.velocity.y = Math.fround(v.forward.y * v.throttle + ly * nextLat);
+            }
+          } else {
+            if (driver && !driver.dead && Math.abs(v.steer) > 1e-4) {
+              const turnStep = def.type === VEHICLE_TYPE_TANK ? (v.steer / (maxFwd || 1)) * 0.04 : v.steer * 0.1;
+              const curYaw = Math.atan2(v.forward.y, v.forward.x) + turnStep;
+              v.forward = { x: Math.fround(Math.cos(curYaw)), y: Math.fround(Math.sin(curYaw)), z: 0 };
+            }
+            if (driver || Math.abs(v.throttle) > 1e-6) {
+              v.velocity.x = Math.fround(v.forward.x * v.throttle);
+              v.velocity.y = Math.fround(v.forward.y * v.throttle);
+            }
+          }
+
+          if (v.position.z > restZ + 0.01) {
+            v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
+          } else {
+            v.position.z = restZ;
+            if (v.velocity.z < 0) v.velocity.z = 0;
+            if (!driver) {
+              v.velocity.x = Math.fround(v.velocity.x * (1 - groundFriction));
+              v.velocity.y = Math.fround(v.velocity.y * (1 - groundFriction));
+              v.angularVelocity.x = Math.fround(v.angularVelocity.x * (1 - groundFriction));
+              v.angularVelocity.y = Math.fround(v.angularVelocity.y * (1 - groundFriction));
+              v.angularVelocity.z = Math.fround(v.angularVelocity.z * (1 - groundFriction));
+            }
+          }
+        }
+
+        // Horizontal BSP wall collision & step-up rejection before integrating position
+        const oldPos: Vec3 = { x: v.position.x, y: v.position.y, z: v.position.z };
+        let newX = Math.fround(oldPos.x + v.velocity.x);
+        let newY = Math.fround(oldPos.y + v.velocity.y);
+        const newZ = Math.fround(oldPos.z + v.velocity.z);
+        if (this.floorSampler) {
+          const moveX = newX - oldPos.x;
+          const moveY = newY - oldPos.y;
+          const moveDist = Math.hypot(moveX, moveY);
+          if (moveDist > 1e-6) {
+            const bounds = computeVehicleLocalBounds(def);
+            const vehRadius = Math.max(
+              0.5,
+              Math.min(
+                2.0,
+                Math.max(
+                  Math.abs(bounds.minX),
+                  Math.abs(bounds.maxX),
+                  Math.abs(bounds.minY),
+                  Math.abs(bounds.maxY),
+                ),
+              ),
             );
-            const slideYFloor = this.floorSampler.sampleFloor(
-              oldPos.x,
+            const dirX = moveX / moveDist;
+            const dirY = moveY / moveDist;
+            const rayLen = moveDist + vehRadius;
+            const wallHit =
+              typeof this.floorSampler.raycastWorld === "function"
+                ? this.floorSampler.raycastWorld(
+                    { x: oldPos.x, y: oldPos.y, z: oldPos.z },
+                    { x: oldPos.x + dirX * rayLen, y: oldPos.y + dirY * rayLen, z: oldPos.z },
+                  )
+                : null;
+            if (wallHit && Math.abs(wallHit.nz) < 0.7) {
+              let wnx = wallHit.nx;
+              let wny = wallHit.ny;
+              const wnLen = Math.hypot(wnx, wny);
+              if (wnLen > 1e-6) {
+                wnx /= wnLen;
+                wny /= wnLen;
+              } else {
+                wnx = -dirX;
+                wny = -dirY;
+              }
+              if (wnx * dirX + wny * dirY > 0) {
+                wnx = -wnx;
+                wny = -wny;
+              }
+              const vn = v.velocity.x * wnx + v.velocity.y * wny;
+              if (vn < 0) {
+                v.velocity.x = Math.fround(v.velocity.x - vn * wnx);
+                v.velocity.y = Math.fround(v.velocity.y - vn * wny);
+              }
+              const hitDist = wallHit.t * rayLen;
+              const safeDist = Math.max(0, hitDist - vehRadius - 0.01);
+              const remFrac = Math.max(0, 1 - safeDist / moveDist);
+              newX = Math.fround(oldPos.x + dirX * safeDist + v.velocity.x * remFrac);
+              newY = Math.fround(oldPos.y + dirY * safeDist + v.velocity.y * remFrac);
+            }
+
+            const candFloor = this.floorSampler.sampleFloor(
+              newX,
               newY,
               Math.max(oldPos.z, newZ) + 1.0,
               2.0,
             );
-            const canSlideX =
-              !slideXFloor || slideXFloor.z - floorZ <= MAX_VEHICLE_STEP_UP;
-            const canSlideY =
-              !slideYFloor || slideYFloor.z - floorZ <= MAX_VEHICLE_STEP_UP;
-            if (canSlideX && Math.abs(newX - oldPos.x) > 1e-6) {
-              newY = oldPos.y;
-              v.velocity.y = 0;
-            } else if (canSlideY && Math.abs(newY - oldPos.y) > 1e-6) {
-              newX = oldPos.x;
-              v.velocity.x = 0;
-            } else {
-              newX = oldPos.x;
-              newY = oldPos.y;
-              v.velocity.x = 0;
-              v.velocity.y = 0;
+            if (
+              floorSample &&
+              candFloor &&
+              candFloor.z - floorZ > MAX_VEHICLE_STEP_UP &&
+              oldPos.z < candFloor.z + groundClearance - MAX_VEHICLE_STEP_UP
+            ) {
+              const slideXFloor = this.floorSampler.sampleFloor(
+                newX,
+                oldPos.y,
+                Math.max(oldPos.z, newZ) + 1.0,
+                2.0,
+              );
+              const slideYFloor = this.floorSampler.sampleFloor(
+                oldPos.x,
+                newY,
+                Math.max(oldPos.z, newZ) + 1.0,
+                2.0,
+              );
+              const canSlideX = !slideXFloor || slideXFloor.z - floorZ <= MAX_VEHICLE_STEP_UP;
+              const canSlideY = !slideYFloor || slideYFloor.z - floorZ <= MAX_VEHICLE_STEP_UP;
+              if (canSlideX && Math.abs(newX - oldPos.x) > 1e-6) {
+                newY = oldPos.y;
+                v.velocity.y = 0;
+              } else if (canSlideY && Math.abs(newY - oldPos.y) > 1e-6) {
+                newX = oldPos.x;
+                v.velocity.x = 0;
+              } else {
+                newX = oldPos.x;
+                newY = oldPos.y;
+                v.velocity.x = 0;
+                v.velocity.y = 0;
+              }
             }
           }
         }
-      }
 
-      // Integrate position & evaluate mass-point ground/antigrav contact (S-07)
-      v.position.x = newX;
-      v.position.y = newY;
-      v.position.z = newZ;
-      // Re-sample floorZ at the post-integration (x, y) bounded by MAX_VEHICLE_STEP_UP
-      // so vehicles climb drivable hills smoothly without snapping onto vertical ledges/roofs.
-      const postFloorRefZ = Math.max(floorZ, v.position.z - groundClearance);
-      const postFloorSample = this.floorSampler
-        ? this.floorSampler.sampleFloor(v.position.x, v.position.y, postFloorRefZ, MAX_VEHICLE_STEP_UP)
-        : floorSample;
-      const activeFloorSample = postFloorSample ?? floorSample;
-      const postFloorZ = activeFloorSample ? activeFloorSample.z : floorZ;
-      const postRestZ = Math.fround(postFloorZ + groundClearance);
-      const postMinZ =
-        def.type === VEHICLE_TYPE_GHOST ? Math.max(Math.fround(postFloorZ + mpClearance), postRestZ) : postRestZ;
-      if (activeFloorSample && v.position.z < postMinZ) {
-        v.position.z = postMinZ;
-        if (v.velocity.z < 0) {
-          v.velocity.z = 0;
+        v.position.x = newX;
+        v.position.y = newY;
+        v.position.z = newZ;
+        if (!driver && !flipping) {
+          const rot = rodriguesRotateOrientation(v.forward, v.up, v.angularVelocity);
+          v.forward = rot.forward;
+          v.up = rot.up;
         }
-        hadGroundContact = true;
-      } else if (phys && phys.massPoints && phys.massPoints.length > 0) {
-        const lx = -v.forward.y;
-        const ly = v.forward.x;
-        const lLen = Math.hypot(lx, ly) || 1;
-        for (const mp of phys.massPoints) {
-          const wx = v.position.x + v.forward.x * mp.position.x + (lx / lLen) * mp.position.y;
-          const wy = v.position.y + v.forward.y * mp.position.x + (ly / lLen) * mp.position.y;
-          const wz = v.position.z + mp.position.z;
-          const mpFloor = this.floorSampler
-            ? this.floorSampler.sampleFloor(wx, wy, wz + 0.5, 1.0)
-            : activeFloorSample;
-          const fz = mpFloor ? mpFloor.z : 0;
-          if (wz - mp.radius <= fz + 0.01) {
-            hadGroundContact = true;
-            break;
-          }
+        const postFloorRefZ = Math.max(floorZ, v.position.z - groundClearance);
+        const postFloorSample = this.floorSampler
+          ? this.floorSampler.sampleFloor(v.position.x, v.position.y, postFloorRefZ, MAX_VEHICLE_STEP_UP)
+          : floorSample;
+        const activeFloorSample = postFloorSample ?? floorSample;
+        const postFloorZ = activeFloorSample ? activeFloorSample.z : floorZ;
+        const postRestZ = Math.fround(postFloorZ + groundClearance);
+        const postMinZ =
+          def.type === VEHICLE_TYPE_GHOST ? Math.fround(postFloorZ + mpClearance) : postRestZ;
+        if (v.position.z <= postMinZ) {
+          v.position.z = postMinZ;
+          if (v.velocity.z < 0) v.velocity.z = 0;
+          hadGroundContact = true;
+        } else if (activeFloorSample && v.position.z <= postRestZ + 0.01) {
+          hadGroundContact = true;
         }
-      } else if (activeFloorSample && v.position.z <= postRestZ + 0.01) {
-        hadGroundContact = true;
+
+        const velSq =
+          v.velocity.x * v.velocity.x +
+          v.velocity.y * v.velocity.y +
+          v.velocity.z * v.velocity.z;
+        const angVelSq =
+          v.angularVelocity.x * v.angularVelocity.x +
+          v.angularVelocity.y * v.angularVelocity.y +
+          v.angularVelocity.z * v.angularVelocity.z;
+        if (
+          !flipping &&
+          !hasDriverControlWake &&
+          !hoverPowerChanging &&
+          hadGroundContact &&
+          velSq < VEHICLE_SLEEP_VEL_SQ &&
+          angVelSq < VEHICLE_SLEEP_ANG_VEL_SQ
+        ) {
+          v.atRest = true;
+          v.sleepTimer = VEHICLE_SLEEP_TICKS;
+          v.pendingSleepSync05 = true;
+        }
       }
+      } // end !v.atRest
 
       // Vehicle-environment collision damage (`FUN_00526e80`: dv > 0.02f)
       if (hadGroundContact) {

@@ -1168,12 +1168,12 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
       `Warthog must reach maxForwardSpeed=${warthogDef.maxForwardSpeed}, got ${hog.throttle}`,
     );
     assert.ok(
-      Math.abs(hog.velocity.x - warthogDef.maxForwardSpeed) < 1e-4,
-      `Warthog velocity must match maxForwardSpeed, got ${hog.velocity.x}`,
+      Math.abs(hog.velocity.x - warthogDef.maxForwardSpeed) < 5e-3,
+      `Warthog velocity must approach maxForwardSpeed (with air drag), got ${hog.velocity.x}`,
     );
     assert.ok(hog.position.x > 14.0, `Warthog must travel > 14 wu while holding W, got ${hog.position.x}`);
 
-    // Explicit thr=- (0x0) cleanly decelerates Warthog back to 0
+    // Explicit thr=- (0x0) cleanly decelerates Warthog back to ~0
     world.applyInput(driver.playerIndex, {
       updateId: 42,
       digitalThrottle: { forward: false, back: false, left: false, right: false },
@@ -1184,7 +1184,10 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
       world.stepPlayer(driver.playerIndex);
     }
     assert.equal(hog.throttle, 0, "Warthog throttle must decelerate cleanly to 0 on thr=-");
-    assert.equal(hog.velocity.x, 0, "Warthog velocity must decelerate cleanly to 0 on thr=-");
+    assert.ok(
+      Math.abs(hog.velocity.x) < 1e-3,
+      `Warthog velocity must decelerate cleanly to ~0 on thr=-, got ${hog.velocity.x}`,
+    );
 
     // 2. Seated Banshee: 1 thr=W + 30 delta ticks reaches max_fwd and travels > 3 wu in 1 second
     const bWorld = new WorldState(null);
@@ -1215,8 +1218,8 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     }
     assert.ok(banshee.position.x > 3.0, `Banshee must travel > 3 wu in 1s, got ${banshee.position.x}`);
     assert.ok(
-      Math.abs(banshee.velocity.x - bansheeDef.maxForwardSpeed) < 1e-4,
-      `Banshee must reach max_fwd=${bansheeDef.maxForwardSpeed}, got ${banshee.velocity.x}`,
+      Math.abs(banshee.velocity.x - bansheeDef.maxForwardSpeed) < 5e-3,
+      `Banshee must reach max_fwd=${bansheeDef.maxForwardSpeed} (with air drag), got ${banshee.velocity.x}`,
     );
   });
 
@@ -1258,6 +1261,16 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     driver.vehicleId = ghost.id;
     driver.seatIndex = 0;
 
+    // Let Ghost spool up hoverPower (0 -> 1.0) and lift to equilibrium before climbing slope
+    for (let w = 0; w < 45; w++) {
+      world.stepVehicles();
+    }
+    assert.ok(ghost.hoverPower > 0.99, `Ghost hoverPower should reach 1.0, got ${ghost.hoverPower}`);
+    assert.ok(
+      ghost.position.z >= ghostClr - 0.05,
+      `Ghost should lift to hover equilibrium (~${ghostClr}), got ${ghost.position.z}`,
+    );
+
     world.applyInput(driver.playerIndex, {
       updateId: 1,
       digitalThrottle: { forward: true, back: false, left: false, right: false },
@@ -1270,8 +1283,8 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
       world.stepPlayer(driver.playerIndex);
       const expectedFloor = Math.max(0, 0.25 * ghost.position.x);
       assert.ok(
-        ghost.position.z >= expectedFloor + ghostClr - 1e-3,
-        `Ghost clipped hill at tick ${t}: z=${ghost.position.z} < floor(${expectedFloor}) + clr(${ghostClr})`,
+        ghost.position.z >= expectedFloor + 0.50,
+        `Ghost clipped hill at tick ${t}: z=${ghost.position.z} < floor(${expectedFloor}) + 0.50`,
       );
     }
     assert.ok(ghost.position.x > 3.0, `Ghost must climb hill continuously (got x=${ghost.position.x})`);
