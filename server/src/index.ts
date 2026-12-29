@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import dgram from "node:dgram";
+import { formatCliHelp, parseCliArgs } from "./cli.js";
 import { tryLoadMapFloorSampler } from "./game/bsp.js";
+import { createLogger, type LogTopic } from "./logger.js";
 import { resolveMapChecksum, xorMapChecksum } from "./game/checksum.js";
 import {
   REJECT_REASON_BAD_HASH,
@@ -122,80 +124,6 @@ const SLOT_FLAG_CONNECTED = 0x02; // Bit 1: pre-game 0x0e accepted
 const SLOT_FLAG_READY = 0x04; // Bit 2: map loaded / class 5 ready received
 const PEER_INACTIVITY_TIMEOUT_MS = 10_000;
 
-interface CliArgs {
-  port: number;
-  checksumOverride?: number;
-  password: string;
-  gamever: string;
-  verbose: boolean;
-  snapshotSteps: number;
-  debugSpawn: boolean;
-}
-
-function parseCliArgs(argv: string[]): CliArgs {
-  let port = 2302;
-  let checksumOverride: number | undefined;
-  let password = "";
-  let gamever = DEFAULT_SERVER_INFO.gamever;
-  let verbose = false;
-  let snapshotSteps = 7;
-  let debugSpawn = false;
-
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if ((arg === "--port" || arg === "-port") && i + 1 < argv.length) {
-      const parsed = Number.parseInt(argv[i + 1], 10);
-      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
-        port = parsed;
-      }
-      i++;
-    } else if (arg.startsWith("--port=")) {
-      const parsed = Number.parseInt(arg.slice("--port=".length), 10);
-      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
-        port = parsed;
-      }
-    } else if (arg === "--checksum" && i + 1 < argv.length) {
-      const parsed = Number.parseInt(argv[i + 1], 0);
-      if (Number.isFinite(parsed)) {
-        checksumOverride = parsed >>> 0;
-      }
-      i++;
-    } else if (arg.startsWith("--checksum=")) {
-      const parsed = Number.parseInt(arg.slice("--checksum=".length), 0);
-      if (Number.isFinite(parsed)) {
-        checksumOverride = parsed >>> 0;
-      }
-    } else if (arg === "--password" && i + 1 < argv.length) {
-      password = argv[i + 1];
-      i++;
-    } else if (arg.startsWith("--password=")) {
-      password = arg.slice("--password=".length);
-    } else if (arg === "--gamever" && i + 1 < argv.length) {
-      gamever = argv[i + 1];
-      i++;
-    } else if (arg.startsWith("--gamever=")) {
-      gamever = arg.slice("--gamever=".length);
-    } else if (arg === "--verbose" || arg === "-verbose") {
-      verbose = true;
-    } else if (arg === "--debug-spawn") {
-      debugSpawn = true;
-    } else if (arg === "--snapshot-steps" && i + 1 < argv.length) {
-      const parsed = Number.parseInt(argv[i + 1], 10);
-      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 7) {
-        snapshotSteps = parsed;
-      }
-      i++;
-    } else if (arg.startsWith("--snapshot-steps=")) {
-      const parsed = Number.parseInt(arg.slice("--snapshot-steps=".length), 10);
-      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 7) {
-        snapshotSteps = parsed;
-      }
-    }
-  }
-
-  return { port, checksumOverride, password, gamever, verbose, snapshotSteps, debugSpawn };
-}
-
 interface ClientSlot {
   index: number;
   peerId: string;
@@ -207,6 +135,11 @@ interface ClientSlot {
 }
 
 const cli = parseCliArgs(process.argv.slice(2));
+if (cli.help) {
+  console.log(formatCliHelp());
+  process.exit(0);
+}
+
 const serverInfo = {
   ...DEFAULT_SERVER_INFO,
   gamever: cli.gamever,
@@ -214,18 +147,26 @@ const serverInfo = {
   password: cli.password.length > 0 ? 1 : 0,
 };
 
-function logVerbose(
+let simTickCount = 0;
+const logger = createLogger({
+  level: cli.logLevel,
+  topics: cli.logTopics,
+  getTick: () => simTickCount,
+});
+
+function logPacket(
+  topic: LogTopic,
   direction: "<-" | "->",
   peerId: string,
   len: number,
   category: "QR1" | "QR2" | "GT2" | "CH0" | "CH1" | "CH2" | "UNKNOWN",
   detail?: string,
 ): void {
-  if (!cli.verbose) {
+  if (!logger.isEnabled("debug", topic)) {
     return;
   }
   const suffix = detail ? ` ${detail}` : "";
-  console.log(`[${direction}] ${peerId} len=${len} ${category}${suffix}`);
+  logger.debug(topic, `[${direction}] ${peerId} len=${len} ${category}${suffix}`);
 }
 const mapChecksum = resolveMapChecksum(serverInfo.mapname, cli.checksumOverride);
 
@@ -235,17 +176,20 @@ let serverState = 0; // 0 = loading, 1 = active
 let protocolParamsCounter = 0;
 let actionUpdate26Seq = 0;
 const actionTickCounts = new Map<number, number>();
-let simTickCount = 0;
 const slots: (ClientSlot | null)[] = Array.from({ length: MAX_SLOTS }, () => null);
 const peers = new Map<string, Gt2PeerSession>();
 const pendingChallenges = new Map<string, Buffer>();
 const floorSampler = tryLoadMapFloorSampler(serverInfo.mapname);
 if (floorSampler) {
-  console.log(
+  logger.info(
+    "lifecycle",
     `[BSP] Loaded ${serverInfo.mapname} (${floorSampler.triangleCount} floor tris, ${floorSampler.spawnPoints.length} spawns, ${floorSampler.teleporterPairs.length} teleporters, physics=${floorSampler.physicsConfig ? "map" : "default"})`,
   );
 } else {
-  console.log(`[BSP] No floor sampler found for ${serverInfo.mapname}; using flat spawn floorZ`);
+  logger.info(
+    "lifecycle",
+    `[BSP] No floor sampler found for ${serverInfo.mapname}; using flat spawn floorZ`,
+  );
 }
 const world = new WorldState(floorSampler, { debugSpawn: cli.debugSpawn });
 
@@ -299,7 +243,7 @@ function buildRosterArray(): (RosterPlayer | null)[] {
 
 function rejectClient(peer: Gt2PeerSession, reasonCode: number): void {
   const label = REJECT_REASON_LABELS[reasonCode] ?? "UNKNOWN";
-  console.log(`[REJECT] ${peer.id} reason=0x${reasonCode.toString(16).padStart(2, "0")} (${label})`);
+  logger.warn("lifecycle", `[REJECT] ${peer.id} reason=0x${reasonCode.toString(16).padStart(2, "0")} (${label})`);
   peer.sendReliablePayload(encodeMachineRejected06(reasonCode));
   peer.scheduleClose(1000);
 }
@@ -320,12 +264,13 @@ function logUnreliableTx(
   payload: Buffer,
   objectIndex?: number,
 ): void {
-  if (!cli.verbose) {
+  if (!logger.isEnabled("debug", "wire")) {
     return;
   }
   const msgHex = `0x${msgId.toString(16).padStart(2, "0")}`;
   const objPart = objectIndex !== undefined ? ` obj=${objectIndex}` : "";
-  console.log(
+  logger.debug(
+    "wire",
     `[tx] ${peerId} ${msgHex}${objPart} len=${payload.length} wireLen=${payload.length + 4} hex=${payload.toString("hex")}`,
   );
 }
@@ -406,11 +351,10 @@ function flushWorldEvents(): void {
           position: ev.position,
           velocity: ev.velocity,
         });
-        if (cli.verbose) {
-          console.log(
-            `[tx] 0x1e projectileCreate obj=${projObjIndex} def=0x${(ev.definitionIndex >>> 0).toString(16)} p=${ev.playerIndex + 1} len=${pkt1e.length}`,
-          );
-        }
+        logger.debug(
+          "combat",
+          `[tx] 0x1e projectileCreate obj=${projObjIndex} def=0x${(ev.definitionIndex >>> 0).toString(16)} p=${ev.playerIndex + 1} len=${pkt1e.length}`,
+        );
         broadcastReliable(pkt1e);
       }
       continue;
@@ -448,11 +392,10 @@ function flushWorldEvents(): void {
           objectIndex: projObjIndex,
           position: ev.position,
         });
-        if (cli.verbose) {
-          console.log(
-            `[tx] 0x30 projectileDetonate type=${ev.grenadeType} obj=${projObjIndex} pos=(${ev.position.x.toFixed(2)},${ev.position.y.toFixed(2)},${ev.position.z.toFixed(2)}) len=${pkt30.length}`,
-          );
-        }
+        logger.debug(
+          "combat",
+          `[tx] 0x30 projectileDetonate type=${ev.grenadeType} obj=${projObjIndex} pos=(${ev.position.x.toFixed(2)},${ev.position.y.toFixed(2)},${ev.position.z.toFixed(2)}) len=${pkt30.length}`,
+        );
         broadcastReliable(pkt30);
       }
       continue;
@@ -468,11 +411,10 @@ function flushWorldEvents(): void {
           facing,
           position: ev.position,
         });
-        if (cli.verbose) {
-          console.log(
-            `[tx] 0x1f itemCreate obj=${ev.itemObjectId} def=0x${(ev.definitionIndex >>> 0).toString(16)} len=${pkt1f.length}`,
-          );
-        }
+        logger.debug(
+          "combat",
+          `[tx] 0x1f itemCreate obj=${ev.itemObjectId} def=0x${(ev.definitionIndex >>> 0).toString(16)} len=${pkt1f.length}`,
+        );
         broadcastReliable(pkt1f);
       } else {
         broadcastReliable(
@@ -566,10 +508,12 @@ function flushWorldEvents(): void {
         roundsReserve: ev.roundsReserve,
         roundsLoaded: ev.roundsLoaded,
       });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x2b weaponReloadStart obj=${ev.weaponObjectId} mag=${ev.magazineIndex} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt2b.length} hex=${pkt2b.toString("hex")}`,
-        );
+      logger.debug(
+        "combat",
+        `[tx] 0x2b weaponReloadStart obj=${ev.weaponObjectId} mag=${ev.magazineIndex} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt2b.length}`,
+      );
+      if (logger.isEnabled("debug", "wire")) {
+        logger.debug("wire", `[tx] 0x2b obj=${ev.weaponObjectId} len=${pkt2b.length} hex=${pkt2b.toString("hex")}`);
       }
       broadcastReliable(pkt2b);
       continue;
@@ -582,11 +526,10 @@ function flushWorldEvents(): void {
         roundsUnloaded: ev.roundsReserve,
         roundsLoaded: ev.roundsLoaded,
       });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x2d weaponReloadComplete obj=${ev.weaponObjectId} mag=${ev.magazineIndex ?? 0} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt2d.length}`,
-        );
-      }
+      logger.debug(
+        "combat",
+        `[tx] 0x2d weaponReloadComplete obj=${ev.weaponObjectId} mag=${ev.magazineIndex ?? 0} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt2d.length}`,
+      );
       broadcastReliable(pkt2d);
 
       const p = world.getPlayer(ev.playerIndex);
@@ -607,11 +550,10 @@ function flushWorldEvents(): void {
         field3: 0,
         field4: ageQuantized,
       });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x03 weaponUpdate (reload) obj=${ev.weaponObjectId} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} age=${ageQuantized} len=${pkt03.length}`,
-        );
-      }
+      logger.debug(
+        "combat",
+        `[tx] 0x03 weaponUpdate (reload) obj=${ev.weaponObjectId} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} age=${ageQuantized} len=${pkt03.length}`,
+      );
       broadcastReliable(pkt03);
       continue;
     }
@@ -622,11 +564,10 @@ function flushWorldEvents(): void {
         roundsUnloaded: ev.roundsReserve,
         roundsLoaded: ev.roundsLoaded,
       });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x2e weaponReloadInterrupt obj=${ev.weaponObjectId} mag=${ev.magazineIndex} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt2e.length}`,
-        );
-      }
+      logger.debug(
+        "combat",
+        `[tx] 0x2e weaponReloadInterrupt obj=${ev.weaponObjectId} mag=${ev.magazineIndex} loaded=${ev.roundsLoaded} reserve=${ev.roundsReserve} len=${pkt2e.length}`,
+      );
       broadcastReliable(pkt2e);
       continue;
     }
@@ -636,11 +577,10 @@ function flushWorldEvents(): void {
         magazineIndex: ev.magazineIndex,
         roundsAdded: ev.roundsAdded,
       });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x2c weaponReloadScavenge obj=${ev.weaponObjectId} mag=${ev.magazineIndex} added=${ev.roundsAdded} len=${pkt2c.length}`,
-        );
-      }
+      logger.debug(
+        "combat",
+        `[tx] 0x2c weaponReloadScavenge obj=${ev.weaponObjectId} mag=${ev.magazineIndex} added=${ev.roundsAdded} len=${pkt2c.length}`,
+      );
       broadcastReliable(pkt2c);
       continue;
     }
@@ -661,11 +601,10 @@ function flushWorldEvents(): void {
           magazineIndex: ev.magazineIndex,
           roundsAdded: ev.roundsAdded,
         });
-        if (cli.verbose) {
-          console.log(
-            `[tx] 0x2c weaponReloadScavenge (walkover) obj=${ev.weaponObjectId} mag=${ev.magazineIndex} added=${ev.roundsAdded} len=${pkt2c.length}`,
-          );
-        }
+        logger.debug(
+          "combat",
+          `[tx] 0x2c weaponReloadScavenge (walkover) obj=${ev.weaponObjectId} mag=${ev.magazineIndex} added=${ev.roundsAdded} len=${pkt2c.length}`,
+        );
         broadcastReliable(pkt2c);
       } else {
         const pkt03 = encodeCarriedWeaponUpdate03({
@@ -677,11 +616,10 @@ function flushWorldEvents(): void {
           field3: 0,
           field4: 0,
         });
-        if (cli.verbose) {
-          console.log(
-            `[tx] 0x03 weaponUpdate (scavenge) obj=${ev.weaponObjectId} reserve=${ev.roundsReserve} added=${ev.roundsAdded} len=${pkt03.length}`,
-          );
-        }
+        logger.debug(
+          "combat",
+          `[tx] 0x03 weaponUpdate (scavenge) obj=${ev.weaponObjectId} reserve=${ev.roundsReserve} added=${ev.roundsAdded} len=${pkt03.length}`,
+        );
         broadcastReliable(pkt03);
       }
       continue;
@@ -803,11 +741,10 @@ function flushWorldEvents(): void {
               shieldQuantized: shieldQ,
               shieldStunned: picker.shieldRechargeDelay > 0,
             });
-            if (cli.verbose) {
-              console.log(
-                `[tx] 0x04 unitUpdate (pickup) obj=${picker.objectIndex & 0x1ff} frag=${picker.grenadeCounts.frag} plasma=${picker.grenadeCounts.plasma} len=${pkt04.length}`,
-              );
-            }
+            logger.debug(
+              "combat",
+              `[tx] 0x04 unitUpdate (pickup) obj=${picker.objectIndex & 0x1ff} frag=${picker.grenadeCounts.frag} plasma=${picker.grenadeCounts.plasma} len=${pkt04.length}`,
+            );
             broadcastReliable(pkt04);
           }
         }
@@ -822,11 +759,10 @@ function flushWorldEvents(): void {
           targetObjectIndex: ev.itemObjectId,
           secondaryObjectIndex: NETWORK_OBJECT_INDEX_NONE,
         });
-        if (cli.verbose) {
-          console.log(
-            `[tx] 0x0a actionEvent type=pickup p=${netPlayerIndex} target=${ev.itemObjectId} len=${pkt0a.length}`,
-          );
-        }
+        logger.debug(
+          "combat",
+          `[tx] 0x0a actionEvent type=pickup p=${netPlayerIndex} target=${ev.itemObjectId} len=${pkt0a.length}`,
+        );
         broadcastReliable(pkt0a);
       }
     } else if (ev.type === "speed_multiplier_changed") {
@@ -917,11 +853,10 @@ function flushWorldEvents(): void {
           targetObjectIndex: ev.weaponObjectId,
           secondaryObjectIndex: ev.replacedWeaponObjectId,
         });
-        if (cli.verbose) {
-          console.log(
-            `[tx] 0x0a actionEvent type=swap p=${netPlayerIndex} target=${ev.weaponObjectId} secondary=${ev.replacedWeaponObjectId} len=${pkt0a.length}`,
-          );
-        }
+        logger.debug(
+          "combat",
+          `[tx] 0x0a actionEvent type=swap p=${netPlayerIndex} target=${ev.weaponObjectId} secondary=${ev.replacedWeaponObjectId} len=${pkt0a.length}`,
+        );
         broadcastReliable(pkt0a);
       }
     } else if (ev.type === "melee_attack") {
@@ -931,11 +866,10 @@ function flushWorldEvents(): void {
         targetObjectIndex: ev.objectIndex,
         seatOrParam: ev.isBackSmack ? 1 : 0,
       });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x0a actionEvent type=melee p=${netPlayerIndex} target=${ev.objectIndex} len=${pkt0a.length}`,
-        );
-      }
+      logger.debug(
+        "combat",
+        `[tx] 0x0a actionEvent type=melee p=${netPlayerIndex} target=${ev.objectIndex} len=${pkt0a.length}`,
+      );
       broadcastReliable(pkt0a);
     } else if (ev.type === "grenade_thrown") {
       // Thrown grenades are `proj` datums: haloce.exe / haloceded.exe sync them
@@ -965,11 +899,10 @@ function flushWorldEvents(): void {
           position: ev.position,
           velocity: ev.velocity,
         });
-        if (cli.verbose) {
-          console.log(
-            `[tx] 0x1e projectileCreate type=${ev.grenadeType} obj=${projObjIndex} def=0x${(ev.definitionIndex >>> 0).toString(16)} p=${netPlayerIndex} len=${pkt1e.length}`,
-          );
-        }
+        logger.debug(
+          "combat",
+          `[tx] 0x1e projectileCreate type=${ev.grenadeType} obj=${projObjIndex} def=0x${(ev.definitionIndex >>> 0).toString(16)} p=${netPlayerIndex} len=${pkt1e.length}`,
+        );
         broadcastReliable(pkt1e);
       }
       // Sync updated grenade counts to the client HUD via 0x04 (`H_UNIT`).
@@ -984,20 +917,18 @@ function flushWorldEvents(): void {
           shieldQuantized: shieldQ,
           shieldStunned: thrower.shieldRechargeDelay > 0,
         });
-        if (cli.verbose) {
-          console.log(
-            `[tx] 0x04 unitUpdate obj=${thrower.objectIndex & 0x1ff} frag=${thrower.grenadeCounts.frag} plasma=${thrower.grenadeCounts.plasma} len=${pkt04.length}`,
-          );
-        }
+        logger.debug(
+          "combat",
+          `[tx] 0x04 unitUpdate obj=${thrower.objectIndex & 0x1ff} frag=${thrower.grenadeCounts.frag} plasma=${thrower.grenadeCounts.plasma} len=${pkt04.length}`,
+        );
         broadcastReliable(pkt04);
       }
     } else if (ev.type === "died") {
       const deadPlayer = world.getPlayer(ev.playerIndex);
-      if (cli.verbose) {
-        console.log(
-          `[death] p=${netPlayerIndex} obj=${ev.objectIndex} cause=${ev.cause} respawnTimer=${deadPlayer?.respawnTimer ?? "?"}`,
-        );
-      }
+      logger.debug(
+        "combat",
+        `[death] p=${netPlayerIndex} obj=${ev.objectIndex} cause=${ev.cause} respawnTimer=${deadPlayer?.respawnTimer ?? "?"}`,
+      );
       const isAttackerKill = ev.attackerId !== null && ev.attackerId !== ev.playerIndex;
       const attacker = isAttackerKill ? world.getPlayer(ev.attackerId as number) : undefined;
       const eventId = isAttackerKill
@@ -1066,10 +997,12 @@ function flushWorldEvents(): void {
         seatOrParam: ev.seatIndex,
         secondaryObjectIndex: NETWORK_OBJECT_INDEX_NONE,
       });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x0a vehicleEnter p=${netPlayerIndex} biped=${ev.playerObjectIndex} veh=${ev.vehicleObjectIndex} seat=${ev.seatIndex} len=${pkt0a.length} hex=${pkt0a.toString("hex")} (0x08/0x09 suppressed per haloceded.exe)`,
-        );
+      logger.debug(
+        "vehicle",
+        `[tx] 0x0a vehicleEnter p=${netPlayerIndex} biped=${ev.playerObjectIndex} veh=${ev.vehicleObjectIndex} seat=${ev.seatIndex} len=${pkt0a.length}`,
+      );
+      if (logger.isEnabled("debug", "wire")) {
+        logger.debug("wire", `[tx] 0x0a vehicleEnter len=${pkt0a.length} hex=${pkt0a.toString("hex")}`);
       }
       broadcastReliable(pkt0a);
     } else if (ev.type === "vehicle_exited") {
@@ -1081,10 +1014,12 @@ function flushWorldEvents(): void {
         objectIndex: ev.playerObjectIndex,
         isExiting: true,
       });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x09 vehicleExit p=${netPlayerIndex} biped=${ev.playerObjectIndex} veh=${ev.vehicleObjectIndex} seat=${ev.seatIndex} len=${pkt09.length} hex=${pkt09.toString("hex")} (0x08 suppressed per haloceded.exe)`,
-        );
+      logger.debug(
+        "vehicle",
+        `[tx] 0x09 vehicleExit p=${netPlayerIndex} biped=${ev.playerObjectIndex} veh=${ev.vehicleObjectIndex} seat=${ev.seatIndex} len=${pkt09.length}`,
+      );
+      if (logger.isEnabled("debug", "wire")) {
+        logger.debug("wire", `[tx] 0x09 vehicleExit len=${pkt09.length} hex=${pkt09.toString("hex")}`);
       }
       broadcastReliable(pkt09);
       if (exited) {
@@ -1102,19 +1037,20 @@ function flushWorldEvents(): void {
         targetObjectIndex: ev.vehicleObjectIndex,
         seatOrParam: ev.flipDir,
       });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x0a vehicleFlip p=${netPlayerIndex} veh=${ev.vehicleObjectIndex} dir=${ev.flipDir} len=${pkt0a.length} hex=${pkt0a.toString("hex")}`,
-        );
+      logger.debug(
+        "vehicle",
+        `[tx] 0x0a vehicleFlip p=${netPlayerIndex} veh=${ev.vehicleObjectIndex} dir=${ev.flipDir} len=${pkt0a.length}`,
+      );
+      if (logger.isEnabled("debug", "wire")) {
+        logger.debug("wire", `[tx] 0x0a vehicleFlip len=${pkt0a.length} hex=${pkt0a.toString("hex")}`);
       }
       broadcastReliable(pkt0a);
     } else if (ev.type === "respawned") {
       const respawned = world.getPlayer(ev.playerIndex);
-      if (cli.verbose) {
-        console.log(
-          `[respawn] p=${netPlayerIndex} oldObj=${ev.oldObjectIndex} newObj=${ev.newObjectIndex} pos=(${ev.spawnPoint.x.toFixed(3)},${ev.spawnPoint.y.toFixed(3)},${ev.spawnPoint.z.toFixed(3)})`,
-        );
-      }
+      logger.debug(
+        "combat",
+        `[respawn] p=${netPlayerIndex} oldObj=${ev.oldObjectIndex} newObj=${ev.newObjectIndex} pos=(${ev.spawnPoint.x.toFixed(3)},${ev.spawnPoint.y.toFixed(3)},${ev.spawnPoint.z.toFixed(3)})`,
+      );
       // Never send 0x00 Object Delete for ev.oldObjectIndex: 0x0c already unregistered
       // the dead biped's network index and transferred corpse ownership to haloce.exe (§5.5).
       // Create starting weapons (0x20) BEFORE biped (0x1d) and bind (0x08),
@@ -1144,10 +1080,12 @@ function flushWorldEvents(): void {
         weaponObjectIndices: weaponBind?.weaponObjectIndices,
         activeWeaponIndex: weaponBind?.activeWeaponIndex,
       });
-      if (cli.verbose) {
-        console.log(
-          `[tx] 0x08 playerUnitBind (respawn) p=${netPlayerIndex} biped=${ev.newObjectIndex} len=${pkt08.length} hex=${pkt08.toString("hex")}`,
-        );
+      logger.debug(
+        "combat",
+        `[tx] 0x08 playerUnitBind (respawn) p=${netPlayerIndex} biped=${ev.newObjectIndex} len=${pkt08.length}`,
+      );
+      if (logger.isEnabled("debug", "wire")) {
+        logger.debug("wire", `[tx] 0x08 playerUnitBind len=${pkt08.length} hex=${pkt08.toString("hex")}`);
       }
       broadcastReliable(pkt08);
       if (respawned) {
@@ -1176,17 +1114,18 @@ function sendSnapshotPacket(
   payload: Buffer,
 ): void {
   const hex = `0x${msgId.toString(16).padStart(2, "0")}`;
-  console.log(`[SNAP ->] ${hex} len=${payload.length}`);
+  logger.debug("lifecycle", `[SNAP ->] ${hex} len=${payload.length}`);
   send(payload);
 }
 
 function handleBitstreamGamePayload(peer: Gt2PeerSession, payload: Buffer): void {
   const hdr = parseBitstreamHeader(payload);
   if (!hdr) {
-    logVerbose("<-", peer.id, payload.length, "CH1", "parse_error=invalid_bitstream_header");
+    logPacket("net", "<-", peer.id, payload.length, "CH1", "parse_error=invalid_bitstream_header");
     return;
   }
-  logVerbose(
+  logPacket(
+    "net",
     "<-",
     peer.id,
     payload.length,
@@ -1204,13 +1143,20 @@ function handleBitstreamGamePayload(peer: Gt2PeerSession, payload: Buffer): void
       return;
     }
     const input = decodeClientInput0dFromReader(hdr.headerFlag, hdr.reader);
-    if (cli.verbose) {
+    const inputEnabled = logger.isEnabled("debug", "input");
+    const vehicleEnabled = logger.isEnabled("debug", "vehicle");
+    const prePlayer = vehicleEnabled ? world.getPlayer(slot.index) : undefined;
+    if (inputEnabled || (vehicleEnabled && prePlayer && prePlayer.vehicleId !== null)) {
       const thr = input.digitalThrottle
         ? `${input.digitalThrottle.forward ? "W" : ""}${input.digitalThrottle.back ? "S" : ""}${input.digitalThrottle.left ? "A" : ""}${input.digitalThrottle.right ? "D" : ""}` || "-"
         : "n/a";
-      console.log(
-        `[0x0d <-] ${peer.id} slot=${slot.index} updateId=${input.updateId} flags=0x${(input.controlFlags ?? 0).toString(16)} yaw=${input.yaw?.toFixed(2) ?? "n/a"} pitch=${input.pitch?.toFixed(2) ?? "n/a"} thr=${thr}`,
-      );
+      const line = `[0x0d <-] ${peer.id} slot=${slot.index} updateId=${input.updateId} flags=0x${(input.controlFlags ?? 0).toString(16)} yaw=${input.yaw?.toFixed(2) ?? "n/a"} pitch=${input.pitch?.toFixed(2) ?? "n/a"} thr=${thr}`;
+      if (inputEnabled) {
+        logger.debug("input", line);
+      }
+      if (vehicleEnabled && prePlayer && prePlayer.vehicleId !== null) {
+        logger.debug("vehicle", `${line} seat=${prePlayer.seatIndex}`);
+      }
     }
     world.applyInput(slot.index, input);
     const playerState = world.getPlayer(slot.index);
@@ -1219,17 +1165,18 @@ function handleBitstreamGamePayload(peer: Gt2PeerSession, payload: Buffer): void
     if (self && !self.dead && cli.snapshotSteps >= 7) {
       const pos23 = world.consumeLocalPos23Update(slot.index);
       if (pos23) {
-        if (cli.verbose) {
+        if (logger.isEnabled("debug", "sync")) {
           const thr =
             `${self.digitalThrottle.forward ? "W" : ""}${self.digitalThrottle.back ? "S" : ""}${self.digitalThrottle.left ? "A" : ""}${self.digitalThrottle.right ? "D" : ""}` ||
             "-";
-          console.log(
+          logger.debug(
+            "sync",
             `[0x23 ->] ${peer.id} slot=${slot.index} localSeq=${pos23.localSeq} updateId=${pos23.updateId} pos=(${pos23.position.x.toFixed(3)},${pos23.position.y.toFixed(3)},${pos23.position.z.toFixed(3)}) thr=${thr}`,
           );
         }
-        peer.sendUnreliablePayload(
-          encodeLocalPlayerPos23(pos23.localSeq, pos23.updateId, pos23.position),
-        );
+        const pkt23 = encodeLocalPlayerPos23(pos23.localSeq, pos23.updateId, pos23.position);
+        logUnreliableTx(0x23, peer.id, pkt23, self.objectIndex);
+        peer.sendUnreliablePayload(pkt23);
       }
     }
     return;
@@ -1251,7 +1198,7 @@ function handleBitstreamGamePayload(peer: Gt2PeerSession, payload: Buffer): void
     const chat = decodeChat0fFromReader(hdr.reader);
     const senderName = slot.player?.name ?? `Player${slot.index + 1}`;
     const senderTeam = slot.player?.team ?? 0;
-    console.log(`[chat] ${senderName}: ${chat.message}`);
+    logger.info("lifecycle", `[chat] ${senderName}: ${chat.message}`);
     const out = encodeChat0f(chat.channel, slot.index, chat.message);
     if (chat.channel === 1) {
       broadcastReliable(out, (s) => (s.player?.team ?? 0) === senderTeam);
@@ -1264,10 +1211,11 @@ function handleBitstreamGamePayload(peer: Gt2PeerSession, payload: Buffer): void
 function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void {
   const frame = decodeChannel0Frame(payload);
   if (!frame) {
-    logVerbose("<-", peer.id, payload.length, "CH0", "parse_error=invalid_channel0_frame");
+    logPacket("net", "<-", peer.id, payload.length, "CH0", "parse_error=invalid_channel0_frame");
     return;
   }
-  logVerbose(
+  logPacket(
+    "net",
     "<-",
     peer.id,
     payload.length,
@@ -1282,16 +1230,15 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
     }
     const ping = parseClientPing01(frame.payload);
     if (!ping) {
-      logVerbose("<-", peer.id, payload.length, "CH0", "parse_error=invalid_client_ping_01");
+      logPacket("net", "<-", peer.id, payload.length, "CH0", "parse_error=invalid_client_ping_01");
       return;
     }
     const serverTime = Math.floor(performance.now()) >>> 0;
     const pong = encodeServerPong03(ping.clientTime, serverTime);
-    if (cli.verbose) {
-      console.log(
-        `[CH0 ->] ${peer.id} 0x03 pong clientTime=${ping.clientTime} serverTime=${serverTime} len=${pong.length}`,
-      );
-    }
+    logger.debug(
+      "net",
+      `[CH0 ->] ${peer.id} 0x03 pong clientTime=${ping.clientTime} serverTime=${serverTime} len=${pong.length}`,
+    );
     peer.sendUnreliablePayload(pong);
     return;
   }
@@ -1299,7 +1246,7 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
   if (frame.packetType === CH0_PKT_JOIN_REQUEST) {
     const req = parseJoinGameRequest0e(frame.payload);
     if (!req) {
-      logVerbose("<-", peer.id, payload.length, "CH0", "parse_error=invalid_join_request_0e");
+      logPacket("net", "<-", peer.id, payload.length, "CH0", "parse_error=invalid_join_request_0e");
       return;
     }
 
@@ -1354,7 +1301,8 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
     };
     updateNumPlayers();
 
-    console.log(
+    logger.info(
+      "lifecycle",
       `[JOIN] ${peer.id} slot=${slot.index} player=${slot.player.name} numplayers=${serverInfo.numplayers}/${serverInfo.maxplayers}`,
     );
 
@@ -1379,7 +1327,7 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
   if (frame.packetType === CH0_PKT_CLIENT_LOADED) {
     const loaded = parseClientLoaded1a(frame.payload);
     if (!loaded) {
-      logVerbose("<-", peer.id, payload.length, "CH0", "parse_error=invalid_client_loaded_1a");
+      logPacket("net", "<-", peer.id, payload.length, "CH0", "parse_error=invalid_client_loaded_1a");
       return;
     }
     const slot = findSlotByPeer(peer.id);
@@ -1390,7 +1338,8 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
     serverState = 1;
     const playerName = slot.player?.name ?? `Player${slot.index + 1}`;
     const playerTeam = slot.player?.team ?? 0;
-    console.log(
+    logger.info(
+      "lifecycle",
       `[ready] player=${playerName} slot=${slot.index} sending initial world snapshot (steps=${cli.snapshotSteps})`,
     );
 
@@ -1437,19 +1386,23 @@ function getOrCreatePeer(peerId: string, address: string, rport: number): Gt2Pee
   let peer = peers.get(peerId);
   if (!peer) {
     peer = new Gt2PeerSession(peerId, {
-      verbose: cli.verbose,
+      verbose: logger.isEnabled("debug", "wire"),
+      onLog(line) {
+        logger.debug("wire", line);
+      },
       send(data) {
-        logVerbose("->", peerId, data.length, "GT2");
+        logPacket("wire", "->", peerId, data.length, "GT2");
         socket.send(data, rport, address);
       },
       onStateChange(id, prev, next) {
-        console.log(`[GT2] ${id}: ${prev} -> ${next}`);
+        logger.info("lifecycle", `[GT2] ${id}: ${prev} -> ${next}`);
         if (next === "connected") {
           const challenge = generateJoinChallenge();
           pendingChallenges.set(id, challenge);
           const session = peers.get(id);
           if (session) {
-            console.log(
+            logger.info(
+              "lifecycle",
               `[CH0 ->] 0x04 challenge=${challenge.toString("ascii")} map=${serverInfo.mapname}`,
             );
             session.sendReliablePayload(
@@ -1494,14 +1447,14 @@ socket.on("message", (msg, rinfo) => {
 
   // 1. GameSpy CD-Key Auth (gcd): leading ';' (0x3B)
   if (msg[0] === 0x3b) {
-    logVerbose("<-", peerId, msg.length, "UNKNOWN", "gcd_auth");
+    logPacket("wire", "<-", peerId, msg.length, "UNKNOWN", "gcd_auth");
     return;
   }
 
   // 2. Legacy GameSpy QR1: leading '\' (0x5C)
   if (msg[0] === QR1_MAGIC) {
     const queryText = msg.toString("ascii").replace(/\0+$/, "");
-    logVerbose("<-", peerId, msg.length, "QR1", `query=${JSON.stringify(queryText)}`);
+    logPacket("net", "<-", peerId, msg.length, "QR1", `query=${JSON.stringify(queryText)}`);
     const connectedPlayers = slots
       .filter(
         (s): s is ClientSlot => s !== null && (s.flags & SLOT_FLAG_CONNECTED) !== 0,
@@ -1514,7 +1467,7 @@ socket.on("message", (msg, rinfo) => {
       }));
     const reply = handleQr1Packet(msg, serverInfo, connectedPlayers);
     if (reply) {
-      logVerbose("->", peerId, reply.length, "QR1", `reply=${JSON.stringify(reply.toString("ascii"))}`);
+      logPacket("net", "->", peerId, reply.length, "QR1", `reply=${JSON.stringify(reply.toString("ascii"))}`);
       socket.send(reply, rinfo.port, rinfo.address);
     }
     return;
@@ -1522,10 +1475,10 @@ socket.on("message", (msg, rinfo) => {
 
   // 3. GameSpy QR2: len >= 7 && 0xFE 0xFD
   if (msg.length >= 7 && msg[0] === QR2_MAGIC_0 && msg[1] === QR2_MAGIC_1) {
-    logVerbose("<-", peerId, msg.length, "QR2", `type=0x${msg[2].toString(16).padStart(2, "0")}`);
+    logPacket("net", "<-", peerId, msg.length, "QR2", `type=0x${msg[2].toString(16).padStart(2, "0")}`);
     const reply = handleQr2Packet(msg, serverInfo);
     if (reply) {
-      logVerbose("->", peerId, reply.length, "QR2", `type=0x${reply[0].toString(16).padStart(2, "0")}`);
+      logPacket("net", "->", peerId, reply.length, "QR2", `type=0x${reply[0].toString(16).padStart(2, "0")}`);
       socket.send(reply, rinfo.port, rinfo.address);
     }
     return;
@@ -1535,7 +1488,7 @@ socket.on("message", (msg, rinfo) => {
   if (msg.length >= 3 && msg[0] === GT2_MAGIC_0 && msg[1] === GT2_MAGIC_1) {
     // Escaped encrypted game payload: 0xFE 0xFE 0xFE 0xFE ...
     if (msg.length >= 4 && msg[2] === GT2_MAGIC_0 && msg[3] === GT2_MAGIC_1) {
-      logVerbose("<-", peerId, msg.length, "GT2", "escaped_encrypted");
+      logPacket("wire", "<-", peerId, msg.length, "GT2", "escaped_encrypted");
       const peer = peers.get(peerId);
       if (peer) {
         peer.handleEncryptedDatagram(msg.subarray(2));
@@ -1545,7 +1498,7 @@ socket.on("message", (msg, rinfo) => {
 
     // 0x68 ('h') unconnected/ignore
     if (msg[2] === GT2_CTRL_CLOSE && !peers.has(peerId)) {
-      logVerbose("<-", peerId, msg.length, "GT2", "unconnected_close");
+      logPacket("wire", "<-", peerId, msg.length, "GT2", "unconnected_close");
       return;
     }
 
@@ -1563,7 +1516,7 @@ socket.on("message", (msg, rinfo) => {
     if (peer) {
       peer.handleControlOrHandshake(msg);
     } else {
-      logVerbose("<-", peerId, msg.length, "GT2", `unknown_peer msg_type=0x${msg[2].toString(16).padStart(2, "0")}`);
+      logPacket("wire", "<-", peerId, msg.length, "GT2", `unknown_peer msg_type=0x${msg[2].toString(16).padStart(2, "0")}`);
     }
     return;
   }
@@ -1573,17 +1526,18 @@ socket.on("message", (msg, rinfo) => {
   if (peer) {
     peer.handleEncryptedDatagram(msg);
   } else {
-    logVerbose("<-", peerId, msg.length, "UNKNOWN");
+    logPacket("wire", "<-", peerId, msg.length, "UNKNOWN");
   }
 });
 
 socket.on("error", (err) => {
-  console.error(`[UDP] Socket error:`, err);
+  logger.error("lifecycle", `[UDP] Socket error: ${err instanceof Error ? err.message : String(err)}`);
 });
 
 socket.on("listening", () => {
   const addr = socket.address();
-  console.log(
+  logger.info(
+    "lifecycle",
     `[SERVER] Halo CE Phase 3 server listening on ${addr.address}:${addr.port} map=${serverInfo.mapname} checksum=0x${mapChecksum.toString(16).toUpperCase().padStart(8, "0")}`,
   );
 });
@@ -1627,6 +1581,12 @@ function runOneSimTick(): void {
         weaponIndex: self.weaponIndex,
         grenadeIndex: self.grenadeIndex,
       });
+      if (logger.isEnabled("debug", "sync")) {
+        logger.debug(
+          "sync",
+          `[0x26 ->] ${peer.id} slot=${self.playerIndex} seq=${actionUpdate26Seq} tick=${slotTick} obj=${self.objectIndex}`,
+        );
+      }
       logUnreliableTx(0x26, peer.id, pkt26, self.objectIndex);
       peer.sendUnreliablePayload(pkt26);
       actionTickCounts.set(slot.index, (slotTick + 1) & 0x1f);
@@ -1649,6 +1609,12 @@ function runOneSimTick(): void {
         grenadeIndex: other.grenadeIndex,
         position: other.position,
       });
+      if (logger.isEnabled("debug", "sync")) {
+        logger.debug(
+          "sync",
+          `[0x29 ->] ${peer.id} target=${other.playerIndex} obj=${other.objectIndex} pos=(${other.position.x.toFixed(3)},${other.position.y.toFixed(3)},${other.position.z.toFixed(3)})`,
+        );
+      }
       logUnreliableTx(0x29, peer.id, pkt29, other.objectIndex);
       peer.sendUnreliablePayload(pkt29);
     }
@@ -1676,11 +1642,22 @@ function runOneSimTick(): void {
             const upd24 = world.consumeLocalVehicle24Update(driver.playerIndex);
             if (upd24) {
               const pkt24 = encodeLocalPlayerVehicleUpdate24(upd24);
-              if (cli.verbose) {
-                console.log(
-                  `[tx] ${driverPeer.id} 0x24 obj=${veh.objectIndex} len=${pkt24.length} vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)}) hex=${pkt24.toString("hex")}`,
+              if (logger.isEnabled("debug", "vehicle")) {
+                const sampledFloorZ = floorSampler?.sampleFloorZ(
+                  upd24.position.x,
+                  upd24.position.y,
+                  upd24.position.z,
+                );
+                const floorZStr =
+                  sampledFloorZ !== null && sampledFloorZ !== undefined
+                    ? sampledFloorZ.toFixed(3)
+                    : "n/a";
+                logger.debug(
+                  "vehicle",
+                  `[0x24 ->] slot=${driver.playerIndex} seq=${upd24.localSeq} updateId=${upd24.updateId} vehObj=${upd24.objectIndex} pos=(${upd24.position.x.toFixed(3)},${upd24.position.y.toFixed(3)},${upd24.position.z.toFixed(3)}) floorZ=${floorZStr} vel=(${upd24.velocity.x.toFixed(3)},${upd24.velocity.y.toFixed(3)},${upd24.velocity.z.toFixed(3)}) angVelZ=${upd24.angularVelocity.z.toFixed(3)} fwd=(${upd24.forward.x.toFixed(3)},${upd24.forward.y.toFixed(3)},${upd24.forward.z.toFixed(3)}) thr=${veh.throttle.toFixed(2)} steer=${veh.steer.toFixed(2)}`,
                 );
               }
+              logUnreliableTx(0x24, driverPeer.id, pkt24, veh.objectIndex);
               driverPeer.sendUnreliablePayload(pkt24);
             }
           }
@@ -1725,6 +1702,12 @@ function runOneSimTick(): void {
           if (!observerPeer || !isPeerSnapshotSynced(observer, observerPeer)) {
             continue;
           }
+          if (logger.isEnabled("debug", "vehicle")) {
+            logger.debug(
+              "vehicle",
+              `[0x28/0x2a ->] ${observerPeer.id} driver=${driver.playerIndex} vehObj=${veh.objectIndex} pos=(${veh.position.x.toFixed(3)},${veh.position.y.toFixed(3)},${veh.position.z.toFixed(3)})`,
+            );
+          }
           logUnreliableTx(0x28, observerPeer.id, pkt28, veh.objectIndex);
           observerPeer.sendUnreliablePayload(pkt28);
           logUnreliableTx(0x2a, observerPeer.id, pkt2a, veh.objectIndex);
@@ -1759,11 +1742,13 @@ function runOneSimTick(): void {
         if (!observerPeer || !isPeerSnapshotSynced(observer, observerPeer)) {
           continue;
         }
-        if (cli.verbose) {
-          console.log(
-            `[tx] ${observerPeer.id} 0x05 obj=${veh.objectIndex} len=${pkt05.length} vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)}) hex=${pkt05.toString("hex")}`,
+        if (logger.isEnabled("debug", "vehicle")) {
+          logger.debug(
+            "vehicle",
+            `[0x05 ->] ${observerPeer.id} vehObj=${veh.objectIndex} pos=(${veh.position.x.toFixed(3)},${veh.position.y.toFixed(3)},${veh.position.z.toFixed(3)}) vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVelZ=${veh.angularVelocity.z.toFixed(3)}`,
           );
         }
+        logUnreliableTx(0x05, observerPeer.id, pkt05, veh.objectIndex);
         observerPeer.sendUnreliablePayload(pkt05);
       }
     }
@@ -1774,7 +1759,7 @@ const simTimer = setInterval(() => {
   const now = Date.now();
   for (const peer of [...peers.values()]) {
     if (peer.state !== "closed" && peer.isTimedOut(PEER_INACTIVITY_TIMEOUT_MS, now)) {
-      console.log(`[GT2] ${peer.id}: inactivity timeout (${PEER_INACTIVITY_TIMEOUT_MS}ms)`);
+      logger.info("lifecycle", `[GT2] ${peer.id}: inactivity timeout (${PEER_INACTIVITY_TIMEOUT_MS}ms)`);
       peer.timeoutClose();
     }
   }

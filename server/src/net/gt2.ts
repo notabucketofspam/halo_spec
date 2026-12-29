@@ -269,6 +269,9 @@ export class Gt2PeerSession {
     if (msgType === GT2_CTRL_ACK) {
       if (buf.length >= 5) {
         const expected = Buffer.from(buf).readInt16BE(3);
+        this.logVerbose(
+          `[<-] ${this.id} len=${buf.length} GT2 msg_type=${fmtHexByte(GT2_CTRL_ACK)} expected_serial=${expected}`,
+        );
         this.dropAckedUpTo(expected);
       }
       return;
@@ -289,6 +292,9 @@ export class Gt2PeerSession {
     if (msgType === GT2_CTRL_PING) {
       const pong = Buffer.from(buf);
       pong[2] = GT2_CTRL_PONG;
+      this.logVerbose(
+        `[<-] ${this.id} len=${buf.length} GT2 msg_type=${fmtHexByte(GT2_CTRL_PING)} -> ${fmtHexByte(GT2_CTRL_PONG)}`,
+      );
       this.callbacks.send(pong);
       return;
     }
