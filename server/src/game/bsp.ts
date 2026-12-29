@@ -780,17 +780,11 @@ export function computePhysicsMassPointClearance(phys?: PhysicsDef): number {
   if (!phys || !phys.massPoints || phys.massPoints.length === 0) {
     return 0;
   }
-  // Exclude antigrav-powered mass points (pmp.flags & 0x40) from flat-ground sphere
-  // contact clearance: on grounded flyers like Banshee, antigrav points do not bear
-  // static hull weight, leaving only the non-antigrav contact points (e.g. N_contact = 2
-  // wing tips at r - z = 0.07 -> d_eq = (1/2) * 0.15 = 0.075).
-  const pmps = phys.poweredMassPoints ?? [];
-  const nonAntigrav = phys.massPoints.filter((mp) => {
-    const pmpIdx = mp.poweredMassPointIndex;
-    if (pmpIdx < 0 || pmpIdx >= pmps.length) return true;
-    return (pmps[pmpIdx].flags & 0x40) === 0;
-  });
-  const pool = nonAntigrav.length > 0 ? nonAntigrav : phys.massPoints;
+  // All mass points with radius > 0 perform flat-ground sphere contact in haloce.exe
+  // (FUN_0050b3d0 / FUN_0050b5d0), including antigrav-tagged wing-tip points when a
+  // grounded flyer (e.g. Banshee) rests on its hull/wings (N = 4 bottom-contacting
+  // wing tips -> d_eq = (1/4) * 0.15 = 0.0375 -> 0.6404 wu).
+  const pool = phys.massPoints;
   let maxRMinusZ = -Infinity;
   for (const mp of pool) {
     const clearance = mp.radius - mp.position.z;
@@ -829,8 +823,7 @@ export function computePhysicsGroundClearance(phys?: PhysicsDef): number {
     Number.isFinite(phys.gravityScale) && phys.gravityScale >= 0 ? phys.gravityScale : 1.0;
   let maxHoverClearance = 0;
   if (phys.poweredMassPoints && phys.poweredMassPoints.length > 0) {
-    const hoverPairs: Array<{ mp: MassPointDef; pmp: PoweredMassPointDef; pmpIdx: number }> = [];
-    const pmpMemberCounts = new Map<number, number>();
+    const hoverPairs: Array<{ mp: MassPointDef; pmp: PoweredMassPointDef }> = [];
     if (phys.massPoints && phys.massPoints.length > 0) {
       for (const mp of phys.massPoints) {
         const pmpIdx = mp.poweredMassPointIndex;
@@ -838,14 +831,14 @@ export function computePhysicsGroundClearance(phys?: PhysicsDef): number {
         const pmp = phys.poweredMassPoints[pmpIdx];
         if ((pmp.flags & 0x40) === 0) continue;
         if (!Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) continue;
-        hoverPairs.push({ mp, pmp, pmpIdx });
-        pmpMemberCounts.set(pmpIdx, (pmpMemberCounts.get(pmpIdx) ?? 0) + 1);
+        hoverPairs.push({ mp, pmp });
       }
     }
     if (hoverPairs.length > 0) {
-      // Solve flat-ground antigrav equilibrium distributing each powered_mass_point's
-      // antigravStrength across its linked mass_points so N_hover counts powered mass
-      // points (e.g. Ghost: 2 PMPs * 1.5 = 3.0 total strength, not 3 MPs * 1.5 = 4.5).
+      // Solve flat-ground antigrav equilibrium across all active hover mass points
+      // (haloce.exe:0x0050b5d0 applies pmp.antigrav_strength * phys.mass per mass point,
+      // e.g. Ghost: 3 hover MPs * 1.5 = 4.5 total strength -> 0.6647 wu):
+      // sum_i(max(0, 1 - (Z - baseZ_i) / agH_i)^2 * agStr_i) = gravityScale
       let lo = Infinity;
       let hi = -Infinity;
       for (const { mp, pmp } of hoverPairs) {
@@ -857,11 +850,10 @@ export function computePhysicsGroundClearance(phys?: PhysicsDef): number {
       if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
         const evalForce = (z: number): number => {
           let total = 0;
-          for (const { mp, pmp, pmpIdx } of hoverPairs) {
-            const memberCount = pmpMemberCounts.get(pmpIdx) ?? 1;
+          for (const { mp, pmp } of hoverPairs) {
             const agStr =
               Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
-                ? pmp.antigravStrength / memberCount
+                ? pmp.antigravStrength
                 : 0;
             if (agStr <= 0) continue;
             const baseZ = mp.radius - mp.position.z + comZ;

@@ -1145,21 +1145,23 @@ function handleBitstreamGamePayload(peer: Gt2PeerSession, payload: Buffer): void
     const input = decodeClientInput0dFromReader(hdr.headerFlag, hdr.reader);
     const inputEnabled = logger.isEnabled("debug", "input");
     const vehicleEnabled = logger.isEnabled("debug", "vehicle");
-    const prePlayer = vehicleEnabled ? world.getPlayer(slot.index) : undefined;
-    if (inputEnabled || (vehicleEnabled && prePlayer && prePlayer.vehicleId !== null)) {
+    world.applyInput(slot.index, input);
+    const playerState = world.getPlayer(slot.index);
+    if (inputEnabled || (vehicleEnabled && playerState && playerState.vehicleId !== null)) {
       const thr = input.digitalThrottle
         ? `${input.digitalThrottle.forward ? "W" : ""}${input.digitalThrottle.back ? "S" : ""}${input.digitalThrottle.left ? "A" : ""}${input.digitalThrottle.right ? "D" : ""}` || "-"
         : "n/a";
-      const line = `[0x0d <-] ${peer.id} slot=${slot.index} updateId=${input.updateId} flags=0x${(input.controlFlags ?? 0).toString(16)} yaw=${input.yaw?.toFixed(2) ?? "n/a"} pitch=${input.pitch?.toFixed(2) ?? "n/a"} thr=${thr}`;
+      const effThr = playerState
+        ? `${playerState.digitalThrottle.forward ? "W" : ""}${playerState.digitalThrottle.back ? "S" : ""}${playerState.digitalThrottle.left ? "A" : ""}${playerState.digitalThrottle.right ? "D" : ""}` || "-"
+        : "n/a";
+      const line = `[0x0d <-] ${peer.id} slot=${slot.index} updateId=${input.updateId} flags=0x${(playerState?.controlFlags ?? input.controlFlags ?? 0).toString(16)} yaw=${input.yaw?.toFixed(2) ?? "n/a"} pitch=${input.pitch?.toFixed(2) ?? "n/a"} thr=${thr} effThr=${effThr}`;
       if (inputEnabled) {
         logger.debug("input", line);
       }
-      if (vehicleEnabled && prePlayer && prePlayer.vehicleId !== null) {
-        logger.debug("vehicle", `${line} seat=${prePlayer.seatIndex}`);
+      if (vehicleEnabled && playerState && playerState.vehicleId !== null) {
+        logger.debug("vehicle", `${line} seat=${playerState.seatIndex}`);
       }
     }
-    world.applyInput(slot.index, input);
-    const playerState = world.getPlayer(slot.index);
     const self = playerState && !playerState.dead ? world.stepPlayer(slot.index) : playerState;
     flushWorldEvents();
     if (self && !self.dead && cli.snapshotSteps >= 7) {

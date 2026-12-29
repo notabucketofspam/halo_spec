@@ -1515,7 +1515,14 @@ export class WorldState {
     if (input.controlFlags !== undefined) p.controlFlags = input.controlFlags;
     if (input.yaw !== undefined && Number.isFinite(input.yaw)) p.yaw = input.yaw;
     if (input.pitch !== undefined && Number.isFinite(input.pitch)) p.pitch = input.pitch;
-    if (input.digitalThrottle !== undefined) p.digitalThrottle = input.digitalThrottle;
+    if (input.digitalThrottle !== undefined) {
+      p.digitalThrottle = {
+        forward: Boolean(input.digitalThrottle.forward),
+        back: Boolean(input.digitalThrottle.back),
+        left: Boolean(input.digitalThrottle.left),
+        right: Boolean(input.digitalThrottle.right),
+      };
+    }
     p.weaponIndexUpdatedByInput = false;
     if (
       input.weaponIndex !== undefined &&
@@ -3945,6 +3952,8 @@ export class WorldState {
     if (p.bodyVitality < 0) {
       p.damageFlags |= 0x04 | 0x08;
       p.dead = true;
+      p.digitalThrottle = { forward: false, back: false, left: false, right: false };
+      p.controlFlags = 0;
       const isSuicide = attackerId === null || attackerId === p.playerIndex;
       const baseRespawn = this.gameVariant.respawnTime > 0 ? this.gameVariant.respawnTime : this.respawnDelayTicks;
       const growth = this.gameVariant.respawnTimeGrowth;
@@ -4221,6 +4230,8 @@ export class WorldState {
     p.vx = 0;
     p.vy = 0;
     p.vz = 0;
+    p.digitalThrottle = { forward: false, back: false, left: false, right: false };
+    p.controlFlags = 0;
     p.airborne = false;
     p.groundNx = 0;
     p.groundNy = 0;
@@ -4544,6 +4555,7 @@ export class WorldState {
       p.prevUpdateId = p.updateId;
       p.vehicleId = null;
       p.seatIndex = -1;
+      p.digitalThrottle = { forward: false, back: false, left: false, right: false };
       p.airborne = true;
       this.pendingEvents.push({
         type: "vehicle_exited",
@@ -4863,14 +4875,12 @@ export class WorldState {
       const groundClearance = computeVehicleGroundClearance(def);
       const mpClearance = computePhysicsMassPointClearance(phys);
       const restZ = Math.fround(floorZ + groundClearance);
-      const minHullZ = Math.fround(floorZ + mpClearance);
 
       if (def.type === VEHICLE_TYPE_GHOST) {
         // Antigravity hover spring-damper & alien_scout yaw/strafe (haloce.exe:0x00576bc0 / 0x0050b5d0)
         const comZ = Number.isFinite(phys?.centerOfMass?.z) ? phys!.centerOfMass!.z : 0;
         const hoverPoints: Array<{ baseZ: number; agH: number; agStr: number; agDamp: number }> = [];
         if (phys && phys.poweredMassPoints.length > 0) {
-          const pmpMemberCounts = new Map<number, number>();
           for (const mp of phys.massPoints) {
             const pmpIdx = mp.poweredMassPointIndex;
             if (pmpIdx < 0 || pmpIdx >= phys.poweredMassPoints.length) continue;
@@ -4878,19 +4888,9 @@ export class WorldState {
             if ((pmp.flags & 0x40) === 0 || !Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) {
               continue;
             }
-            pmpMemberCounts.set(pmpIdx, (pmpMemberCounts.get(pmpIdx) ?? 0) + 1);
-          }
-          for (const mp of phys.massPoints) {
-            const pmpIdx = mp.poweredMassPointIndex;
-            if (pmpIdx < 0 || pmpIdx >= phys.poweredMassPoints.length) continue;
-            const pmp = phys.poweredMassPoints[pmpIdx];
-            if ((pmp.flags & 0x40) === 0 || !Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) {
-              continue;
-            }
-            const memberCount = pmpMemberCounts.get(pmpIdx) ?? 1;
             const agStr =
               Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
-                ? pmp.antigravStrength / memberCount
+                ? pmp.antigravStrength
                 : 0;
             const agDamp = Number.isFinite(pmp.antigravDampFrac) ? pmp.antigravDampFrac : 0.02;
             hoverPoints.push({
@@ -5080,13 +5080,21 @@ export class WorldState {
       v.position.x = Math.fround(v.position.x + v.velocity.x);
       v.position.y = Math.fround(v.position.y + v.velocity.y);
       v.position.z = Math.fround(v.position.z + v.velocity.z);
-      if (floorSample && def.type === VEHICLE_TYPE_GHOST && v.position.z < minHullZ) {
-        v.position.z = minHullZ;
-        v.velocity.z = 0;
-        hadGroundContact = true;
-      } else if (floorSample && v.position.z < restZ && def.type !== VEHICLE_TYPE_GHOST) {
-        v.position.z = restZ;
-        v.velocity.z = 0;
+      // Re-sample floorZ at the post-integration (x, y) so vehicles moving over sloped
+      // terrain climb smoothly and never clamp below floorZ + groundClearance into hills.
+      const postFloorSample = this.floorSampler
+        ? this.floorSampler.sampleFloor(v.position.x, v.position.y, v.position.z + 1.0, 2.0)
+        : floorSample;
+      const activeFloorSample = postFloorSample ?? floorSample;
+      const postFloorZ = activeFloorSample ? activeFloorSample.z : floorZ;
+      const postRestZ = Math.fround(postFloorZ + groundClearance);
+      const postMinZ =
+        def.type === VEHICLE_TYPE_GHOST ? Math.max(Math.fround(postFloorZ + mpClearance), postRestZ) : postRestZ;
+      if (activeFloorSample && v.position.z < postMinZ) {
+        v.position.z = postMinZ;
+        if (v.velocity.z < 0) {
+          v.velocity.z = 0;
+        }
         hadGroundContact = true;
       } else if (phys && phys.massPoints && phys.massPoints.length > 0) {
         const lx = -v.forward.y;
@@ -5098,14 +5106,14 @@ export class WorldState {
           const wz = v.position.z + mp.position.z;
           const mpFloor = this.floorSampler
             ? this.floorSampler.sampleFloor(wx, wy, wz + 0.5, 1.0)
-            : floorSample;
+            : activeFloorSample;
           const fz = mpFloor ? mpFloor.z : 0;
           if (wz - mp.radius <= fz + 0.01) {
             hadGroundContact = true;
             break;
           }
         }
-      } else if (floorSample && v.position.z <= restZ + 0.01) {
+      } else if (activeFloorSample && v.position.z <= postRestZ + 0.01) {
         hadGroundContact = true;
       }
 

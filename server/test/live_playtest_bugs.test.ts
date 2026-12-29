@@ -1,5 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import {
   ACTION_EVENT_PICKUP,
   ACTION_EVENT_WEAPON_SWAP,
@@ -49,7 +51,9 @@ import {
   WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
   computePhysicsGroundClearance,
   computePhysicsMassPointClearance,
+  computeVehicleGroundClearance,
   isWeaponTriggerClientPredicted,
+  parseMapVehicles,
   type PhysicsDef,
   type VehicleDef,
 } from "../src/game/bsp.js";
@@ -516,7 +520,7 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
       physics: ghostPhys,
     };
     const ghostRestZ = computePhysicsGroundClearance(ghostPhys);
-    assert.ok(Math.abs(ghostRestZ - 0.5802) < 1e-3, `expected Ghost restZ ~0.5802, got ${ghostRestZ}`);
+    assert.ok(Math.abs(ghostRestZ - 0.6647) < 1e-3, `expected Ghost restZ ~0.6647, got ${ghostRestZ}`);
 
     const flatFloor = {
       bounds: { minX: -100, maxX: 100, minY: -100, maxY: 100, minZ: -10, maxZ: 100 },
@@ -1075,7 +1079,7 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     assert.equal(dec24.updateId, 20);
     assert.ok(Math.abs((dec24.velocity?.x ?? 0) - velAt20.x) < 1e-4);
 
-    // Banshee with antigrav poweredMassPoints settles at non-antigrav N_contact=2 height (0.5929 wu)
+    // Banshee settles at N_contact=4 bottom-contacting wing-tip height (0.6404 wu)
     const bansheePhys: PhysicsDef = {
       datum: 0x3,
       tagIndex: 3,
@@ -1100,8 +1104,176 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     };
     const bansheeRestZ = computePhysicsMassPointClearance(bansheePhys);
     assert.ok(
-      Math.abs(bansheeRestZ - 0.5929) < 1e-3,
-      `expected Banshee non-antigrav N_contact=2 restZ ~0.5929, got ${bansheeRestZ}`,
+      Math.abs(bansheeRestZ - 0.6404) < 1e-3,
+      `expected Banshee N_contact=4 restZ ~0.6404, got ${bansheeRestZ}`,
     );
+  });
+
+  it("Live-playtest Bug #1: seated 0x0d delta-omitted throttle (thr=n/a) continuously accelerates Warthog/Ghost/Banshee and explicit thr=- decelerates to 0", () => {
+    const mapPath = path.resolve(process.cwd(), "..", "maps", "bloodgulch.map");
+    if (!fs.existsSync(mapPath)) return;
+    const mapBuf = fs.readFileSync(mapPath);
+    const mv = parseMapVehicles(mapBuf);
+    const warthogDef = mv.palette.find((v) => v.name.includes("mp_warthog"))!;
+    const ghostDef = mv.palette.find((v) => v.name.includes("ghost_mp"))!;
+    const bansheeDef = mv.palette.find((v) => v.name.includes("banshee_mp"))!;
+    assert.ok(warthogDef && ghostDef && bansheeDef);
+
+    // 1. Seated Warthog: ONE 0x0d with thr=W followed by 30+ delta 0x0d with digitalThrottle=undefined
+    const world = new WorldState(null);
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    const hog = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: warthogDef.datum,
+      def: warthogDef,
+    });
+    hog.occupants[0] = driver.playerIndex;
+    driver.vehicleId = hog.id;
+    driver.seatIndex = 0;
+
+    // Tick 1: explicit thr=W
+    world.applyInput(driver.playerIndex, {
+      updateId: 1,
+      digitalThrottle: { forward: true, back: false, left: false, right: false },
+      yaw: 0,
+      pitch: 0,
+    });
+    world.stepPlayer(driver.playerIndex);
+
+    // Ticks 2..31 (30 delta ticks with digitalThrottle omitted / undefined)
+    for (let t = 2; t <= 31; t++) {
+      world.applyInput(driver.playerIndex, { updateId: t & 0x3f });
+      world.stepPlayer(driver.playerIndex);
+    }
+    assert.ok(
+      hog.throttle > 0.08,
+      `Warthog must keep accelerating across 30 delta ticks (got thr=${hog.throttle})`,
+    );
+    assert.ok(
+      hog.position.x > 1.3,
+      `Warthog must travel continuously over 31 ticks (got x=${hog.position.x})`,
+    );
+
+    // Continue holding W (omitted delta) to reach maxForwardSpeed (0.275 wu/tick)
+    for (let t = 32; t <= 105; t++) {
+      world.applyInput(driver.playerIndex, { updateId: t & 0x3f });
+      world.stepPlayer(driver.playerIndex);
+    }
+    assert.ok(
+      Math.abs(hog.throttle - warthogDef.maxForwardSpeed) < 1e-4,
+      `Warthog must reach maxForwardSpeed=${warthogDef.maxForwardSpeed}, got ${hog.throttle}`,
+    );
+    assert.ok(
+      Math.abs(hog.velocity.x - warthogDef.maxForwardSpeed) < 1e-4,
+      `Warthog velocity must match maxForwardSpeed, got ${hog.velocity.x}`,
+    );
+    assert.ok(hog.position.x > 14.0, `Warthog must travel > 14 wu while holding W, got ${hog.position.x}`);
+
+    // Explicit thr=- (0x0) cleanly decelerates Warthog back to 0
+    world.applyInput(driver.playerIndex, {
+      updateId: 42,
+      digitalThrottle: { forward: false, back: false, left: false, right: false },
+    });
+    world.stepPlayer(driver.playerIndex);
+    for (let t = 43; t <= 75; t++) {
+      world.applyInput(driver.playerIndex, { updateId: t & 0x3f });
+      world.stepPlayer(driver.playerIndex);
+    }
+    assert.equal(hog.throttle, 0, "Warthog throttle must decelerate cleanly to 0 on thr=-");
+    assert.equal(hog.velocity.x, 0, "Warthog velocity must decelerate cleanly to 0 on thr=-");
+
+    // 2. Seated Banshee: 1 thr=W + 30 delta ticks reaches max_fwd and travels > 3 wu in 1 second
+    const bWorld = new WorldState(null);
+    const pilot = bWorld.spawnPlayer(0, "Pilot", 0);
+    const banshee = bWorld.spawnVehicle({
+      index: 0,
+      typeIndex: 4,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 5 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: bansheeDef.datum,
+      def: bansheeDef,
+    });
+    banshee.occupants[0] = pilot.playerIndex;
+    pilot.vehicleId = banshee.id;
+    pilot.seatIndex = 0;
+
+    bWorld.applyInput(pilot.playerIndex, {
+      updateId: 1,
+      digitalThrottle: { forward: true, back: false, left: false, right: false },
+      yaw: 0,
+      pitch: 0,
+    });
+    bWorld.stepPlayer(pilot.playerIndex);
+    for (let t = 2; t <= 31; t++) {
+      bWorld.applyInput(pilot.playerIndex, { updateId: t & 0x3f });
+      bWorld.stepPlayer(pilot.playerIndex);
+    }
+    assert.ok(banshee.position.x > 3.0, `Banshee must travel > 3 wu in 1s, got ${banshee.position.x}`);
+    assert.ok(
+      Math.abs(banshee.velocity.x - bansheeDef.maxForwardSpeed) < 1e-4,
+      `Banshee must reach max_fwd=${bansheeDef.maxForwardSpeed}, got ${banshee.velocity.x}`,
+    );
+  });
+
+  it("Live-playtest Bug #5: Blood Gulch Ghost (~0.665 wu) and Banshee (~0.640 wu) sit above 0.581 sink floor and never clip below floorZ + groundClearance on slopes", () => {
+    const mapPath = path.resolve(process.cwd(), "..", "maps", "bloodgulch.map");
+    if (!fs.existsSync(mapPath)) return;
+    const mapBuf = fs.readFileSync(mapPath);
+    const mv = parseMapVehicles(mapBuf);
+    const ghostDef = mv.palette.find((v) => v.name.includes("ghost_mp"))!;
+    const bansheeDef = mv.palette.find((v) => v.name.includes("banshee_mp"))!;
+    assert.ok(ghostDef && bansheeDef);
+
+    const ghostClr = computeVehicleGroundClearance(ghostDef);
+    const bansheeClr = computeVehicleGroundClearance(bansheeDef);
+    assert.ok(ghostClr > 0.65 && ghostClr < 0.68, `Ghost clearance must be ~0.665 wu, got ${ghostClr}`);
+    assert.ok(bansheeClr > 0.63 && bansheeClr < 0.66, `Banshee clearance must be ~0.640 wu, got ${bansheeClr}`);
+
+    // Rising slope (grade = 0.25): floorZ(x) = max(0, 0.25 * x)
+    const slopeSampler = {
+      bounds: { minX: -100, maxX: 100, minY: -100, maxY: 100, minZ: -10, maxZ: 100 },
+      sampleFloor: (x: number) => ({ z: Math.max(0, 0.25 * x), nx: -0.2425, ny: 0, nz: 0.9701 }),
+      sampleFloorZ: (x: number) => Math.max(0, 0.25 * x),
+      raycastWorld: () => null,
+      sweepSphere: () => null,
+    } as any;
+
+    const world = new WorldState(slopeSampler);
+    const driver = world.spawnPlayer(0, "GhostDriver", 0);
+    const ghost = world.spawnVehicle({
+      index: 0,
+      typeIndex: 2,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: ghostDef.datum,
+      def: ghostDef,
+    });
+    ghost.occupants[0] = driver.playerIndex;
+    driver.vehicleId = ghost.id;
+    driver.seatIndex = 0;
+
+    world.applyInput(driver.playerIndex, {
+      updateId: 1,
+      digitalThrottle: { forward: true, back: false, left: false, right: false },
+      yaw: 0,
+      pitch: 0,
+    });
+    world.stepPlayer(driver.playerIndex);
+    for (let t = 2; t <= 45; t++) {
+      world.applyInput(driver.playerIndex, { updateId: t & 0x3f });
+      world.stepPlayer(driver.playerIndex);
+      const expectedFloor = Math.max(0, 0.25 * ghost.position.x);
+      assert.ok(
+        ghost.position.z >= expectedFloor + ghostClr - 1e-3,
+        `Ghost clipped hill at tick ${t}: z=${ghost.position.z} < floor(${expectedFloor}) + clr(${ghostClr})`,
+      );
+    }
+    assert.ok(ghost.position.x > 3.0, `Ghost must climb hill continuously (got x=${ghost.position.x})`);
   });
 });
