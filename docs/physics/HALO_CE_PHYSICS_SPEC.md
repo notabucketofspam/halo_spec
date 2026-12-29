@@ -300,6 +300,20 @@ Biped collision volume: radius `r = 0.2` (`bipd+0x42c`), height `h = 0.7 * (1 - 
   - Propagates `surfaceFlags` on hits (including `0x04` `climbable` and `0x01` `two_sided`).
 - **Standing Headroom Check (`hasStandingHeadroom`):**
   - Tests the standing pill (`[z + r, z + STANDING_HEIGHT - r]`) against all `nz < 0` triangles in `ceilingGrid` when crouched and crouch is released (`outputFlags & 4`).
+- **Biped-vs-Scenery & Biped-vs-Vehicle Collision (`[Verified: haloceded.exe:0x0050eff0, 0x00510ff0, 0x004f08f0, 0x004efd80, 0x004efb00, 0x004ee750, 0x004eeb40, 0x004f0df0, 0x004f10d0, 0x004b7b20, 0x004b8160; haloce.exe:0x00562490, 0x0050a8c0, 0x00509d50, 0x00509ad0, 0x00508720, 0x00508b10, 0x0050adc0, 0x0050b0a0, 0x004ceba0, 0x004cf1e0]`):**
+  - **Collision Mask (`FUN_00510ff0` → `FUN_004f08f0`):**
+    - Normal alive biped: **`0x0020c3a0`** (`0x20` `sbsp` + `0x80` cluster objects + `0x100` biped `type 0` + `0x200` vehicle `type 1` + `0x4000` scenery `type 6` + `0x8000` `device_machine` `type 7` + `0x200000` skip bipeds with `biped+0x4cc & 0x10`).
+    - If `bipd+0x2f4 & 0x20` (`local_648 & 0x100`): **`0x0000c2a0`** (clears `0x100` biped and `0x200000`; still collides with vehicles, scenery, and machines).
+    - If dead (`obj+0x106 & 4` → `local_648 & 0x80`): **`0x0000c0a0`** (`sbsp` + scenery + machines only; skips both bipeds and vehicles).
+    - If `biped+0x4cc & 8` (`local_648 & 0x40`): **`0x00000000`** (all collision disabled).
+    - **Bit `0x00400000` (`use_vehicle_physics`) is NEVER set by `biped_physics_update`.**
+  - **Scenery (`type 6`) & Vehicle (`type 1`) Both Use `coll` BSP:** In `FUN_004efb00` (`haloce.exe:0x00509ad0`), `case 1, 6, 7, 8` only branches to the `phys` mass-point sphere path (`FUN_004f0df0` → `FUN_004f10d0`, testing `phys+0x74/+0x78` mass points as spheres of radius `mp+0x68`) when `type == 1` **and** `(param_1 & 0x400000) != 0`. Because biped physics leaves `0x00400000` clear, **walking bipeds collide against both scenery AND vehicles using their `coll` tag BSP (`collision_model_geometry`)** via `FUN_004ee750` → `FUN_004eeb40` — not bounding spheres/cylinders and not `phys` mass points.
+  - **Node Transform & Scale Application (`FUN_004eeb40` → `FUN_004b7b20` + `FUN_004b8160`):** For each `coll` node (`coll+0x28c` count, `coll+0x290` array, stride `0x40`), the engine reads the object's runtime `real_matrix4x3` at `obj + *(int16*)(obj + 0x1f2) + node_idx * 0x34` (`+0x00` `float scale`, `+0x04..+0x27` orthonormal 3×3 `(forward, left, up)`, `+0x28..+0x30` translation), inverts it (`inv_scale = 1.0 / scale`, `inv_rot = rot^T`, `inv_pos = inv_rot * (-pos * inv_scale)`), transforms the query sphere center into node-local space and scales the query radius by `inv_scale`, then runs `FUN_004eb2c0` (BSP sphere query) and `FUN_004ed6d0` (3-pass vertex/edge/surface contact collection).
+  - **Exact Collidability Flags & Tolerances:**
+    - Broadphase sphere padding: **`+0.0625`** (`1/16` wu) added to query radius (`FUN_004efd80`).
+    - Object filter (`FUN_004efb00`): skips `obj == self`, `(obj+0x10 & 0x1) != 0` (hidden/no-collision), `(obj+0x10 & 0x01000000) != 0` (non-collidable), dead bipeds (`obj+0xb4 == 0 && (obj+0x106 & 4) != 0`), bounding-sphere miss (`dist² > (query_radius + 0.0625 + obj+0xac)²`), and type bitmask miss (`(param_1 & (1 << ((obj_type + 8) & 0x1f))) == 0`).
+    - `coll` & region gates (`FUN_004ee750` / `FUN_004eeb40`): requires `obje+0x7c != -1` (has `coll` tag), `node.region (+0x20) != -1`, `obj+0x180[region] != 0xff` (region not destroyed), `node.bsps_count (+0x34) > 0` (clamped to `min(perm, bsps_count - 1)`), and `bsp.bsp3d_nodes_count > 0`.
+    - Swept TOI contact normal tolerance (`FUN_004ee4f0`): rejects contacts with `dot(normal, disp) >= -0.0001`.
 
 ---
 
@@ -316,6 +330,7 @@ Consolidated from [11_vehicles_physics_and_sync.md](11_vehicles_physics_and_sync
   - **Anti-splatter cooldown:** Same vehicle (`biped+0x32c`) within **`90` ticks** (`3.0 s`) deals no damage.
   - **No-damage threshold:** If **both** `||v_veh|| <= 0.06666667f` (`2.0/30` wu/tick) **and** `||v_biped - v_veh||² <= 0.0011111111f` (`(1.0/30)²`), returns with no damage. Otherwise applies `globals\vehicle_collision` (`fd+0x68`, `1000.0f`).
   - **Attribution timer:** `obj+0x4d3` = `60` ticks (`2.0 s`, `FUN_0050eff0`).
+- **Vehicle exit animation & safe-exit wall check (`haloceded.exe:0x0051e400`, `0x005173b0`, `0x0051e5d0`, `0x0050cdf0`, `0x0050c520`; `haloce.exe:0x0056fb00`, `0x0056fb70`, `0x0056fd40`, `0x0055e290`, `0x0055d9c0`):** Voluntary exit sends `0x09` with `immediate_exit = 0` and keeps the biped attached (`obj+0x11c`, `obj+0x2f0`) through the `0x1b` exit animation; detachment and the 2-pass 27-point safe-exit wall check (`0x00557fa8` / `0x005fcc68`, Pass 1 around exit marker at `2*r = 0.4` wu, Pass 2 around vehicle bounding center at `vehicle+0xac`, each with 17-direction nudge `0x005ad4f0` and bidirectional LOS raycasts) execute on `case 0x1b` completion. See [11_vehicles_physics_and_sync.md](11_vehicles_physics_and_sync.md) §2 for full step-by-step details.
 
 ---
 
