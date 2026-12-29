@@ -28,6 +28,7 @@ import {
   SURFACE_FLAG_CLIMBABLE,
   computePhysicsMassPointClearance,
   computeVehicleGroundClearance,
+  computeVehicleLocalBounds,
   isWeaponTriggerClientPredicted,
   type BipedPhysicsConfig,
   type DamageEffectDef,
@@ -109,6 +110,7 @@ export const GRENADE_SELF_COLLISION_GRACE_TICKS = 6; // ~200 ms grace period ign
 export const PLASMA_GRENADE_ARM_SPEED = Math.fround(0.08); // low-speed ground contact fuse arm threshold (wu/tick)
 export const PLASMA_GRENADE_MAX_UNARMED_TICKS = 90; // 3.0s guaranteed fallback fuse arm/settle cap (prevents slope duds)
 export const GRENADE_FLIGHT_SYNC_INTERVAL_TICKS = 5; // 6 Hz lightweight 0x01 trajectory sync in flight
+export const GRENADE_THROW_COOLDOWN_TICKS = 28; // ~0.93s matching Halo CE 0x21 throw animation recovery
 export const HEADSHOT_OFFSET_FROM_TOP = Math.fround(0.22);
 export const MAX_PROJECTILE_AGE_TICKS = 150;
 
@@ -885,6 +887,7 @@ export interface PlayerWorldState {
   weapons: WeaponRuntimeState[];
   grenadeCounts: { frag: number; plasma: number };
   meleeCooldown: number;
+  grenadeThrowCooldownTicks: number;
   prevControlFlags: number;
   vehicleId: number | null; // obj+0x11c
   seatIndex: number; // obj+0x2f0 (-1 when unseated)
@@ -1401,6 +1404,7 @@ export class WorldState {
           ? { frag: this.maxFragGrenades, plasma: this.maxPlasmaGrenades }
           : { frag: 2, plasma: 2 },
       meleeCooldown: 0,
+      grenadeThrowCooldownTicks: 0,
       prevControlFlags: 0,
       vehicleId: null,
       seatIndex: -1,
@@ -2110,7 +2114,7 @@ export class WorldState {
         shieldVitality: p.shieldVitality,
         damageFlags: p.damageFlags,
         shieldStunned: p.shieldRechargeDelay > 0,
-        applyShield: p.overshieldChargeTicks > 0 || p.shieldVitality > 1.0,
+        applyShield: p.overshieldChargeTicks > 0,
       });
     }
 
@@ -2434,6 +2438,7 @@ export class WorldState {
     const rising = (mask: number) => (cur & mask) !== 0 && (prev & mask) === 0;
 
     if (p.meleeCooldown > 0) p.meleeCooldown -= 1;
+    if (p.grenadeThrowCooldownTicks > 0) p.grenadeThrowCooldownTicks -= 1;
 
     // Tick active weapon cooldowns/reload and cool down inactive weapons
     for (let i = 0; i < p.weapons.length; i++) {
@@ -2578,7 +2583,7 @@ export class WorldState {
 
     // Grenade throw (rising edge on bit 13 / 0x2000 throw_grenade only;
     // bit 12 / 0x1000 secondary_trigger is weapon secondary trigger, NOT grenade throw).
-    if (rising(CONTROL_FLAG_GRENADE)) {
+    if (rising(CONTROL_FLAG_GRENADE) && p.grenadeThrowCooldownTicks <= 0) {
       this.throwGrenade(p);
     }
   }
@@ -2899,6 +2904,9 @@ export class WorldState {
         p.grenadeCounts.frag = Math.max(0, p.grenadeCounts.frag - 1);
       }
     }
+
+    // Start grenade throw recovery cooldown (~0.93s matching Halo CE 0x21 animation).
+    p.grenadeThrowCooldownTicks = GRENADE_THROW_COOLDOWN_TICKS;
 
     // Throwing a grenade interrupts any in-progress reload (§4.2).
     this.interruptWeaponReload(p, p.weapons[p.weaponIndex]);
@@ -4253,6 +4261,7 @@ export class WorldState {
       p.camoVisibility = 1.0;
     }
     p.meleeCooldown = 0;
+    p.grenadeThrowCooldownTicks = 0;
     p.prevControlFlags = 0;
     if (p.vehicleId !== null) {
       const veh = this.vehicles.get(p.vehicleId);
@@ -5147,19 +5156,36 @@ export class WorldState {
         }
       }
 
-      // Vehicle-vs-biped splatters (`FUN_004f24b0`) & 60-tick contact attribution
+      // Vehicle-vs-biped hull overlap, parked push-out, and splatters (`FUN_004f24b0`)
       const vehSpeed = Math.hypot(v.velocity.x, v.velocity.y, v.velocity.z);
-      const hitRadius = def.type === VEHICLE_TYPE_TANK ? 1.8 : 1.1;
+      const vehHorizSpeed = Math.hypot(v.velocity.x, v.velocity.y);
+      const hasOccupant = v.occupants.some((o) => o !== null);
+      const isParkedUnoccupied = !hasOccupant && vehHorizSpeed < 0.005;
       for (const victim of this.players.values()) {
         if (victim.dead || victim.vehicleId !== null) continue;
         if (victim.splatterCooldownTicks > 0) {
           victim.splatterCooldownTicks -= 1;
           if (victim.splatterCooldownTicks === 0) victim.splatterCooldownVehicleId = null;
         }
+        const overlap = this.computePlayerVehicleOverlap(victim, v);
+        if (!overlap) continue;
+
+        // Stationary / parked vehicle: resolve minimal horizontal push-out only so walking
+        // near a parked Ghost/Warthog never launches the player airborne or rubber-bands.
+        if (isParkedUnoccupied) {
+          victim.position.x = Math.fround(victim.position.x + overlap.sepNx * overlap.penetration);
+          victim.position.y = Math.fround(victim.position.y + overlap.sepNy * overlap.penetration);
+          const vn = victim.vx * overlap.sepNx + victim.vy * overlap.sepNy;
+          if (vn < 0) {
+            victim.vx = Math.fround(victim.vx - vn * overlap.sepNx);
+            victim.vy = Math.fround(victim.vy - vn * overlap.sepNy);
+          }
+          continue;
+        }
+
         const dx = victim.position.x - v.position.x;
         const dy = victim.position.y - v.position.y;
         const dz = victim.position.z - v.position.z;
-        if (Math.hypot(dx, dy) > hitRadius || Math.abs(dz) > 1.2) continue;
 
         victim.lastVehicleContactId = driverId ?? v.id;
         victim.lastVehicleContactTimer = VEHICLE_CONTACT_TIMER_TICKS;
@@ -5170,8 +5196,8 @@ export class WorldState {
         const relSpeedSq = rvx * rvx + rvy * rvy + rvz * rvz;
 
         const diffLen = Math.hypot(dx, dy, dz);
-        const ndx = diffLen > 1e-6 ? dx / diffLen : 1;
-        const ndy = diffLen > 1e-6 ? dy / diffLen : 0;
+        const ndx = diffLen > 1e-6 ? dx / diffLen : overlap.sepNx;
+        const ndy = diffLen > 1e-6 ? dy / diffLen : overlap.sepNy;
         const ndz = diffLen > 1e-6 ? dz / diffLen : 0;
         const closingSpeed =
           diffLen > 1e-6
@@ -5213,6 +5239,150 @@ export class WorldState {
           instantKill: true,
         });
       }
+  }
+
+  /**
+   * Tests whether a biped's collision pill genuinely intersects a vehicle's oriented hull.
+   * Uses the vehicle's `phys` mass-point spheres (relative to `centerOfMass`) when present
+   * so narrow/contoured vehicles like the Ghost do not shove players walking beside them;
+   * falls back to the compact oriented bounding box from `computeVehicleLocalBounds`.
+   */
+  private computePlayerVehicleOverlap(
+    p: PlayerWorldState,
+    v: VehicleWorldState,
+  ): { penetration: number; sepNx: number; sepNy: number } | null {
+    const bipedR = this.physics.bipedRadius;
+    const pillHeight = this.getPillHeight(p);
+    const bounds = computeVehicleLocalBounds(v.def);
+
+    // Orthonormal vehicle basis: forward (f), up (u), left (l = u × f)
+    const fLen = Math.hypot(v.forward.x, v.forward.y, v.forward.z) || 1;
+    const fx = v.forward.x / fLen;
+    const fy = v.forward.y / fLen;
+    const fz = v.forward.z / fLen;
+    const uLen = Math.hypot(v.up.x, v.up.y, v.up.z) || 1;
+    const ux = v.up.x / uLen;
+    const uy = v.up.y / uLen;
+    const uz = v.up.z / uLen;
+    let lx = uy * fz - uz * fy;
+    let ly = uz * fx - ux * fz;
+    let lz = ux * fy - uy * fx;
+    const lLen = Math.hypot(lx, ly, lz);
+    if (lLen > 1e-6) {
+      lx /= lLen;
+      ly /= lLen;
+      lz /= lLen;
+    } else {
+      lx = -fy;
+      ly = fx;
+      lz = 0;
+    }
+
+    const dx = p.position.x - v.position.x;
+    const dy = p.position.y - v.position.y;
+    const dz = p.position.z - v.position.z;
+
+    const localX = dx * fx + dy * fy + dz * fz;
+    const localY = dx * lx + dy * ly + dz * lz;
+    const localZ = dx * ux + dy * uy + dz * uz;
+
+    // Fast OBB + vertical span rejection
+    if (localZ + pillHeight < bounds.minZ || localZ > bounds.maxZ) {
+      return null;
+    }
+    if (
+      localX < bounds.minX - bipedR ||
+      localX > bounds.maxX + bipedR ||
+      localY < bounds.minY - bipedR ||
+      localY > bounds.maxY + bipedR
+    ) {
+      return null;
+    }
+
+    const mps = v.def.physics?.massPoints;
+    if (mps && mps.length > 0) {
+      const comX = Number.isFinite(v.def.physics?.centerOfMass?.x) ? v.def.physics!.centerOfMass!.x : 0;
+      const comY = Number.isFinite(v.def.physics?.centerOfMass?.y) ? v.def.physics!.centerOfMass!.y : 0;
+      const comZ = Number.isFinite(v.def.physics?.centerOfMass?.z) ? v.def.physics!.centerOfMass!.z : 0;
+      let bestPen = 0;
+      let bestLocalNx = 1;
+      let bestLocalNy = 0;
+      for (const mp of mps) {
+        const r = Number.isFinite(mp.radius) && mp.radius > 0 ? mp.radius : 0;
+        if (r <= 0) continue;
+        const mx = mp.position.x - comX;
+        const my = mp.position.y - comY;
+        const mz = mp.position.z - comZ;
+        // Closest Z on the player's vertical capsule segment [localZ, localZ + pillHeight]
+        const clampedZ = Math.max(localZ, Math.min(localZ + pillHeight, mz));
+        const dmx = localX - mx;
+        const dmy = localY - my;
+        const dmz = clampedZ - mz;
+        const sumR = r + bipedR;
+        const distSq = dmx * dmx + dmy * dmy + dmz * dmz;
+        if (distSq >= sumR * sumR) continue;
+        const dist2D = Math.hypot(dmx, dmy);
+        const horizSumR = Math.sqrt(Math.max(0, sumR * sumR - dmz * dmz));
+        const pen = horizSumR - dist2D;
+        if (pen > bestPen) {
+          bestPen = pen;
+          if (dist2D > 1e-6) {
+            bestLocalNx = dmx / dist2D;
+            bestLocalNy = dmy / dist2D;
+          } else {
+            bestLocalNx = localX >= 0 ? 1 : -1;
+            bestLocalNy = 0;
+          }
+        }
+      }
+      if (bestPen <= 1e-6) return null;
+      const wnx = bestLocalNx * fx + bestLocalNy * lx;
+      const wny = bestLocalNx * fy + bestLocalNy * ly;
+      const wLen = Math.hypot(wnx, wny) || 1;
+      return { penetration: bestPen, sepNx: wnx / wLen, sepNy: wny / wLen };
+    }
+
+    // Fallback: oriented 2D box vs biped horizontal circle
+    const clampedX = Math.max(bounds.minX, Math.min(bounds.maxX, localX));
+    const clampedY = Math.max(bounds.minY, Math.min(bounds.maxY, localY));
+    const ox = localX - clampedX;
+    const oy = localY - clampedY;
+    const dist2D = Math.hypot(ox, oy);
+    if (dist2D >= bipedR) return null;
+
+    let localNx: number;
+    let localNy: number;
+    let pen: number;
+    if (dist2D > 1e-6) {
+      pen = bipedR - dist2D;
+      localNx = ox / dist2D;
+      localNy = oy / dist2D;
+    } else {
+      // Center is inside the box; push out through nearest face
+      const dLeft = localY - bounds.minY;
+      const dRight = bounds.maxY - localY;
+      const dBack = localX - bounds.minX;
+      const dFront = bounds.maxX - localX;
+      const minD = Math.min(dLeft, dRight, dBack, dFront);
+      pen = minD + bipedR;
+      if (minD === dLeft) {
+        localNx = 0;
+        localNy = -1;
+      } else if (minD === dRight) {
+        localNx = 0;
+        localNy = 1;
+      } else if (minD === dBack) {
+        localNx = -1;
+        localNy = 0;
+      } else {
+        localNx = 1;
+        localNy = 0;
+      }
+    }
+    const wnx = localNx * fx + localNy * lx;
+    const wny = localNx * fy + localNy * ly;
+    const wLen = Math.hypot(wnx, wny) || 1;
+    return { penetration: pen, sepNx: wnx / wLen, sepNy: wny / wLen };
   }
 
   /**
@@ -5509,21 +5679,24 @@ export class WorldState {
       }
       p.vitalityDirty = true;
     } else if (p.shieldVitality > 1.0) {
+      // Silent per-tick overshield decay (haloce.exe:0x004f0e20 §5.4): haloce.exe predicts
+      // -1/1350 per tick locally, so do NOT emit "damaged", do NOT set vitalityDirty, and
+      // do NOT spam 0x04 with apply_shield=1 every tick/second.
       p.shieldVitality = Math.fround(Math.max(1.0, p.shieldVitality - OVERSHIELD_DECAY_PER_TICK));
       if (p.shieldVitality <= 1.0) {
         p.damageFlags &= ~0x1000;
+        p.lastSyncedShieldVitality = p.shieldVitality;
+        this.pendingEvents.push({
+          type: "vitality",
+          playerIndex: p.playerIndex,
+          objectIndex: p.objectIndex,
+          bodyVitality: p.bodyVitality,
+          shieldVitality: p.shieldVitality,
+          damageFlags: p.damageFlags,
+          shieldStunned: p.shieldRechargeDelay > 0,
+          applyShield: false,
+        });
       }
-      p.vitalityDirty = true;
-      this.pendingEvents.push({
-        type: "vitality",
-        playerIndex: p.playerIndex,
-        objectIndex: p.objectIndex,
-        bodyVitality: p.bodyVitality,
-        shieldVitality: p.shieldVitality,
-        damageFlags: p.damageFlags,
-        shieldStunned: p.shieldRechargeDelay > 0,
-        applyShield: false,
-      });
     }
 
     // Active Camo timer & 1/120 recovery/decay (FUN_00457a70, FUN_00514540, FUN_00519430)

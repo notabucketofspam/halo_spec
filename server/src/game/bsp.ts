@@ -924,6 +924,83 @@ export function computeVehicleGroundClearance(
   return computePhysicsGroundClearance(def.physics);
 }
 
+export interface VehicleLocalBounds {
+  minX: number; // along vehicle forward (relative to centerOfMass)
+  maxX: number;
+  minY: number; // along vehicle left (relative to centerOfMass)
+  maxY: number;
+  minZ: number; // along vehicle up (relative to centerOfMass)
+  maxZ: number;
+}
+
+/**
+ * Computes compact local-space vehicle collision bounds relative to `phys.centerOfMass`
+ * from the vehicle's `phys` mass points (falling back to compact per-type dimensions
+ * when mass points are absent, e.g. synthetic test definitions).
+ */
+export function computeVehicleLocalBounds(
+  def: Pick<VehicleDef, "physics" | "type" | "localBounds">,
+): VehicleLocalBounds {
+  if (def.localBounds) {
+    return def.localBounds;
+  }
+  const mps = def.physics?.massPoints;
+  if (mps && mps.length > 0) {
+    const comX = Number.isFinite(def.physics?.centerOfMass?.x) ? def.physics!.centerOfMass!.x : 0;
+    const comY = Number.isFinite(def.physics?.centerOfMass?.y) ? def.physics!.centerOfMass!.y : 0;
+    const comZ = Number.isFinite(def.physics?.centerOfMass?.z) ? def.physics!.centerOfMass!.z : 0;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const mp of mps) {
+      if (
+        !Number.isFinite(mp.position.x) ||
+        !Number.isFinite(mp.position.y) ||
+        !Number.isFinite(mp.position.z)
+      ) {
+        continue;
+      }
+      const r = Number.isFinite(mp.radius) && mp.radius > 0 ? mp.radius : 0;
+      const lx = mp.position.x - comX;
+      const ly = mp.position.y - comY;
+      const lz = mp.position.z - comZ;
+      if (lx - r < minX) minX = lx - r;
+      if (lx + r > maxX) maxX = lx + r;
+      if (ly - r < minY) minY = ly - r;
+      if (ly + r > maxY) maxY = ly + r;
+      if (lz - r < minZ) minZ = lz - r;
+      if (lz + r > maxZ) maxZ = lz + r;
+    }
+    if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+      return {
+        minX: Math.fround(minX),
+        maxX: Math.fround(maxX),
+        minY: Math.fround(minY),
+        maxY: Math.fround(maxY),
+        minZ: Math.fround(minZ),
+        maxZ: Math.fround(maxZ),
+      };
+    }
+  }
+  if (def.type === 0) {
+    // Tank (Scorpion)
+    return { minX: -1.5, maxX: 1.5, minY: -1.2, maxY: 1.2, minZ: -0.5, maxZ: 1.1 };
+  }
+  if (def.type === 4) {
+    // Hovercraft (Ghost)
+    return { minX: -0.83, maxX: 0.58, minY: -0.63, maxY: 0.63, minZ: -0.3, maxZ: 0.4 };
+  }
+  if (def.type === 5) {
+    // Fighter (Banshee)
+    return { minX: -1.07, maxX: 0.91, minY: -1.2, maxY: 1.2, minZ: -0.68, maxZ: 1.01 };
+  }
+  // Jeep (Warthog) / Turret default
+  return { minX: -1.18, maxX: 1.04, minY: -0.64, maxY: 0.64, minZ: -0.4, maxZ: 0.72 };
+}
+
 export interface VehicleDef {
   datum: number;
   tagIndex: number;
@@ -949,6 +1026,7 @@ export interface VehicleDef {
   physicsDatum: number; // obje+0x8c uint32
   physics?: PhysicsDef;
   groundClearance?: number; // computed vertical ground clearance from phys tag
+  localBounds?: VehicleLocalBounds; // computed local-space hull bounds from phys mass points
   defaultAccelerationScale?: number; // vehi+0x20 float32
   occupantDamagePassthroughScale?: number; // vehi+0x184 float32
 }
@@ -2949,6 +3027,7 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
             vehicleType === 5
               ? computePhysicsMassPointClearance(physics)
               : (physics?.groundClearance ?? 0),
+          localBounds: computeVehicleLocalBounds({ physics, type: vehicleType }),
           defaultAccelerationScale: readFinite(metaOff + 0x20, 1.0),
           occupantDamagePassthroughScale: readFinite(metaOff + 0x184, 0.0),
         });
