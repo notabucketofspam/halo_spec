@@ -68,6 +68,7 @@ import {
   encodeUnitCreate1d,
   encodeUnitUpdate04,
   encodeUnitVehicleEnterExit09,
+  encodeUnitVehicleExit09,
   encodeVehicleUpdate05,
   encodeWeaponCreate20,
   encodeWeaponReload2b,
@@ -1006,23 +1007,24 @@ function flushWorldEvents(): void {
       }
       broadcastReliable(pkt0a);
     } else if (ev.type === "vehicle_exited") {
-      // Matches haloceded.exe FUN_0051e5d0 -> FUN_0051e300: send ONLY 0x09
-      // with the biped network objectIndex and isExiting=true (immediate exit
-      // via FUN_0056fd40). Do NOT send 0x08 (FUN_00472020 is spawn/late-join only).
+      // Matches haloceded.exe FUN_0051e400 / FUN_0051e5d0 -> FUN_0051e300:
+      // send reliable 0x09 with immediateExit=false for voluntary 0x1b animated exit,
+      // or immediateExit=true strictly for forced ejections (death, overturned, teleport).
+      // Do NOT send 0x08 (FUN_00472020 is spawn/late-join only).
       const exited = world.getPlayer(ev.playerIndex);
-      const pkt09 = encodeUnitVehicleEnterExit09({
+      const pkt09 = encodeUnitVehicleExit09({
         objectIndex: ev.playerObjectIndex,
-        isExiting: true,
+        immediateExit: ev.immediateExit,
       });
       logger.debug(
         "vehicle",
-        `[tx] 0x09 vehicleExit p=${netPlayerIndex} biped=${ev.playerObjectIndex} veh=${ev.vehicleObjectIndex} seat=${ev.seatIndex} len=${pkt09.length}`,
+        `[tx] 0x09 vehicleExit p=${netPlayerIndex} biped=${ev.playerObjectIndex} veh=${ev.vehicleObjectIndex} seat=${ev.seatIndex} immediate=${ev.immediateExit ? 1 : 0} len=${pkt09.length}`,
       );
       if (logger.isEnabled("debug", "wire")) {
         logger.debug("wire", `[tx] 0x09 vehicleExit len=${pkt09.length} hex=${pkt09.toString("hex")}`);
       }
       broadcastReliable(pkt09);
-      if (exited) {
+      if (exited && ev.immediateExit) {
         exited.prevPosition = {
           x: ev.exitPosition.x,
           y: ev.exitPosition.y,

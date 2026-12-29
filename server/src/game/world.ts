@@ -27,12 +27,15 @@ import {
   NETGAME_FLAG_TELEPORT_TO,
   SURFACE_FLAG_CLIMBABLE,
   computePhysicsMassPointClearance,
+  computeVehicleBoundingRadius,
   computeVehicleGroundClearance,
   computeVehicleLocalBounds,
+  getVehicleCollTriangles,
   isWeaponTriggerClientPredicted,
   type BipedPhysicsConfig,
   type DamageEffectDef,
   type DynamicCapsuleObstacle,
+  type DynamicVehicleCollObstacle,
   type EquipmentKind,
   type FloorSample,
   type GametypeFlag,
@@ -131,6 +134,7 @@ export const VEHICLE_SPLATTER_NO_DMG_REL_SPEED_SQ = Math.fround((1.0 / 30.0) * (
 export const VEHICLE_SPLATTER_COOLDOWN_TICKS = 90; // 3.0s same-vehicle anti-splatter cooldown
 export const VEHICLE_CONTACT_TIMER_TICKS = 60;
 export const MAX_VEHICLE_STEP_UP = Math.fround(0.35); // max vertical floor jump (wu/tick) a vehicle can climb
+export const VEHICLE_EXIT_ANIM_TICKS = 18; // ~0.6s matching Halo CE 0x1b seat-exit animation length (`haloceded.exe:0x005173b0`)
 export const VEHICLE_EXIT_GRACE_TICKS = 15; // 0.5s grace so exiting a moving vehicle skips push-impulse re-hit
 export const DAMAGE_IMPULSE_LIFT_Z = Math.fround(0.45); // 0x3ee66666 (FUN_004dc790)
 export const DAMAGE_IMPULSE_MIN_ACCEL = Math.fround(0.0001);
@@ -574,6 +578,7 @@ export interface VehicleExitedEvent {
   vehicleObjectIndex: number;
   seatIndex: number;
   exitPosition: Vec3;
+  immediateExit: boolean; // false = animated 0x1b exit (0x09 immediate_exit=0), true = forced detach (immediate_exit=1)
 }
 
 export interface VehicleFlippedEvent {
@@ -893,6 +898,7 @@ export interface PlayerWorldState {
   prevControlFlags: number;
   vehicleId: number | null; // obj+0x11c
   seatIndex: number; // obj+0x2f0 (-1 when unseated)
+  vehicleExitAnimTicks: number; // >0 while playing 0x1b exit animation (still attached until 0)
   lastVehicleContactId: number | null; // obj+0x4d4
   lastVehicleContactTimer: number; // obj+0x4d3 (60 ticks)
   splatterCooldownVehicleId: number | null; // biped+0x32c (FUN_004f24b0)
@@ -1412,6 +1418,7 @@ export class WorldState {
       prevControlFlags: 0,
       vehicleId: null,
       seatIndex: -1,
+      vehicleExitAnimTicks: 0,
       lastVehicleContactId: null,
       lastVehicleContactTimer: 0,
       splatterCooldownVehicleId: null,
@@ -1453,6 +1460,7 @@ export class WorldState {
       }
       state.vehicleId = null;
       state.seatIndex = -1;
+      state.vehicleExitAnimTicks = 0;
     }
     // Drop any carried objectives (CTF flag / Oddball)
     for (const flag of this.ctfFlags.values()) {
@@ -1618,6 +1626,29 @@ export class WorldState {
           this.stepVehicle(veh);
           veh.driverInputDriven = true;
         }
+        if (p.vehicleExitAnimTicks > 0) {
+          p.vehicleExitAnimTicks -= 1;
+          if (p.vehicleExitAnimTicks === 0) {
+            // `case 0x1b` completion (`haloceded.exe:0x005173b0` -> `FUN_0051e5d0(unit, 1, 1, 1)`):
+            // detach, run safe-exit wall check, inherit 1x vehicle velocity, NO second 0x09.
+            this.completeVehicleExitDetach(p);
+            p.prevControlFlags = p.controlFlags;
+            p.inputTickCounter += 1;
+            p.remoteSeq = (p.remoteSeq + 1) & 0x07;
+            return p;
+          }
+          // Still playing 0x1b exit animation: remain attached to vehicle without firing/steering.
+          p.position = { x: veh.position.x, y: veh.position.y, z: veh.position.z };
+          p.prevPosition = { x: veh.position.x, y: veh.position.y, z: veh.position.z };
+          p.vx = veh.velocity.x;
+          p.vy = veh.velocity.y;
+          p.vz = veh.velocity.z;
+          p.airborne = false;
+          p.prevControlFlags = p.controlFlags;
+          p.inputTickCounter += 1;
+          p.remoteSeq = (p.remoteSeq + 1) & 0x07;
+          return p;
+        }
         p.position = { x: veh.position.x, y: veh.position.y, z: veh.position.z };
         p.prevPosition = { x: veh.position.x, y: veh.position.y, z: veh.position.z };
         p.vx = veh.velocity.x;
@@ -1632,6 +1663,7 @@ export class WorldState {
       }
       p.vehicleId = null;
       p.seatIndex = -1;
+      p.vehicleExitAnimTicks = 0;
     }
 
     // Step 1: Start-of-tick snapshot (position, ground state, crouchScale, pillHeight).
@@ -1914,6 +1946,14 @@ export class WorldState {
         });
       }
 
+      const dynamicVehicles: DynamicVehicleCollObstacle[] = [];
+      for (const veh of this.vehicles.values()) {
+        if (p.vehicleExitGraceVehicleId === veh.id && p.vehicleExitGraceTicks > 0) {
+          continue;
+        }
+        dynamicVehicles.push(this.buildVehicleCollObstacle(veh));
+      }
+
       const pillRes = this.floorSampler.resolvePillCollisionSwept(
         prevPos,
         sweepDisp,
@@ -1921,6 +1961,8 @@ export class WorldState {
         pillHeight,
         true,
         dynamicCapsules.length > 0 ? dynamicCapsules : undefined,
+        undefined,
+        dynamicVehicles.length > 0 ? dynamicVehicles : undefined,
       );
       lastHits = pillRes.hits;
 
@@ -3998,6 +4040,7 @@ export class WorldState {
         }
         p.vehicleId = null;
         p.seatIndex = -1;
+        p.vehicleExitAnimTicks = 0;
         this.pendingEvents.push({
           type: "vehicle_exited",
           playerIndex: p.playerIndex,
@@ -4006,6 +4049,7 @@ export class WorldState {
           vehicleObjectIndex: veh?.objectIndex ?? prevVehicleId,
           seatIndex: prevSeatIndex,
           exitPosition: { x: p.position.x, y: p.position.y, z: p.position.z },
+          immediateExit: true,
         });
       }
       p.vx = 0;
@@ -4304,6 +4348,7 @@ export class WorldState {
     }
     p.vehicleId = null;
     p.seatIndex = -1;
+    p.vehicleExitAnimTicks = 0;
     p.lastVehicleContactId = null;
     p.lastVehicleContactTimer = 0;
 
@@ -4382,7 +4427,7 @@ export class WorldState {
     playerIndex: number,
   ): { localSeq: number; updateId: number; position: Vec3 } | null {
     const p = this.players.get(playerIndex);
-    if (!p || p.dead || this.isPlayerDrivingVehicle(p)) {
+    if (!p || p.dead || p.vehicleExitAnimTicks > 0 || this.isPlayerDrivingVehicle(p)) {
       return null;
     }
     if (
@@ -4417,7 +4462,13 @@ export class WorldState {
     up: Vec3;
   } | null {
     const p = this.players.get(playerIndex);
-    if (!p || p.dead || p.vehicleId === null || !this.isPlayerDrivingVehicle(p)) {
+    if (
+      !p ||
+      p.dead ||
+      p.vehicleId === null ||
+      p.vehicleExitAnimTicks > 0 ||
+      !this.isPlayerDrivingVehicle(p)
+    ) {
       return null;
     }
     const veh = this.vehicles.get(p.vehicleId);
@@ -4516,71 +4567,195 @@ export class WorldState {
   }
 
   /**
+   * Builds a `DynamicVehicleCollObstacle` from a vehicle's current orthonormal
+   * `(forward, left, up)` basis and parsed `coll` BSP triangles (`vehi+0x7c`).
+   */
+  private buildVehicleCollObstacle(veh: VehicleWorldState): DynamicVehicleCollObstacle {
+    const fLen = Math.hypot(veh.forward.x, veh.forward.y, veh.forward.z) || 1;
+    const fx = veh.forward.x / fLen;
+    const fy = veh.forward.y / fLen;
+    const fz = veh.forward.z / fLen;
+    const uLen = Math.hypot(veh.up.x, veh.up.y, veh.up.z) || 1;
+    const ux = veh.up.x / uLen;
+    const uy = veh.up.y / uLen;
+    const uz = veh.up.z / uLen;
+    let lx = uy * fz - uz * fy;
+    let ly = uz * fx - ux * fz;
+    let lz = ux * fy - uy * fx;
+    const lLen = Math.hypot(lx, ly, lz);
+    if (lLen > 1e-6) {
+      lx /= lLen;
+      ly /= lLen;
+      lz /= lLen;
+    } else {
+      lx = -fy;
+      ly = fx;
+      lz = 0;
+    }
+    return {
+      objectId: veh.objectIndex,
+      position: veh.position,
+      forward: { x: fx, y: fy, z: fz },
+      left: { x: lx, y: ly, z: lz },
+      up: { x: ux, y: uy, z: uz },
+      boundingRadius: computeVehicleBoundingRadius(veh.def),
+      triangles: getVehicleCollTriangles(veh.def),
+    };
+  }
+
+  /**
+   * Computes a wall-safe exit position for a biped detaching from `veh` seat `seatIndex`
+   * using `haloceded.exe:0x0050cdf0` / `0x0050c520`'s 2-pass 27-point fallback.
+   */
+  private computeSafeVehicleExitPosition(
+    p: PlayerWorldState,
+    veh: VehicleWorldState,
+    seatIndex: number,
+  ): Vec3 {
+    const fLen = Math.hypot(veh.forward.x, veh.forward.y, veh.forward.z) || 1;
+    const fx = veh.forward.x / fLen;
+    const fy = veh.forward.y / fLen;
+    const fz = veh.forward.z / fLen;
+    const uLen = Math.hypot(veh.up.x, veh.up.y, veh.up.z) || 1;
+    const ux = veh.up.x / uLen;
+    const uy = veh.up.y / uLen;
+    const uz = veh.up.z / uLen;
+    let lx = uy * fz - uz * fy;
+    let ly = uz * fx - ux * fz;
+    let lz = ux * fy - uy * fx;
+    const lLen = Math.hypot(lx, ly, lz);
+    if (lLen > 1e-6) {
+      lx /= lLen;
+      ly /= lLen;
+      lz /= lLen;
+    } else {
+      lx = -fy;
+      ly = fx;
+      lz = 0;
+    }
+
+    const seat = veh.def.seats[seatIndex];
+    let exitOrigin: Vec3;
+    if (seat?.exitOffset) {
+      const o = seat.exitOffset;
+      exitOrigin = {
+        x: Math.fround(veh.position.x + fx * o.x + lx * o.y + ux * o.z),
+        y: Math.fround(veh.position.y + fy * o.x + ly * o.y + uy * o.z),
+        z: Math.fround(veh.position.z + fz * o.x + lz * o.y + uz * o.z),
+      };
+    } else {
+      // Standard driver/passenger side offset (+left for driver, -left for right-side passenger)
+      const label = `${seat?.label ?? ""} ${seat?.marker ?? ""}`.toLowerCase();
+      const sideSign = label.includes("passenger") && !label.includes("lf") && !label.includes("lb") ? -1 : 1;
+      exitOrigin = {
+        x: Math.fround(veh.position.x + lx * (1.2 * sideSign)),
+        y: Math.fround(veh.position.y + ly * (1.2 * sideSign)),
+        z: Math.fround(veh.position.z + 0.1),
+      };
+    }
+
+    if (!this.floorSampler) {
+      return exitOrigin;
+    }
+
+    const vehObs = this.buildVehicleCollObstacle(veh);
+    const bounds = veh.def.localBounds ?? computeVehicleLocalBounds(veh.def);
+    const centerLift = Math.max(0.25, (bounds.minZ + bounds.maxZ) * 0.5);
+    const vehCenter: Vec3 = {
+      x: Math.fround(veh.position.x + ux * centerLift),
+      y: Math.fround(veh.position.y + uy * centerLift),
+      z: Math.fround(veh.position.z + uz * centerLift),
+    };
+    return this.floorSampler.findSafeVehicleExitPosition(
+      exitOrigin,
+      vehCenter,
+      { x: Math.cos(p.yaw), y: Math.sin(p.yaw), z: 0 },
+      vehObs,
+      this.physics.bipedRadius,
+      this.physics.standingHeight,
+    );
+  }
+
+  /**
+   * Detaches `p` from its current vehicle seat, runs safe-exit placement, and
+   * inherits 1x vehicle velocity. Does NOT emit `vehicle_exited` (used on `0x1b`
+   * animation completion where `0x09 immediate_exit=0` was already sent).
+   */
+  private completeVehicleExitDetach(p: PlayerWorldState): Vec3 {
+    const prevVehicleId = p.vehicleId;
+    const prevSeatIndex = p.seatIndex;
+    const veh = prevVehicleId !== null ? this.vehicles.get(prevVehicleId) : undefined;
+    if (veh) {
+      if (prevSeatIndex >= 0 && prevSeatIndex < veh.occupants.length) {
+        veh.occupants[prevSeatIndex] = null;
+      }
+      if (!this.getVehicleDriver(veh)) {
+        veh.driverInputDriven = false;
+      }
+      p.position = this.computeSafeVehicleExitPosition(p, veh, prevSeatIndex);
+      p.vx = Math.fround(veh.velocity.x);
+      p.vy = Math.fround(veh.velocity.y);
+      p.vz = Math.fround(veh.velocity.z);
+      p.vehicleExitGraceVehicleId = prevVehicleId;
+      p.vehicleExitGraceTicks = VEHICLE_EXIT_GRACE_TICKS;
+    }
+    const exitPosition: Vec3 = { x: p.position.x, y: p.position.y, z: p.position.z };
+    p.prevPosition = { x: exitPosition.x, y: exitPosition.y, z: exitPosition.z };
+    p.prevUpdateId = p.updateId;
+    p.vehicleId = null;
+    p.seatIndex = -1;
+    p.vehicleExitAnimTicks = 0;
+    p.digitalThrottle = { forward: false, back: false, left: false, right: false };
+    p.airborne = true;
+    return exitPosition;
+  }
+
+  /**
+   * Immediately ejects a seated player (overturned vehicle, teleport, forced detach)
+   * and emits `vehicle_exited` with `immediateExit: true` (`0x09 immediate_exit = 1`).
+   */
+  forceEjectFromVehicle(p: PlayerWorldState): boolean {
+    if (p.vehicleId === null) {
+      return false;
+    }
+    const prevVehicleId = p.vehicleId;
+    const prevSeatIndex = p.seatIndex;
+    const veh = this.vehicles.get(prevVehicleId);
+    const exitPosition = this.completeVehicleExitDetach(p);
+    this.pendingEvents.push({
+      type: "vehicle_exited",
+      playerIndex: p.playerIndex,
+      playerObjectIndex: p.objectIndex,
+      vehicleId: prevVehicleId,
+      vehicleObjectIndex: veh?.objectIndex ?? prevVehicleId,
+      seatIndex: prevSeatIndex,
+      exitPosition,
+      immediateExit: true,
+    });
+    return true;
+  }
+
+  /**
    * Handles action key (`0x0d` `control_flags & 0x0040`, rising edge) for
    * vehicle seat entry/exit and flipping.
    */
   handleVehicleAction(p: PlayerWorldState): boolean {
     if (p.vehicleId !== null) {
+      // Ignore duplicate E presses while the 0x1b exit animation is already playing.
+      if (p.vehicleExitAnimTicks > 0) {
+        return true;
+      }
       const prevVehicleId = p.vehicleId;
       const prevSeatIndex = p.seatIndex;
       const veh = this.vehicles.get(prevVehicleId);
-      if (veh) {
-        if (prevSeatIndex >= 0 && prevSeatIndex < veh.occupants.length) {
-          veh.occupants[prevSeatIndex] = null;
-        }
-        if (!this.getVehicleDriver(veh)) {
-          veh.driverInputDriven = false;
-        }
-        // Place player at transformed seat exit marker offset (`FUN_004e0810`),
-        // falling back to a cleared left offset when no marker offset is present.
-        const lx = -veh.forward.y;
-        const ly = veh.forward.x;
-        const lLen = Math.hypot(lx, ly) || 1;
-        const seat = veh.def.seats[prevSeatIndex];
-        if (seat?.exitOffset) {
-          const o = seat.exitOffset;
-          const ux = veh.up.x;
-          const uy = veh.up.y;
-          const uz = veh.up.z;
-          p.position = {
-            x: Math.fround(
-              veh.position.x +
-                veh.forward.x * o.x +
-                (lx / lLen) * o.y +
-                ux * o.z,
-            ),
-            y: Math.fround(
-              veh.position.y +
-                veh.forward.y * o.x +
-                (ly / lLen) * o.y +
-                uy * o.z,
-            ),
-            z: Math.fround(
-              veh.position.z +
-                veh.forward.z * o.x +
-                uz * o.z,
-            ),
-          };
-        } else {
-          p.position = {
-            x: Math.fround(veh.position.x + (lx / lLen) * 1.2),
-            y: Math.fround(veh.position.y + (ly / lLen) * 1.2),
-            z: Math.fround(veh.position.z + 0.1),
-          };
-        }
-        p.vx = Math.fround(veh.velocity.x);
-        p.vy = Math.fround(veh.velocity.y);
-        p.vz = Math.fround(veh.velocity.z);
-        p.vehicleExitGraceVehicleId = prevVehicleId;
-        p.vehicleExitGraceTicks = VEHICLE_EXIT_GRACE_TICKS;
+      // Overturned vehicle -> forced immediate ejection (`0x09 immediate_exit = 1`).
+      if (veh && veh.up.z < 0.0) {
+        return this.forceEjectFromVehicle(p);
       }
-      const exitPosition: Vec3 = { x: p.position.x, y: p.position.y, z: p.position.z };
-      p.prevPosition = { x: exitPosition.x, y: exitPosition.y, z: exitPosition.z };
-      p.prevUpdateId = p.updateId;
-      p.vehicleId = null;
-      p.seatIndex = -1;
-      p.digitalThrottle = { forward: false, back: false, left: false, right: false };
-      p.airborne = true;
+      // Voluntary exit (`haloceded.exe:0x0050b0c0` -> `FUN_0051e400` -> `FUN_0051e300(unit, 0)`):
+      // keep player attached (`vehicleId`, `seatIndex`) during the `0x1b` exit animation,
+      // broadcast `0x09` with `immediateExit: false`, and detach on timer completion.
+      p.vehicleExitAnimTicks = VEHICLE_EXIT_ANIM_TICKS;
       this.pendingEvents.push({
         type: "vehicle_exited",
         playerIndex: p.playerIndex,
@@ -4588,7 +4763,8 @@ export class WorldState {
         vehicleId: prevVehicleId,
         vehicleObjectIndex: veh?.objectIndex ?? prevVehicleId,
         seatIndex: prevSeatIndex,
-        exitPosition,
+        exitPosition: { x: p.position.x, y: p.position.y, z: p.position.z },
+        immediateExit: false,
       });
       return true;
     }
@@ -4809,7 +4985,7 @@ export class WorldState {
       let desiredSteer = 0;
       let handbrake = false;
       let yawErr = 0;
-      if (driver && !driver.dead) {
+      if (driver && !driver.dead && driver.vehicleExitAnimTicks === 0) {
         desiredThrottle = (driver.digitalThrottle.forward ? 1 : 0) - (driver.digitalThrottle.back ? 1 : 0);
         desiredSlide = (driver.digitalThrottle.left ? 1 : 0) - (driver.digitalThrottle.right ? 1 : 0);
         desiredSteer = desiredSlide;
@@ -5381,15 +5557,18 @@ export class WorldState {
         const overlap = this.computePlayerVehicleOverlap(victim, v);
         if (!overlap) continue;
 
-        // Stationary / parked vehicle: resolve minimal horizontal push-out only so walking
-        // near a parked Ghost/Warthog never launches the player airborne or rubber-bands.
+        // Stationary / parked vehicle: when floorSampler is active, walking bipeds
+        // collide directly against the vehicle's `coll` BSP triangles inside
+        // `resolvePillCollisionSwept` (`FUN_004efb00`), so skip coarse push-out here.
         if (isParkedUnoccupied) {
-          victim.position.x = Math.fround(victim.position.x + overlap.sepNx * overlap.penetration);
-          victim.position.y = Math.fround(victim.position.y + overlap.sepNy * overlap.penetration);
-          const vn = victim.vx * overlap.sepNx + victim.vy * overlap.sepNy;
-          if (vn < 0) {
-            victim.vx = Math.fround(victim.vx - vn * overlap.sepNx);
-            victim.vy = Math.fround(victim.vy - vn * overlap.sepNy);
+          if (!this.floorSampler) {
+            victim.position.x = Math.fround(victim.position.x + overlap.sepNx * overlap.penetration);
+            victim.position.y = Math.fround(victim.position.y + overlap.sepNy * overlap.penetration);
+            const vn = victim.vx * overlap.sepNx + victim.vy * overlap.sepNy;
+            if (vn < 0) {
+              victim.vx = Math.fround(victim.vx - vn * overlap.sepNx);
+              victim.vy = Math.fround(victim.vy - vn * overlap.sepNy);
+            }
           }
           continue;
         }

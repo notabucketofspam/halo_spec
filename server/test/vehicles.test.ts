@@ -170,11 +170,17 @@ describe("Vehicle runtime simulation", () => {
     assert.equal(p.seatIndex, 0);
     assert.equal(veh.occupants[0], 0);
 
-    // Release then press action again to exit.
+    // Release then press action again to start animated 0x1b exit.
     p.controlFlags = 0;
     world.stepPlayer(0);
     p.controlFlags = CONTROL_FLAG_ACTION;
     world.stepPlayer(0);
+    assert.equal(p.vehicleId, veh.id, "player remains attached during 0x1b exit animation");
+
+    p.controlFlags = 0;
+    for (let i = 0; i < 20 && p.vehicleId !== null; i++) {
+      world.stepPlayer(0);
+    }
 
     assert.equal(p.vehicleId, null);
     assert.equal(p.seatIndex, -1);
@@ -865,18 +871,30 @@ describe("Vehicle runtime simulation", () => {
     veh.throttle = Math.fround(0.25);
     veh.velocity = { x: Math.fround(0.25), y: 0, z: 0 };
 
-    // Press ACTION to exit the moving vehicle
+    // Press ACTION to start animated 0x1b exit from the moving vehicle
     driver.controlFlags = CONTROL_FLAG_ACTION;
     driver.prevControlFlags = 0;
     world.stepPlayer(0);
+    assert.equal(driver.vehicleId, veh.id, "driver stays attached until 0x1b exit anim finishes");
+
+    // Step through the exit animation until detach tick
+    driver.controlFlags = 0;
+    for (let i = 0; i < 25 && driver.vehicleId !== null; i++) {
+      veh.throttle = Math.fround(0.25);
+      veh.velocity = { x: Math.fround(0.25), y: 0, z: 0 };
+      world.stepPlayer(0);
+    }
     assert.equal(driver.vehicleId, null);
-    assertClose(driver.vx, 0.25, 1e-5);
-    assertClose(driver.vy, 0, 1e-5);
-    assertClose(driver.vz, 0, 1e-5);
+    // Exiting player inherits exact 1x vehicle velocity at the detach tick (not 2x)
+    assert.ok(veh.velocity.x > 0.01, `expected moving vehicle at detach, got vx=${veh.velocity.x}`);
+    assertClose(driver.vx, veh.velocity.x, 1e-5);
+    assertClose(driver.vy, veh.velocity.y, 1e-5);
+    assertClose(driver.vz, veh.velocity.z, 1e-5);
 
     // Subsequent stepVehicles() on the same tick must NOT push-launch the exiting player to 2x velocity
+    const vxAfterDetach = driver.vx;
     world.stepVehicles();
-    assertClose(driver.vx, 0.25, 1e-4);
+    assertClose(driver.vx, vxAfterDetach, 1e-4);
     assert.ok(driver.vx < 0.3, `Exiting player must not be launched at ~2x vehicle velocity, got vx=${driver.vx}`);
     assert.ok(Math.abs(driver.vz) < 0.05, `Exiting player must not be catapulted upward, got vz=${driver.vz}`);
   });

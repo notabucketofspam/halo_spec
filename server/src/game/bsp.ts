@@ -993,6 +993,88 @@ export function computeVehicleLocalBounds(
   return { minX: -1.18, maxX: 1.04, minY: -0.64, maxY: 0.64, minZ: -0.4, maxZ: 0.72 };
 }
 
+export interface VehicleCollTri {
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  cx: number;
+  cy: number;
+  cz: number;
+  nx: number;
+  ny: number;
+  nz: number;
+  surfaceFlags?: number;
+}
+
+export interface DynamicVehicleCollObstacle {
+  objectId?: number;
+  position: Vec3;
+  forward: Vec3;
+  left: Vec3;
+  up: Vec3;
+  boundingRadius: number;
+  triangles: readonly VehicleCollTri[];
+}
+
+const fallbackBoxCollCache = new WeakMap<VehicleDef, VehicleCollTri[]>();
+
+/**
+ * Returns the vehicle's COM-relative local-space `coll` BSP triangles when parsed
+ * from a `.map` file, or a compact 12-triangle oriented box mesh derived from
+ * `computeVehicleLocalBounds(def)` for synthetic unit-test `VehicleDef`s.
+ */
+export function getVehicleCollTriangles(def: VehicleDef): readonly VehicleCollTri[] {
+  if (def.collTriangles && def.collTriangles.length > 0) {
+    return def.collTriangles;
+  }
+  const cached = fallbackBoxCollCache.get(def);
+  if (cached) {
+    return cached;
+  }
+  const b = def.localBounds ?? computeVehicleLocalBounds(def);
+  const { minX, maxX, minY, maxY, minZ, maxZ } = b;
+  const tris: VehicleCollTri[] = [
+    // +X (front)
+    { ax: maxX, ay: minY, az: minZ, bx: maxX, by: maxY, bz: minZ, cx: maxX, cy: maxY, cz: maxZ, nx: 1, ny: 0, nz: 0 },
+    { ax: maxX, ay: minY, az: minZ, bx: maxX, by: maxY, bz: maxZ, cx: maxX, cy: minY, cz: maxZ, nx: 1, ny: 0, nz: 0 },
+    // -X (back)
+    { ax: minX, ay: maxY, az: minZ, bx: minX, by: minY, bz: minZ, cx: minX, cy: minY, cz: maxZ, nx: -1, ny: 0, nz: 0 },
+    { ax: minX, ay: maxY, az: minZ, bx: minX, by: minY, bz: maxZ, cx: minX, cy: maxY, cz: maxZ, nx: -1, ny: 0, nz: 0 },
+    // +Y (left)
+    { ax: maxX, ay: maxY, az: minZ, bx: minX, by: maxY, bz: minZ, cx: minX, cy: maxY, cz: maxZ, nx: 0, ny: 1, nz: 0 },
+    { ax: maxX, ay: maxY, az: minZ, bx: minX, by: maxY, bz: maxZ, cx: maxX, cy: maxY, cz: maxZ, nx: 0, ny: 1, nz: 0 },
+    // -Y (right)
+    { ax: minX, ay: minY, az: minZ, bx: maxX, by: minY, bz: minZ, cx: maxX, cy: minY, cz: maxZ, nx: 0, ny: -1, nz: 0 },
+    { ax: minX, ay: minY, az: minZ, bx: maxX, by: minY, bz: maxZ, cx: minX, cy: minY, cz: maxZ, nx: 0, ny: -1, nz: 0 },
+    // +Z (top)
+    { ax: minX, ay: minY, az: maxZ, bx: maxX, by: minY, bz: maxZ, cx: maxX, cy: maxY, cz: maxZ, nx: 0, ny: 0, nz: 1 },
+    { ax: minX, ay: minY, az: maxZ, bx: maxX, by: maxY, bz: maxZ, cx: minX, cy: maxY, cz: maxZ, nx: 0, ny: 0, nz: 1 },
+    // -Z (bottom)
+    { ax: minX, ay: maxY, az: minZ, bx: maxX, by: maxY, bz: minZ, cx: maxX, cy: minY, cz: minZ, nx: 0, ny: 0, nz: -1 },
+    { ax: minX, ay: maxY, az: minZ, bx: maxX, by: minY, bz: minZ, cx: minX, cy: minY, cz: minZ, nx: 0, ny: 0, nz: -1 },
+  ];
+  fallbackBoxCollCache.set(def, tris);
+  return tris;
+}
+
+/**
+ * Computes a vehicle's world bounding radius (matching `vehicle+0xac`) from
+ * parsed `coll` geometry or `computeVehicleLocalBounds(def)`.
+ */
+export function computeVehicleBoundingRadius(def: VehicleDef): number {
+  if (def.collBoundingRadius && def.collBoundingRadius > 0) {
+    return def.collBoundingRadius;
+  }
+  const b = def.localBounds ?? computeVehicleLocalBounds(def);
+  const rx = Math.max(Math.abs(b.minX), Math.abs(b.maxX));
+  const ry = Math.max(Math.abs(b.minY), Math.abs(b.maxY));
+  const rz = Math.max(Math.abs(b.minZ), Math.abs(b.maxZ));
+  return Math.fround(Math.hypot(rx, ry, rz));
+}
+
 export interface VehicleDef {
   datum: number;
   tagIndex: number;
@@ -1019,6 +1101,8 @@ export interface VehicleDef {
   physics?: PhysicsDef;
   groundClearance?: number; // computed vertical ground clearance from phys tag
   localBounds?: VehicleLocalBounds; // computed local-space hull bounds from phys mass points
+  collTriangles?: VehicleCollTri[]; // parsed `vehi+0x7c` `coll` BSP triangles in COM-relative local space
+  collBoundingRadius?: number; // bounding sphere radius around COM (`vehicle+0xac`)
   defaultAccelerationScale?: number; // vehi+0x20 float32
   occupantDamagePassthroughScale?: number; // vehi+0x184 float32
 }
@@ -2902,17 +2986,20 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
         const physicsDatum = buf.readUInt32LE(metaOff + 0x8c);
         const physics = parsePhysTag(physicsDatum);
         const vehicleType = buf.readInt16LE(metaOff + 0x2f4);
+        const comX = physics?.centerOfMass?.x ?? 0;
+        const comY = physics?.centerOfMass?.y ?? 0;
+        const comZ = physics?.centerOfMass?.z ?? 0;
 
-        // Resolve seat entry marker offsets from `mod2` (`gbxmodel`, obje+0x34) when available.
+        // Resolve `mod2` (`gbxmodel`, obje+0x34) default node transforms & seat markers.
+        let mod2NodeXforms: Transform3[] | null = null;
         const mod2Datum = buf.readUInt32LE(metaOff + 0x34);
-        if (mod2Datum !== 0 && mod2Datum !== 0xffffffff && seats.length > 0) {
+        if (mod2Datum !== 0 && mod2Datum !== 0xffffffff) {
           const mod2Idx = mod2Datum & 0xffff;
           if (mod2Idx < tagCount) {
             const mod2Entry = indexOffset + 0x28 + mod2Idx * 0x20;
             if (mod2Entry + 0x18 <= buf.length) {
               const mod2MetaOff = tagPtrToOff(buf.readUInt32LE(mod2Entry + 0x14));
               if (mod2MetaOff >= 0 && mod2MetaOff + 0xc0 <= buf.length) {
-                // Parse node default translations for non-root marker instances.
                 const nodePos: Vec3[] = [];
                 const nodeCount = buf.readUInt32LE(mod2MetaOff + 0xb8);
                 const nodePtr = buf.readUInt32LE(mod2MetaOff + 0xbc);
@@ -2920,76 +3007,172 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
                   const nodeBase = tagPtrToOff(nodePtr);
                   if (nodeBase >= 0) {
                     const parents: number[] = [];
-                    const localPos: Vec3[] = [];
+                    const localXforms: Transform3[] = [];
                     for (let n = 0; n < nodeCount; n++) {
                       const no = nodeBase + n * 0x9c;
-                      if (no + 0x34 > buf.length) break;
-                      parents.push(buf.readInt16LE(no + 0x22));
-                      localPos.push({
-                        x: readFinite(no + 0x28),
-                        y: readFinite(no + 0x2c),
-                        z: readFinite(no + 0x30),
+                      if (no + 0x44 > buf.length) break;
+                      parents.push(buf.readInt16LE(no + 0x24));
+                      const ntx = readFinite(no + 0x28);
+                      const nty = readFinite(no + 0x2c);
+                      const ntz = readFinite(no + 0x30);
+                      const nqx = readFinite(no + 0x34);
+                      const nqy = readFinite(no + 0x38);
+                      const nqz = readFinite(no + 0x3c);
+                      const nqw = readFinite(no + 0x40, 1);
+                      localXforms.push(quaternionToTransform3(ntx, nty, ntz, nqx, nqy, nqz, nqw));
+                    }
+                    const modelXforms: Transform3[] = new Array(localXforms.length);
+                    for (let n = 0; n < localXforms.length; n++) {
+                      const pIdx = parents[n];
+                      modelXforms[n] =
+                        pIdx >= 0 && pIdx < n
+                          ? multiplyTransform3(modelXforms[pIdx], localXforms[n])
+                          : localXforms[n];
+                      nodePos.push({
+                        x: modelXforms[n].tx,
+                        y: modelXforms[n].ty,
+                        z: modelXforms[n].tz,
                       });
                     }
-                    for (let n = 0; n < localPos.length; n++) {
-                      let x = localPos[n].x;
-                      let y = localPos[n].y;
-                      let z = localPos[n].z;
-                      let pIdx = parents[n];
-                      let guard = 0;
-                      while (pIdx >= 0 && pIdx < localPos.length && guard < 64) {
-                        x += localPos[pIdx].x;
-                        y += localPos[pIdx].y;
-                        z += localPos[pIdx].z;
-                        pIdx = parents[pIdx];
-                        guard++;
+                    mod2NodeXforms = modelXforms;
+                  }
+                }
+
+                if (seats.length > 0) {
+                  const markerMap = new Map<string, Vec3>();
+                  const mkrCount = buf.readUInt32LE(mod2MetaOff + 0xac);
+                  const mkrPtr = buf.readUInt32LE(mod2MetaOff + 0xb0);
+                  if (mkrCount > 0 && mkrPtr !== 0 && mkrCount <= 256) {
+                    const mkrBase = tagPtrToOff(mkrPtr);
+                    if (mkrBase >= 0) {
+                      for (let m = 0; m < mkrCount; m++) {
+                        const mo = mkrBase + m * 0x40;
+                        if (mo + 0x3c > buf.length) break;
+                        const mName = readFixedCString(mo + 0x00, 32).toLowerCase();
+                        const instCount = buf.readUInt32LE(mo + 0x34);
+                        const instPtr = buf.readUInt32LE(mo + 0x38);
+                        if (!mName || instCount === 0 || instPtr === 0) continue;
+                        const instOff = tagPtrToOff(instPtr);
+                        if (instOff < 0 || instOff + 0x10 > buf.length) continue;
+                        const nodeIdx = buf.readUInt8(instOff + 0x02);
+                        const nOff = nodeIdx < nodePos.length ? nodePos[nodeIdx] : { x: 0, y: 0, z: 0 };
+                        markerMap.set(mName, {
+                          x: Math.fround(readFinite(instOff + 0x04) + nOff.x - comX),
+                          y: Math.fround(readFinite(instOff + 0x08) + nOff.y - comY),
+                          z: Math.fround(readFinite(instOff + 0x0c) + nOff.z - comZ),
+                        });
                       }
-                      nodePos.push({ x, y, z });
                     }
                   }
-                }
 
-                const markerMap = new Map<string, Vec3>();
-                const mkrCount = buf.readUInt32LE(mod2MetaOff + 0xac);
-                const mkrPtr = buf.readUInt32LE(mod2MetaOff + 0xb0);
-                if (mkrCount > 0 && mkrPtr !== 0 && mkrCount <= 256) {
-                  const mkrBase = tagPtrToOff(mkrPtr);
-                  if (mkrBase >= 0) {
-                    const comX = physics?.centerOfMass?.x ?? 0;
-                    const comY = physics?.centerOfMass?.y ?? 0;
-                    const comZ = physics?.centerOfMass?.z ?? 0;
-                    for (let m = 0; m < mkrCount; m++) {
-                      const mo = mkrBase + m * 0x40;
-                      if (mo + 0x3c > buf.length) break;
-                      const mName = readFixedCString(mo + 0x00, 32).toLowerCase();
-                      const instCount = buf.readUInt32LE(mo + 0x34);
-                      const instPtr = buf.readUInt32LE(mo + 0x38);
-                      if (!mName || instCount === 0 || instPtr === 0) continue;
-                      const instOff = tagPtrToOff(instPtr);
-                      if (instOff < 0 || instOff + 0x10 > buf.length) continue;
-                      const nodeIdx = buf.readUInt8(instOff + 0x02);
-                      const nOff = nodeIdx < nodePos.length ? nodePos[nodeIdx] : { x: 0, y: 0, z: 0 };
-                      markerMap.set(mName, {
-                        x: Math.fround(readFinite(instOff + 0x04) + nOff.x - comX),
-                        y: Math.fround(readFinite(instOff + 0x08) + nOff.y - comY),
-                        z: Math.fround(readFinite(instOff + 0x0c) + nOff.z - comZ),
-                      });
+                  for (const seat of seats) {
+                    if (!seat.marker) continue;
+                    const key = seat.marker.toLowerCase();
+                    const enterPos = markerMap.get(`${key} enter`) ?? markerMap.get(key);
+                    if (enterPos) {
+                      seat.entryOffset = enterPos;
                     }
-                  }
-                }
-
-                for (const seat of seats) {
-                  if (!seat.marker) continue;
-                  const key = seat.marker.toLowerCase();
-                  const enterPos = markerMap.get(`${key} enter`) ?? markerMap.get(key);
-                  if (enterPos) {
-                    seat.entryOffset = enterPos;
                   }
                 }
               }
             }
           }
         }
+
+        // Parse `vehi+0x7c` `coll` (`model_collision_geometry`) BSP triangles in COM-relative
+        // local space for walking biped-vs-vehicle collision (`haloceded.exe:0x004efb00` / `0x004eeb40`).
+        const collTriangles: VehicleCollTri[] = [];
+        let maxCollRadiusSq = 0;
+        if (readTagId(buf, metaOff + 0x70) === "coll") {
+          const collDatum = buf.readUInt32LE(metaOff + 0x7c);
+          if (collDatum !== 0 && collDatum !== 0xffffffff) {
+            const collIdx = collDatum & 0xffff;
+            if (collIdx < tagCount) {
+              const collEntry = indexOffset + 0x28 + collIdx * 0x20;
+              if (collEntry + 0x18 <= buf.length) {
+                const collMetaOff = tagPtrToOff(buf.readUInt32LE(collEntry + 0x14));
+                if (collMetaOff >= 0 && collMetaOff + 0x298 <= buf.length) {
+                  const cNodeCount = buf.readUInt32LE(collMetaOff + 0x28c);
+                  const cNodePtr = buf.readUInt32LE(collMetaOff + 0x290);
+                  if (cNodeCount > 0 && cNodePtr !== 0 && cNodeCount <= 256) {
+                    const cNodeOff = tagPtrToOff(cNodePtr);
+                    if (cNodeOff >= 0) {
+                      for (let cn = 0; cn < cNodeCount; cn++) {
+                        const no = cNodeOff + cn * 0x40;
+                        if (no + 0x40 > buf.length) break;
+                        const regionIdx = buf.readInt16LE(no + 0x20);
+                        if (regionIdx < 0) continue; // FUN_004eeb40: skip nodes with region == -1
+                        const nodeBspCount = buf.readUInt32LE(no + 0x34);
+                        const nodeBspPtr = buf.readUInt32LE(no + 0x38);
+                        if (nodeBspCount === 0 || nodeBspPtr === 0) continue;
+                        const nodeBspOff = tagPtrToOff(nodeBspPtr);
+                        if (nodeBspOff < 0 || nodeBspOff + 0x60 > buf.length) continue;
+
+                        const baseXf =
+                          mod2NodeXforms && cn < mod2NodeXforms.length
+                            ? mod2NodeXforms[cn]
+                            : quaternionToTransform3(0, 0, 0, 0, 0, 0, 1);
+                        const comRelXf: Transform3 = {
+                          ...baseXf,
+                          tx: baseXf.tx - comX,
+                          ty: baseXf.ty - comY,
+                          tz: baseXf.tz - comZ,
+                        };
+
+                        const tmpF: FloorTri[] = [];
+                        const tmpW: WallTri[] = [];
+                        const tmpC: CeilingTri[] = [];
+                        extractCollisionBsp(
+                          buf,
+                          nodeBspOff,
+                          tagPtrToOff,
+                          -2.0, // capture all orientations in tmpF without dropping any face
+                          tmpF,
+                          tmpW,
+                          tmpC,
+                          comRelXf,
+                        );
+                        for (let ti = 0; ti < tmpF.length; ti++) {
+                          const t = tmpF[ti];
+                          const nx = t.nx ?? 0;
+                          const ny = t.ny ?? 0;
+                          const nz = t.nz;
+                          collTriangles.push({
+                            ax: t.ax,
+                            ay: t.ay,
+                            az: t.az,
+                            bx: t.bx,
+                            by: t.by,
+                            bz: t.bz,
+                            cx: t.cx,
+                            cy: t.cy,
+                            cz: t.cz,
+                            nx,
+                            ny,
+                            nz,
+                            surfaceFlags: t.surfaceFlags,
+                          });
+                          const rA = t.ax * t.ax + t.ay * t.ay + t.az * t.az;
+                          const rB = t.bx * t.bx + t.by * t.by + t.bz * t.bz;
+                          const rC = t.cx * t.cx + t.cy * t.cy + t.cz * t.cz;
+                          if (rA > maxCollRadiusSq) maxCollRadiusSq = rA;
+                          if (rB > maxCollRadiusSq) maxCollRadiusSq = rB;
+                          if (rC > maxCollRadiusSq) maxCollRadiusSq = rC;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        const tagBoundingRadius = readFinite(metaOff + 0x04, 0);
+        const meshBoundingRadius = maxCollRadiusSq > 0 ? Math.sqrt(maxCollRadiusSq) : 0;
+        const collBoundingRadius =
+          tagBoundingRadius > 0 || meshBoundingRadius > 0
+            ? Math.fround(Math.max(tagBoundingRadius, meshBoundingRadius))
+            : undefined;
 
         palette.push({
           datum: vehiDatum,
@@ -3020,6 +3203,8 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
               ? computePhysicsMassPointClearance(physics)
               : (physics?.groundClearance ?? 0),
           localBounds: computeVehicleLocalBounds({ physics, type: vehicleType }),
+          collTriangles: collTriangles.length > 0 ? collTriangles : undefined,
+          collBoundingRadius,
           defaultAccelerationScale: readFinite(metaOff + 0x20, 1.0),
           occupantDamagePassthroughScale: readFinite(metaOff + 0x184, 0.0),
         });
@@ -5086,6 +5271,7 @@ export class SbspFloorSampler {
     includeWalkableFloors = true,
     dynamicCapsules?: readonly DynamicCapsuleObstacle[],
     prevGroundNormal?: CeilingNormal,
+    dynamicVehicles?: readonly DynamicVehicleCollObstacle[],
   ): PillCollisionResult {
     const MAX_PRIMS_PER_TYPE = 256; // FUN_004ee4f0 per-type primitive buffer cap
     const LEDGE_DOT_THRESHOLD = Math.fround(0.053333335); // 0x3d5a740e = 1.6 / 30
@@ -5097,7 +5283,8 @@ export class SbspFloorSampler {
       (this.wallTriangles.length === 0 &&
         this.ceilingTriangles.length === 0 &&
         this.triangles.length === 0 &&
-        (!dynamicCapsules || dynamicCapsules.length === 0)) ||
+        (!dynamicCapsules || dynamicCapsules.length === 0) &&
+        (!dynamicVehicles || dynamicVehicles.length === 0)) ||
       radius <= 0
     ) {
       return {
@@ -5119,6 +5306,79 @@ export class SbspFloorSampler {
     const footOffset = radius;
     const headOffset = Math.max(radius, pillHeight - radius);
     const hasUpperSphere = headOffset > footOffset + 1e-6;
+
+    // Pre-transform broadphase-passing vehicle `coll` BSP triangles once per tick
+    // (`haloceded.exe:0x004efb00` / `0x004eeb40`, broadphase padded by +0.0625 wu).
+    const transformedVehicleTris: Array<Tri3Like & { source?: string; surfaceFlags?: number }> = [];
+    if (dynamicVehicles && dynamicVehicles.length > 0) {
+      const qCenterX = prevPos.x + sweepDisp.x * 0.5;
+      const qCenterY = prevPos.y + sweepDisp.y * 0.5;
+      const qCenterZ = prevPos.z + pillHeight * 0.5 + sweepDisp.z * 0.5;
+      const qRadius =
+        Math.hypot(sweepDisp.x, sweepDisp.y, sweepDisp.z) * 0.5 +
+        pillHeight * 0.5 +
+        radius +
+        BROADPHASE_PADDING;
+      for (let vi = 0; vi < dynamicVehicles.length; vi++) {
+        const veh = dynamicVehicles[vi];
+        if (!veh.triangles || veh.triangles.length === 0) continue;
+        const dx = qCenterX - veh.position.x;
+        const dy = qCenterY - veh.position.y;
+        const dz = qCenterZ - veh.position.z;
+        const maxR = qRadius + veh.boundingRadius;
+        if (dx * dx + dy * dy + dz * dz > maxR * maxR) continue;
+        const src = veh.objectId !== undefined ? `vehi:${veh.objectId}` : "vehi";
+        const px = veh.position.x;
+        const py = veh.position.y;
+        const pz = veh.position.z;
+        const fx = veh.forward.x;
+        const fy = veh.forward.y;
+        const fz = veh.forward.z;
+        const lx = veh.left.x;
+        const ly = veh.left.y;
+        const lz = veh.left.z;
+        const ux = veh.up.x;
+        const uy = veh.up.y;
+        const uz = veh.up.z;
+        for (let ti = 0; ti < veh.triangles.length; ti++) {
+          const lt = veh.triangles[ti];
+          const ax = px + fx * lt.ax + lx * lt.ay + ux * lt.az;
+          const ay = py + fy * lt.ax + ly * lt.ay + uy * lt.az;
+          const az = pz + fz * lt.ax + lz * lt.ay + uz * lt.az;
+          const bx = px + fx * lt.bx + lx * lt.by + ux * lt.bz;
+          const by = py + fy * lt.bx + ly * lt.by + uy * lt.bz;
+          const bz = pz + fz * lt.bx + lz * lt.by + uz * lt.bz;
+          const cx = px + fx * lt.cx + lx * lt.cy + ux * lt.cz;
+          const cy = py + fy * lt.cx + ly * lt.cy + uy * lt.cz;
+          const cz = pz + fz * lt.cx + lz * lt.cy + uz * lt.cz;
+          const nx = fx * lt.nx + lx * lt.ny + ux * lt.nz;
+          const ny = fy * lt.nx + ly * lt.ny + uy * lt.nz;
+          const nz = fz * lt.nx + lz * lt.ny + uz * lt.nz;
+          transformedVehicleTris.push({
+            minX: Math.min(ax, bx, cx) - 1e-4,
+            maxX: Math.max(ax, bx, cx) + 1e-4,
+            minY: Math.min(ay, by, cy) - 1e-4,
+            maxY: Math.max(ay, by, cy) + 1e-4,
+            minZ: Math.min(az, bz, cz) - 1e-4,
+            maxZ: Math.max(az, bz, cz) + 1e-4,
+            ax,
+            ay,
+            az,
+            bx,
+            by,
+            bz,
+            cx,
+            cy,
+            cz,
+            nx,
+            ny,
+            nz,
+            source: src,
+            surfaceFlags: lt.surfaceFlags,
+          });
+        }
+      }
+    }
 
     let posX = prevPos.x;
     let posY = prevPos.y;
@@ -5301,7 +5561,7 @@ export class SbspFloorSampler {
         this.floorQueryStamp = 1;
       }
 
-      // 1. Ceiling/underside grid (capped at 256 primitives matching FUN_004ee4f0)
+      // 1. Ceiling/underside grid (capped at 256 AABB-overlapping primitives matching FUN_004ee4f0)
       if (this.ceilingTriangles.length > 0) {
         let ceilTested = 0;
         outerCeil: for (let cx = minCx; cx <= maxCx; cx++) {
@@ -5313,14 +5573,22 @@ export class SbspFloorSampler {
               const idx = bucket[b];
               if (this.ceilSeenStamps[idx] === this.ceilQueryStamp) continue;
               this.ceilSeenStamps[idx] = this.ceilQueryStamp;
+              const t = this.ceilingTriangles[idx];
+              if (
+                maxX < t.minX || minX > t.maxX ||
+                maxY < t.minY || minY > t.maxY ||
+                maxZ < t.minZ || minZ > t.maxZ
+              ) {
+                continue;
+              }
               ceilTested++;
-              testCapsuleTri(this.ceilingTriangles[idx], true);
+              testCapsuleTri(t, true);
             }
           }
         }
       }
 
-      // 2. Wall grid (capped at 256 primitives matching FUN_004ee4f0)
+      // 2. Wall grid (capped at 256 AABB-overlapping primitives matching FUN_004ee4f0)
       if (this.wallTriangles.length > 0) {
         let wallTested = 0;
         outerWall: for (let cx = minCx; cx <= maxCx; cx++) {
@@ -5334,6 +5602,13 @@ export class SbspFloorSampler {
               this.seenStamps[idx] = this.queryStamp;
               const t = this.wallTriangles[idx];
               if (t.nz < -1e-4) continue;
+              if (
+                maxX < t.minX || minX > t.maxX ||
+                maxY < t.minY || minY > t.maxY ||
+                maxZ < t.minZ || minZ > t.maxZ
+              ) {
+                continue;
+              }
               wallTested++;
               testCapsuleTri(t, false);
             }
@@ -5341,7 +5616,7 @@ export class SbspFloorSampler {
         }
       }
 
-      // 3. Floor grid (capped at 256 primitives matching FUN_004ee4f0)
+      // 3. Floor grid (capped at 256 AABB-overlapping primitives matching FUN_004ee4f0)
       if (includeWalkableFloors && this.triangles.length > 0) {
         let floorTested = 0;
         outerFloor: for (let cx = minCx; cx <= maxCx; cx++) {
@@ -5355,6 +5630,7 @@ export class SbspFloorSampler {
               this.floorSeenStamps[idx] = this.floorQueryStamp;
               const t = this.triangles[idx];
               if (t.nz < DEFAULT_MAX_WALKABLE_NORMAL_Z) continue;
+              if (maxX < t.minX || minX > t.maxX || maxY < t.minY || minY > t.maxY) continue;
               const triMinZ = Math.min(t.az, t.bz, t.cz) - 1e-4;
               const triMaxZ = Math.max(t.az, t.bz, t.cz) + 1e-4;
               if (maxZ < triMinZ || minZ > triMaxZ) continue;
@@ -5387,6 +5663,14 @@ export class SbspFloorSampler {
               );
             }
           }
+        }
+      }
+
+      // 3b. Dynamic vehicle `coll` BSP triangles (haloceded.exe:0x004efb00 / 0x004eeb40)
+      if (transformedVehicleTris.length > 0) {
+        for (let vi = 0; vi < transformedVehicleTris.length; vi++) {
+          const vt = transformedVehicleTris[vi];
+          testCapsuleTri(vt, vt.nz < -1e-4);
         }
       }
 
@@ -5943,6 +6227,10 @@ export class SbspFloorSampler {
               if (no + 0x40 > buf.length) {
                 break;
               }
+              const regionIdx = buf.readInt16LE(no + 0x20);
+              if (regionIdx < 0) {
+                continue; // FUN_004eeb40: skip nodes with region == -1
+              }
               const nodeBspCount = buf.readUInt32LE(no + 0x34);
               const nodeBspPtr = buf.readUInt32LE(no + 0x38);
               if (nodeBspCount === 0 || nodeBspPtr === 0) {
@@ -6203,6 +6491,369 @@ export class SbspFloorSampler {
       ny: bestNy,
       nz: bestNz,
       source: bestSource,
+    };
+  }
+
+  /**
+   * Tests whether a vertical biped capsule `[footPos.z + radius, footPos.z + height - radius]`
+   * overlaps any static world wall or ceiling triangle (`FUN_004edba0` / `FUN_004ef980`).
+   */
+  doesCapsuleOverlapWorld(
+    footPos: Vec3,
+    radius = DEFAULT_BIPED_RADIUS,
+    height = DEFAULT_STANDING_HEIGHT,
+  ): boolean {
+    if (radius <= 0) return false;
+    const z0 = footPos.z + radius;
+    const z1 = footPos.z + Math.max(radius, height - radius);
+    const radiusSq = radius * radius - 1e-6;
+    const minCx = Math.floor((footPos.x - radius) / WALL_GRID_CELL_SIZE);
+    const maxCx = Math.floor((footPos.x + radius) / WALL_GRID_CELL_SIZE);
+    const minCy = Math.floor((footPos.y - radius) / WALL_GRID_CELL_SIZE);
+    const maxCy = Math.floor((footPos.y + radius) / WALL_GRID_CELL_SIZE);
+
+    if (this.wallTriangles.length > 0) {
+      const wStamp = ++this.queryStamp;
+      if (wStamp >= 0x7fffffff) {
+        this.seenStamps.fill(0);
+        this.queryStamp = 1;
+      }
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        for (let cy = minCy; cy <= maxCy; cy++) {
+          const bucket = this.wallGrid.get(packCellKey(cx, cy));
+          if (!bucket) continue;
+          for (let b = 0; b < bucket.length; b++) {
+            const idx = bucket[b];
+            if (this.seenStamps[idx] === this.queryStamp) continue;
+            this.seenStamps[idx] = this.queryStamp;
+            const t = this.wallTriangles[idx];
+            if (
+              footPos.x + radius < t.minX || footPos.x - radius > t.maxX ||
+              footPos.y + radius < t.minY || footPos.y - radius > t.maxY ||
+              z1 + radius < t.minZ || z0 - radius > t.maxZ
+            ) {
+              continue;
+            }
+            const cp = this.closestPointVerticalSegmentToTri(footPos.x, footPos.y, z0, z1, t);
+            if (cp.distSq < radiusSq) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+
+    if (this.ceilingTriangles.length > 0) {
+      const cStamp = ++this.ceilQueryStamp;
+      if (cStamp >= 0x7fffffff) {
+        this.ceilSeenStamps.fill(0);
+        this.ceilQueryStamp = 1;
+      }
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        for (let cy = minCy; cy <= maxCy; cy++) {
+          const bucket = this.ceilingGrid.get(packCellKey(cx, cy));
+          if (!bucket) continue;
+          for (let b = 0; b < bucket.length; b++) {
+            const idx = bucket[b];
+            if (this.ceilSeenStamps[idx] === this.ceilQueryStamp) continue;
+            this.ceilSeenStamps[idx] = this.ceilQueryStamp;
+            const t = this.ceilingTriangles[idx];
+            if (
+              footPos.x + radius < t.minX || footPos.x - radius > t.maxX ||
+              footPos.y + radius < t.minY || footPos.y - radius > t.maxY ||
+              z1 + radius < t.minZ || z0 - radius > t.maxZ
+            ) {
+              continue;
+            }
+            const cp = this.closestPointVerticalSegmentToTri(footPos.x, footPos.y, z0, z1, t);
+            if (cp.distSq < radiusSq) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * Tests whether a vertical biped capsule `[footPos.z + radius, footPos.z + height - radius]`
+   * penetrates a vehicle's transformed `coll` BSP triangles (`FUN_004ee9f0`).
+   */
+  doesCapsuleOverlapVehicle(
+    footPos: Vec3,
+    radius: number,
+    height: number,
+    veh: DynamicVehicleCollObstacle,
+  ): boolean {
+    if (!veh.triangles || veh.triangles.length === 0 || radius <= 0) return false;
+    const midZ = footPos.z + height * 0.5;
+    const maxR = veh.boundingRadius + height * 0.5 + radius + BROADPHASE_PADDING;
+    const dx = footPos.x - veh.position.x;
+    const dy = footPos.y - veh.position.y;
+    const dz = midZ - veh.position.z;
+    if (dx * dx + dy * dy + dz * dz > maxR * maxR) {
+      return false;
+    }
+
+    const z0 = footPos.z + radius;
+    const z1 = footPos.z + Math.max(radius, height - radius);
+    const radiusSq = radius * radius - 1e-6;
+
+    const px = veh.position.x;
+    const py = veh.position.y;
+    const pz = veh.position.z;
+    const fx = veh.forward.x;
+    const fy = veh.forward.y;
+    const fz = veh.forward.z;
+    const lx = veh.left.x;
+    const ly = veh.left.y;
+    const lz = veh.left.z;
+    const ux = veh.up.x;
+    const uy = veh.up.y;
+    const uz = veh.up.z;
+
+    for (let i = 0; i < veh.triangles.length; i++) {
+      const lt = veh.triangles[i];
+      const ax = px + fx * lt.ax + lx * lt.ay + ux * lt.az;
+      const ay = py + fy * lt.ax + ly * lt.ay + uy * lt.az;
+      const az = pz + fz * lt.ax + lz * lt.ay + uz * lt.az;
+      const bx = px + fx * lt.bx + lx * lt.by + ux * lt.bz;
+      const by = py + fy * lt.bx + ly * lt.by + uy * lt.bz;
+      const bz = pz + fz * lt.bx + lz * lt.by + uz * lt.bz;
+      const cx = px + fx * lt.cx + lx * lt.cy + ux * lt.cz;
+      const cy = py + fy * lt.cx + ly * lt.cy + uy * lt.cz;
+      const cz = pz + fz * lt.cx + lz * lt.cy + uz * lt.cz;
+      const minX = Math.min(ax, bx, cx);
+      const maxX = Math.max(ax, bx, cx);
+      if (footPos.x + radius < minX || footPos.x - radius > maxX) continue;
+      const minY = Math.min(ay, by, cy);
+      const maxY = Math.max(ay, by, cy);
+      if (footPos.y + radius < minY || footPos.y - radius > maxY) continue;
+      const minZ = Math.min(az, bz, cz);
+      const maxZ = Math.max(az, bz, cz);
+      if (z1 + radius < minZ || z0 - radius > maxZ) continue;
+      const nx = fx * lt.nx + lx * lt.ny + ux * lt.nz;
+      const ny = fy * lt.nx + ly * lt.ny + uy * lt.nz;
+      const nz = fz * lt.nx + lz * lt.ny + uz * lt.nz;
+      const cp = this.closestPointVerticalSegmentToTri(footPos.x, footPos.y, z0, z1, {
+        minX, maxX, minY, maxY, minZ, maxZ,
+        ax, ay, az, bx, by, bz, cx, cy, cz,
+        nx, ny, nz,
+      });
+      if (cp.distSq < radiusSq) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 2-pass 27-point safe-exit placement matching `haloceded.exe:0x0050cdf0` / `0x0050c520`:
+   * - Pass 1: centered at seat exit marker (`exitOrigin`), scaled by `2 * radius` (`0.4` wu).
+   * - Pass 2: centered at `vehicleCenter`, scaled by `vehObstacle.boundingRadius`.
+   * Validates BSP bounds/floor, static pill fit + 17-direction nudge, vertical capsule
+   * headroom, vehicle `coll` non-penetration, and bidirectional LOS raycasts.
+   */
+  findSafeVehicleExitPosition(
+    exitOrigin: Vec3,
+    vehicleCenter: Vec3,
+    forward: Vec3,
+    vehObstacle: DynamicVehicleCollObstacle | null,
+    radius = DEFAULT_BIPED_RADIUS,
+    height = DEFAULT_STANDING_HEIGHT,
+  ): Vec3 {
+    const INV_SQRT2 = Math.SQRT1_2;
+    const INV_SQRT3 = 1 / Math.sqrt(3);
+    // Exact 27-point local-basis fallback order (`haloceded.exe:0x00557fa8` / `haloce.exe:0x005fcc68`):
+    // origin -> +fwd -> +up (roof) -> fwd/upper diags -> fwd/horiz diags -> ±left-up ->
+    // -fwd -> ±left (opposite side) -> rear/upper diags -> downward hemisphere.
+    const OFFSETS_27: ReadonlyArray<readonly [number, number, number]> = [
+      [0, 0, 0],
+      [1, 0, 0],
+      [0, 0, 1],
+      [INV_SQRT2, 0, INV_SQRT2],
+      [INV_SQRT3, INV_SQRT3, INV_SQRT3],
+      [INV_SQRT3, -INV_SQRT3, INV_SQRT3],
+      [INV_SQRT2, INV_SQRT2, 0],
+      [INV_SQRT2, -INV_SQRT2, 0],
+      [0, INV_SQRT2, INV_SQRT2],
+      [0, -INV_SQRT2, INV_SQRT2],
+      [-1, 0, 0],
+      [0, 1, 0],
+      [0, -1, 0],
+      [-INV_SQRT2, INV_SQRT2, 0],
+      [-INV_SQRT2, -INV_SQRT2, 0],
+      [-INV_SQRT2, 0, INV_SQRT2],
+      [-INV_SQRT3, INV_SQRT3, INV_SQRT3],
+      [-INV_SQRT3, -INV_SQRT3, INV_SQRT3],
+      [0, 0, -1],
+      [INV_SQRT2, 0, -INV_SQRT2],
+      [INV_SQRT3, INV_SQRT3, -INV_SQRT3],
+      [INV_SQRT3, -INV_SQRT3, -INV_SQRT3],
+      [0, INV_SQRT2, -INV_SQRT2],
+      [0, -INV_SQRT2, -INV_SQRT2],
+      [-INV_SQRT2, 0, -INV_SQRT2],
+      [-INV_SQRT3, INV_SQRT3, -INV_SQRT3],
+      [-INV_SQRT3, -INV_SQRT3, -INV_SQRT3],
+    ];
+    // 17 world-space nudge directions (`haloceded.exe:0x005ad4f0`):
+    // 8 horizontal cardinal/diagonals -> +Z -> 8 upper-hemisphere diagonals.
+    const NUDGE_17: ReadonlyArray<readonly [number, number, number]> = [
+      [1, 0, 0],
+      [-1, 0, 0],
+      [0, 1, 0],
+      [0, -1, 0],
+      [INV_SQRT2, INV_SQRT2, 0],
+      [INV_SQRT2, -INV_SQRT2, 0],
+      [-INV_SQRT2, INV_SQRT2, 0],
+      [-INV_SQRT2, -INV_SQRT2, 0],
+      [0, 0, 1],
+      [INV_SQRT2, 0, INV_SQRT2],
+      [-INV_SQRT2, 0, INV_SQRT2],
+      [0, INV_SQRT2, INV_SQRT2],
+      [0, -INV_SQRT2, INV_SQRT2],
+      [INV_SQRT3, INV_SQRT3, INV_SQRT3],
+      [INV_SQRT3, -INV_SQRT3, INV_SQRT3],
+      [-INV_SQRT3, INV_SQRT3, INV_SQRT3],
+      [-INV_SQRT3, -INV_SQRT3, INV_SQRT3],
+    ];
+
+    // Flatten forward onto XY plane (`FUN_0050cdf0`), up = (0, 0, 1), left = (-fy, fx, 0).
+    const fLen = Math.hypot(forward.x, forward.y);
+    const fx = fLen > 1e-4 ? forward.x / fLen : 1;
+    const fy = fLen > 1e-4 ? forward.y / fLen : 0;
+    const lx = -fy;
+    const ly = fx;
+
+    const nudgeScale = 2 * radius;
+    const WALKABLE_NUDGE_COS = 0.76604444; // cos(40 deg)
+
+    const isInsideValidBsp = (foot: Vec3): boolean => {
+      const b = this.stats.sbspBounds;
+      if (b) {
+        if (
+          foot.x < b.minX || foot.x > b.maxX ||
+          foot.y < b.minY || foot.y > b.maxY ||
+          foot.z < b.minZ - 0.5 || foot.z > b.maxZ
+        ) {
+          return false;
+        }
+      }
+      if (this.triangles.length > 0) {
+        const floor = this.sampleFloorZ(foot.x, foot.y, foot.z + 2.0, 2.0);
+        if (floor === null) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const isBidirectionalLosClear = (candCenter: Vec3): boolean => {
+      const hitOut = this.raycastWorld(vehicleCenter, candCenter);
+      if (hitOut !== null) return false;
+      const hitIn = this.raycastWorld(candCenter, vehicleCenter);
+      if (hitIn !== null) return false;
+      return true;
+    };
+
+    const validateFoot = (foot: Vec3): boolean => {
+      if (!isInsideValidBsp(foot)) return false;
+      if (this.doesCapsuleOverlapWorld(foot, radius, height)) return false;
+      if (!this.hasStandingHeadroom(foot, radius, height)) return false;
+      if (vehObstacle && this.doesCapsuleOverlapVehicle(foot, radius, height, vehObstacle)) {
+        return false;
+      }
+      const candCenter: Vec3 = { x: foot.x, y: foot.y, z: foot.z + radius };
+      if (!isBidirectionalLosClear(candCenter)) return false;
+      return true;
+    };
+
+    const runPass = (center: Vec3, scale: number): Vec3 | null => {
+      for (let i = 0; i < OFFSETS_27.length; i++) {
+        const [ox, oy, oz] = OFFSETS_27[i];
+        const candCenter: Vec3 = {
+          x: center.x + (fx * ox + lx * oy) * scale,
+          y: center.y + (fy * ox + ly * oy) * scale,
+          z: center.z + oz * scale,
+        };
+        const foot: Vec3 = {
+          x: candCenter.x,
+          y: candCenter.y,
+          z: candCenter.z - radius,
+        };
+
+        if (validateFoot(foot)) {
+          return {
+            x: Math.fround(foot.x),
+            y: Math.fround(foot.y),
+            z: Math.fround(foot.z),
+          };
+        }
+
+        // If the candidate failed due to static overlap, try 17-direction world-space nudge (`FUN_004f0ab0`).
+        if (this.doesCapsuleOverlapWorld(foot, radius, height)) {
+          let fallbackNudge: Vec3 | null = null;
+          for (let n = 0; n < NUDGE_17.length; n++) {
+            const [nx, ny, nz] = NUDGE_17[n];
+            const nudgedFoot: Vec3 = {
+              x: foot.x + nx * nudgeScale,
+              y: foot.y + ny * nudgeScale,
+              z: foot.z + nz * nudgeScale,
+            };
+            if (!validateFoot(nudgedFoot)) continue;
+            const fl = this.sampleFloor(nudgedFoot.x, nudgedFoot.y, nudgedFoot.z + 0.05, nudgeScale);
+            if (fl && fl.nz > WALKABLE_NUDGE_COS) {
+              return {
+                x: Math.fround(nudgedFoot.x),
+                y: Math.fround(nudgedFoot.y),
+                z: Math.fround(nudgedFoot.z),
+              };
+            }
+            if (!fallbackNudge) {
+              fallbackNudge = nudgedFoot;
+            }
+          }
+          if (fallbackNudge) {
+            return {
+              x: Math.fround(fallbackNudge.x),
+              y: Math.fround(fallbackNudge.y),
+              z: Math.fround(fallbackNudge.z),
+            };
+          }
+        }
+      }
+      return null;
+    };
+
+    // Pass 1: centered at seat exit marker lower-sphere center, scaled by 2 * r (0.4 wu).
+    const pass1Center: Vec3 = {
+      x: exitOrigin.x,
+      y: exitOrigin.y,
+      z: exitOrigin.z + radius,
+    };
+    const pass1 = runPass(pass1Center, 2 * radius);
+    if (pass1) return pass1;
+
+    // Pass 2: centered at vehicle world bounding center, scaled by vehicle bounding radius.
+    const vehRadius = vehObstacle ? vehObstacle.boundingRadius : 1.5;
+    const pass2 = runPass(vehicleCenter, vehRadius);
+    if (pass2) return pass2;
+
+    // Final fallback: roof above vehicle center if exitOrigin is blocked by LOS, else exitOrigin.
+    const exitCenter: Vec3 = { x: exitOrigin.x, y: exitOrigin.y, z: exitOrigin.z + radius };
+    if (!isBidirectionalLosClear(exitCenter)) {
+      return {
+        x: Math.fround(vehicleCenter.x),
+        y: Math.fround(vehicleCenter.y),
+        z: Math.fround(vehicleCenter.z + vehRadius),
+      };
+    }
+    return {
+      x: Math.fround(exitOrigin.x),
+      y: Math.fround(exitOrigin.y),
+      z: Math.fround(exitOrigin.z),
     };
   }
 }

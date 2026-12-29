@@ -1771,7 +1771,8 @@ export function decodeVehicleUpdate05(buf: Uint8Array): VehicleUpdate05 | null {
 
 export interface UnitVehicleEnterExit09 {
   objectIndex: number; // 9b (1-based biped network object_index)
-  isExiting: boolean; // 1b immediate_exit flag (false = animated exit FUN_0056fb70, true = immediate detach FUN_0056fd40)
+  isExiting?: boolean; // 1b immediate_exit flag (false = animated exit FUN_0056fb70, true = immediate detach FUN_0056fd40)
+  immediateExit?: boolean; // alias for isExiting (haloceded.exe FUN_0051e300)
 }
 
 /**
@@ -1783,11 +1784,14 @@ export interface UnitVehicleEnterExit09 {
  * (`haloceded.exe` `FUN_00473940` sends ONLY `0x0a` `action_type = 8` on enter).
  */
 export function encodeUnitVehicleEnterExit09(u: UnitVehicleEnterExit09): Buffer {
+  const immediate = Boolean(u.immediateExit ?? u.isExiting ?? false);
   return frameBitstreamPacket(MSG_UNIT_VEHICLE_ENTER_EXIT, 0, (w) => {
     w.writeBits(u.objectIndex & 0x1ff, 9);
-    w.writeBoolean(u.isExiting);
+    w.writeBoolean(immediate);
   });
 }
+
+export const encodeUnitVehicleExit09 = encodeUnitVehicleEnterExit09;
 
 export function decodeUnitVehicleEnterExit09(buf: Uint8Array): UnitVehicleEnterExit09 | null {
   const hdr = parseBitstreamHeader(buf);

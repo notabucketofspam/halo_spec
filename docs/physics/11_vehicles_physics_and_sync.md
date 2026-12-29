@@ -188,24 +188,51 @@ Confirmed string anchors in `haloceded.exe`:
 ## 3. 30 Hz Vehicle Physics, Collision & Splatters
 
 - **Simulation Rate:** Fixed `30 Hz` (`TICK_DT = 1/30`, `0x3d088889`).
-- **Mass-Point Integration (Pseudocode):**
-  ```text
-  for each mass_point mp in phys.mass_points:
-      world_pos = veh.pos + veh.rot * mp.position
-      point_vel = veh.vel + cross(veh.ang_vel, world_pos - veh.pos)
-      if mp.pmp_index >= 0 and (pmp.flags & 0x40):  // antigravity (Ghost, Banshee)
-          dist = raycast_ground(world_pos, down, pmp.ag_height)
-          if dist < pmp.ag_height:
-              apply_spring_damp(pmp.ag_strength, pmp.ag_height - dist, pmp.ag_damp_frac)
-      if collides_with_world(world_pos, mp.radius):
-          apply_ground_friction(phys.ground_friction, phys.ground_damp_frac)
-  integrate(veh.vel, veh.ang_vel, phys.gravity_scale, phys.air_friction)
-  ```
-- **Class Behavior:**
-  - **Warthog (`human_jeep`):** 4 wheel `mass_points` (`mp[11..14]`) linked to `front`/`back` `powered_mass_points` (`flags=0x1`), high turn angle (`±30.0`), `speed_acceleration = 0.0028`.
-  - **Scorpion (`human_tank`):** High mass (`20000.0`), tread `mass_points` linked to `left`/`right` `powered_mass_points` (`flags=0x1`), `max_forward_speed = 0.14`, `turn_rate = 2.0`.
-  - **Ghost (`alien_scout`):** Low mass (`2000.0`), 2 antigravity PMPs (`ag_height = 0.75`, `ag_strength = 1.5`), strafe/hover movement.
-  - **Banshee (`alien_fighter`):** Antigravity body (`0.75`) + wing (`0.25`) PMPs, pitch-driven flight thrust (`max_forward_speed = 0.22`).
+- **Exact Per-Tick Integration Order (`[Verified: haloceded.exe:0x00522e40, 0x004f0df0, 0x004f1180, 0x004f1400, 0x004f1540, 0x004f1600, 0x004f3030, 0x004f3120, 0x004f2350, 0x004f2a00, 0x004f4da0, 0x004f4cb0, 0x004f4c30; haloce.exe:0x005745f0, 0x0050adc0, 0x0050b150, 0x0050b5d0, 0x0050d0f0, 0x0050c320, 0x0050ed70, 0x0050ec00]` — 1:1 Client/Server Parity):**
+  1. **Attachment & Brake/Slide Flags (`0x00522e40` / `0x005745f0`):** If attached (`obj+0x11c != -1`), zeroes `vel`/`ang_vel`, clears `obj+0x10 &= ~0x20`, and skips physics. Updates `obj+0x4cc` bit `2` (primary/slide) and bit `3` (braking: handbrake or opposite throttle when `vehi+0x2f0 & 0x10`). Computes yaw aim error `yaw_err = atan2(dot(aim, left), dot(aim, forward))`.
+  2. **Flip Override (`0x00522e40` / `0x005745f0`):** If `obj+0x4cc & 0x10`, clears `obj+0x10 &= ~0x20` and directly writes flip `ang_vel` (max `30` ticks or until `up.z >= 0.9f`).
+  3. **Control Smoothing (`0x004f4da0`→`0x004f4cb0` & `0x004f4c30` / `0x0050ed70` & `0x0050ec00`):** Smooths throttle (`obj+0x4d4`) and slide (`obj+0x4d8`) toward desired inputs (`obj+0x278`/`0x27c`, or `0.0` when braking) using `vehi+0x2f8..0x304` (`max_fwd`, `max_rev`, `accel`, `decel`). For `human_tank`, smooths steering (`obj+0x4dc`) via `0x004f4da0` toward `clamp(yaw_err * 2/π, -1, 1) * max_fwd` with rate multiplier `2.0` (`0.0` if throttle is `0`). For all other types, clamps `±yaw_err` (negated in reverse) to `[max_right_turn, max_left_turn] * (π/180)` and steps `obj+0x4dc` via `0x004f4c30` by `vehi+0x314 * (π/180) * (1/30)`.
+  4. **Sleep-Wake Gate (`0x00522e40` / `0x005745f0`):** Clears `obj+0x10 &= ~0x20` if any control matching `vehi+0x2f0` mask is non-zero (`&1` throttle `+0x4d4`, `&2` steer `+0x4dc`, `&4` hover/power `+0x338`, `&8` `+0x33c`, `&0x20` slide `+0x4d8`). If `(obj+0x10 & 0x20) != 0` (at rest), skips physics and runs the 15-tick settle decay (`0x005266d0` / `0x00577e70`) + suspension (`0x005270c0`) while `obj+0x4ce > 0`.
+  5. **Vehicle-Type Force/Torque & PMP Setup (`vehi+0x2f4` switch):**
+     - `0` **`human_tank` (`0x00524ab0` / `0x00576250`):** 2 PMPs (`left = throttle - steer`, `right = throttle + steer`), identity quaternions, no extra external `F`/`τ`.
+     - `1` **`human_jeep` (`0x00524c20` / `0x005763c0`):** 2 PMPs (`front` = Z-rotation quaternion `+steer/2`, `back` = `-steer/2`, both driven by smoothed throttle `obj+0x4d4`); no extra external `F`/`τ` — all steering, traction, and lateral grip come solely from the 2-PMP wheel quaternions and `phys` mass-point anisotropic friction (`0x004f1540`).
+     - `4` **`alien_scout` / Ghost (`0x00525420` / `0x00576bc0`):** Sets all PMP antigrav power scalars (`pmp+0x18`) to `vehi+0x338` (`0.0` unoccupied, ramps to `1.0` occupied), identity PMP quaternions. When `submersion < 0.5` and `up.z > -0.2`, adds external hover thrust (scaled by `vehi+0x300` accel, `0.8×` max speed when braking, attenuated when grounded with `|yaw_err| > π/4`), yaw torque (`sqrt(|yaw_err| * 0.0069813174)`, delta clamped `±0.0034906587` × `phys+0x58`), upright pitch/roll leveling torque when `hover_frac < 1.0`, and braking pitch-up/lift impulse; ramps `hover_frac` (`obj+0x4ec`) by `±0.1`/tick from antigrav hit fraction × `max(up.z, 0.4)`.
+     - `5` **`alien_fighter` / Banshee (`0x00525e30` → `0x00525eb0` / `0x005775d0`):** Sets both PMP antigrav power scalars (`pmp+0x18`) to `vehi+0x338`, computes forward thrust via `0x005249e0` (`speed_accel`/`speed_decel`), and applies aim-alignment torque (bank roll from `vehi+0x308`) scaled by average inertia `((Ixx+Iyy+Izz)/3) * hover_power`.
+  6. **Mass-Point Solver (`0x004f1180` / `0x0050b150`):**
+     - **COM-Shifted Physics Transform (`0x004f0df0` / `0x0050adc0`):** Builds `real_matrix4x3` from object orientation/position and shifts its translation by **`-phys.center_of_mass`** (`-(phys+0x0c..0x14)`), so each mass point's world position is `p = obj.pos + R * (mp.pos - phys.center_of_mass)` and lever arm is `r = p - obj.pos`.
+     - **Per-Mass-Point Forces (`0x004f1600` / `0x0050b5d0`):** Initializes `F_total = (0, 0, -g * phys.gravity_scale * phys.mass)` and `τ_total = (0, 0, 0)`. For each mass point:
+       - Computes `v_mp = vel + ang_vel × r` and sets `mp_flags |= 1` if `||v_mp||² < 0.0011111111f` (`(1/30)²`).
+       - **Ground Contact (`0x004f1400`, sphere radius `mp+0x68`, mask `0xc0a0`):** If `penetration > 0`, sets `mp_flags |= 2` (and `|= 4` if hit surface has breakable flag `0x08` or is a non-scenery dynamic object). Applies normal spring-damper `F_n = ((pen / ground_depth) * g - dot(n, v_mp) * ground_damp_frac) * mass`, tangential ground friction `-(ground_friction * mp.mass) * v_t`, powered drive force if `pmp.flags & 1` (scaled by `FUN_004f0d70(n.z, k0, k1)² * clamp(dot(n, mp_up), 0, 1)²`), and anisotropic friction (`0x004f1540` with `mp+0x5c` type, `mp+0x60` parallel, `mp+0x64` normal).
+       - **Air Friction:** `-(mp.mass * phys.air_friction) * v_mp` passed through `0x004f1540`.
+       - **Antigravity Raycast (`pmp.flags & 0x40`, Ghost/Banshee):** Raycasts from `p` along world `-Z` (`0x005561dc = (0, 0, -1)`) with length **`pmp.ag_height (+0x2c) + mp.radius (+0x68)`** (`0x004ef1c0`, mask `0xc0a0`). Effective hover clearance is `h = (ag_height + mp.radius) * hit_t - mp.radius`; compression is `c = (h <= 0) ? 1.0 : (1.0 - h / ag_height)`; applies **quadratic** spring-damper `F_ag = (c² * g - dot(hit_n, v_mp) * ag_damp_frac) * pmp_power * ag_strength * mass * FUN_004f0d70(mp_up.z, ag_k0, ag_k1)` along `hit_n` and sets `mp_flags |= 0x10`.
+       - Accumulates `F_total += F_mp` and `τ_total += r × F_mp`.
+     - **External Accumulators:** Adds and zeroes vehicle-vs-vehicle accumulators (`obj+0x508..0x51c`) plus vehicle-type external `F`/`τ`.
+  7. **Velocity/Orientation Integration, 4-Pass BSP Sweep & Sleep Evaluation (`0x004f3120` / `0x0050d0f0`):**
+     - `a = F_total / phys.mass`, `vel += a`, `pos_next = pos + vel`.
+     - World inverse inertia `I_w⁻¹ = R * I_local⁻¹ * Rᵀ` (`phys+0x60 + 0x24`), `α = I_w⁻¹ * τ_total`, `ang_vel += α`.
+     - Rotates `(forward, up)` by `ang_vel` via `0x004f3030` (Rodrigues rotation by `||ang_vel||` around `normalize(ang_vel)`, then Gram-Schmidt orthonormalizes `up` against `forward`).
+     - Runs up to **4** swept-raycast BSP anti-tunneling passes (`0x004ef1c0`, mask `0xc0a1`) from each mass point's old world pos to its new COM-shifted world pos; on earliest hit `t`, pulls back `t' = max(0, t - 0.0078125 / |dot(n, disp)|)` (fallback `0.03125`), clips inward velocity `vel += (t' - 1) * dot(n, vel) * n`, scales `ang_vel *= t'`, re-rotates `(forward, up)`, and commits via `0x004df9f0` / `0x004f8ad0`.
+     - Updates `obj+0x10` flags (`0x02` ground, `0x04/0x08/0x10` water, `0x20` at-rest sleep).
+  8. **Object-vs-Object Collision (`0x004f2350` / `0x0050c320`):** Resolves biped splatters (`0x004f24b0`) and vehicle-vs-vehicle mass-point sphere separation (`0x004f2a00`, `F = 2 * (g / 0.2) * ((r1 + r2 - d) * 0.5) * sqrt(m1 * m2)`, accumulated into `obj+0x508..0x51c` on both vehicles).
+  9. **Post-Solver Hooks (`0x00522e40` / `0x005745f0`):** Suspension animation (`0x005270c0`), environment hit damage (`0x00526e80`), ground/airborne counters (`0x00527590`), sleep timer init (`obj+0x4ce = 15` when `obj+0x10 & 0x20`), flight altitude soft clamp for planes/fighters (`(1 << type) & 0x28`), and terminal-velocity occupant damage.
+
+> **Rest-Height Vertical Offset Note (Ghost / Banshee ~0.05 wu):** Three exact `phys`/antigrav details govern resting Z: (1) `0x004f0df0` shifts all mass points by `-phys.center_of_mass` (`phys+0x0c..0x14`), (2) `0x004f1600` casts antigrav rays of length `ag_height + mp.radius` and subtracts `mp.radius` from the hit distance, and (3) antigrav spring force is **quadratic** (`c² * g`), with `pmp_power = vehi+0x338` equal to `0.0` when unoccupied (so unoccupied hover vehicles settle onto hull `mass_points` via `ground_depth = 0.15` rather than hovering).
+
+- **Unoccupied Sleep/Wake & `jpt!` Explosion Impulse (`[Verified: haloceded.exe:0x004f3120, 0x00522e40, 0x005266d0, 0x004dc790, 0x00523c10, 0x004f2a00]`):**
+  - **At-Rest Sleep Condition (`obj+0x10 |= 0x20` in `0x004f3120`):** Set **only** when ALL 7 conditions hold simultaneously:
+    1. Every mass point has `||v_mp||² < 0.0011111111f` (`(1/30)²`, `mp_flags & 1`).
+    2. At least **3** mass points have ground contact (`mp_flags & 2`).
+    3. Zero mass points touch a breakable or non-scenery dynamic object (`mp_flags & 4 == 0`).
+    4. `||vel||² < 0.0011111111f` (`(1/30)²` wu²/tick², `< 1.0` wu/s).
+    5. `||ang_vel||² < 0.0027415568f` (`(π/60)²` rad²/tick², `< π/2` rad/s).
+    6. `||F / m||² < 3.0864197e-07f` (`(1/1800)²` wu²/tick⁴, `< 0.5` wu/s²).
+    7. `||I⁻¹ τ||² < 3.0461742e-06f` (`(π/1800)²` rad²/tick⁴, `< π/2` rad/s²).
+  - **15-Tick Settle Decay (`0x005266d0` / `0x00577e70`):** When `obj+0x10 & 0x20` becomes set, `0x00522e40` sets `*(int16*)(obj + 0x4ce) = 15`. While sleeping and `obj+0x4ce > 0`, `0x005266d0` decrements `obj+0x4ce`, multiplies `vel` and `ang_vel` by **`0.835f`**, integrates `pos`/`(forward, up)`, and zeroes `vel`/`ang_vel` to `(0, 0, 0)` when `obj+0x4ce == 0`.
+  - **Wake Triggers (clear `obj+0x10 &= ~0x20`):**
+    - **`jpt!` Explosion Impulse (`0x004dc790` → `0x00523c10`):** Computes `dir = normalize(dmg_dir.x, dmg_dir.y, dmg_dir.z + 0.45f)`, `mag = (obje+0x20) * (jpt!+0x1f4) * (1/30)`, `impulse = dir * mag` (doubled `2×` when `jpt!+0x1c8 & 0x20` is set). `0x00523c10` adds `vel += impulse`, adds **`ang_vel += (world_up × impulse) * π`** (using **world `+Z` `(0, 0, 1)`** at `0x005a76a8 → 0x005561a4`, NOT vehicle local `up`), clears `obj+0x10 &= ~0x20`, and sets **`*(uint8*)(obj + 0x524) = 1`** to force an immediate `0x05` broadcast.
+    - **Vehicle-vs-Vehicle Collision (`0x004f2350` → `0x004f2a00`):** Active vehicles still test mass-point sphere overlap against sleeping vehicles; on contact, accumulates separation force/torque into `obj+0x508..0x51c` on both vehicles, clears `obj+0x10 &= ~0x20`, and sets `*(uint8*)(obj + 0x524) = 1`.
+    - **Driver Controls & Flip (`0x00522e40`):** Non-zero controls matching `vehi+0x2f0 & 0x2f` or active flip (`obj+0x4cc & 0x10`) clear `obj+0x10 &= ~0x20`.
+    - **Slope Gravity:** Cannot wake an already-sleeping vehicle (solver is skipped), but on steep slopes while awake, `||F / m||² >= 3.0864197e-07f` prevents sleep from engaging until the vehicle settles.
 - **Debug / Update Anchors in `haloceded.exe`:**
   - `0x00561cd4`: `debug_objects_vehicle_powered_mass_points` (cvar table entry `0x0059b288`, type `5` / bool, default `0`)
   - `0x00561724`: `collision_debug_flag_use_vehicle_physics`
@@ -283,7 +310,14 @@ From [HALO_CE_NETWORK_SPEC.md](../network/HALO_CE_NETWORK_SPEC.md) §5.1–§5.4
 | `local_player_vehicle_update_rate` | `0x005623f0` | `0x0059aeb8` | `0x0059a40c` | `15` (`0x0000000f`) | `2.0 Hz` (`0.5 s`) | `0x004d4da0` (read @ `0x004d4eb1`) |
 | `remote_player_vehicle_update_rate` | `0x0056232c` | `0x0059af08` | `0x0059a41c` | `15` (`0x0000000f`) | `2.0 Hz` (`0.5 s`) | `0x004d4600` (read @ `0x004d46ec`) |
 | `remote_player_vehicle_baseline_update_rate` | `0x00562300` | `0x0059af18` | `0x0059a420` | `90` (`0x0000005a`) | `0.333 Hz` (`3.0 s`) | *(no direct code xref in `haloceded.exe`)* |
-| `vehicle_incremental_rate` | `0x00561370` | `0x0059b7a8` | `0x0059a348` | `4` (`0x00000004`) | `7.5 Hz` (`0.133 s`) | read @ `0x005249b1` |
+| `vehicle_incremental_rate` | `0x00561370` | `0x0059b7a8` | `0x0059a348` | `4` (`0x00000004`) | `7.5 Hz` (`0.133 s`) | `0x00524990` (read @ `0x005249b1`) |
+
+**Verified `0x05` Unoccupied Vehicle Broadcast Scheduling & Delta Encoding (`[Verified: haloceded.exe:0x00524990, 0x00524430, 0x004d93e0]`):**
+- **Cadence & Immediate-Wake Predicate (`0x00524990`):** Returns `1` (send `0x05`) if `obj+0x0c` (`last_update_tick`) `== -1`, OR `game_time_globals->elapsed_ticks >= last_update_tick + vehicle_incremental_rate` (`4` ticks = `7.5 Hz`), OR **`*(uint8*)(obj + 0x524) == 1`** (set by `jpt!` impulse `0x00523c10` and vehicle-vs-vehicle collision `0x004f2a00`, bypassing the 4-tick throttle for an immediate next-tick broadcast).
+- **Packet Packing & Reliability (`0x00524430` → `0x004d93e0`):**
+  - When `use_new_vehicle_update_scheme` (`0x0059a425`) is non-zero and the vehicle has an active driver (`0x0051ec10`), incremental `0x05` (`param_4 == 1`) returns `0` (driven vehicles sync via `0x24`/`0x28`/`0x2a`).
+  - Packs `at_rest = (uint8)((*(uint32*)(obj + 0x10) >> 5) & 1)` as the leading boolean, followed by `pos` (`+0x5c..0x64`), `vel` (`+0x68..0x70`), `ang_vel` (`+0x8c..0x94`), `forward` (`+0x74..0x7c`), and `up` (`+0x80..0x88`).
+  - Delta-encodes against the baseline snapshot at `obj+0x528` via `0x004d93e0` on the **unreliable** incremental update stream (emitting `0` bits when unchanged at rest), clears `*(uint8*)(obj + 0x524) = 0`, and increments the 8-bit sequence counter `obj+0x527` (`0xff → 0`).
 
 **Other Vehicle Sync Anchors:**
 - `0x005622b8`: `use_new_vehicle_update_scheme`

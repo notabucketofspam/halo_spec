@@ -102,15 +102,26 @@ describe("Playtest Round 3 Fixes", () => {
     world.stepPlayer(0);
     const exitEvents = world.drainEvents();
     assert.ok(
-      exitEvents.some((e) => e.type === "vehicle_exited"),
-      "expected vehicle_exited event",
+      exitEvents.some((e) => e.type === "vehicle_exited" && e.immediateExit === false),
+      "expected animated vehicle_exited event (immediateExit=false)",
     );
     assert.equal(
       exitEvents.some((e) => e.type === "weapon_swapped"),
       false,
       "exiting vehicle with 0x4040 must not fall through into weapon_swapped",
     );
+    // Player stays attached during the 0x1b exit animation, then detaches on completion without a second 0x09.
+    assert.notEqual(p.vehicleId, null);
+    p.controlFlags = 0;
+    for (let i = 0; i < 20 && p.vehicleId !== null; i++) {
+      world.stepPlayer(0);
+    }
     assert.equal(p.vehicleId, null);
+    assert.equal(
+      world.drainEvents().some((e) => e.type === "vehicle_exited"),
+      false,
+      "0x1b completion must not emit a second vehicle_exited event",
+    );
     assert.equal(p.weaponIndex, initialWeaponSlot);
   });
 

@@ -569,7 +569,7 @@ describe("WorldState Vehicle Lifecycle Events, Splatter Attribution & Sync Caden
     assert.equal(entered.vehicleObjectIndex, veh.objectIndex);
     assert.equal(entered.seatIndex, 0);
 
-    // Exit vehicle
+    // Exit vehicle (animated 0x1b: emits 0x09 immediateExit=false immediately, detaches on timer completion)
     p.updateId = 25;
     p.prevControlFlags = 0;
     p.controlFlags = CONTROL_FLAG_ACTION;
@@ -580,9 +580,19 @@ describe("WorldState Vehicle Lifecycle Events, Splatter Attribution & Sync Caden
     assert.equal(exited.playerIndex, 0);
     assert.equal(exited.vehicleObjectIndex, veh.objectIndex);
     assert.equal(exited.seatIndex, 0);
-    assertClose(p.prevPosition.x, exited.exitPosition.x, 1e-5);
-    assertClose(p.prevPosition.y, exited.exitPosition.y, 1e-5);
+    assert.equal(exited.immediateExit, false);
+    // Complete 0x1b animation
+    p.controlFlags = 0;
+    for (let i = 0; i < 20 && p.vehicleId !== null; i++) {
+      world.stepPlayer(0);
+    }
+    assert.equal(p.vehicleId, null);
     assert.equal(p.prevUpdateId, 25);
+    assert.equal(
+      world.drainEvents().some((e) => e.type === "vehicle_exited"),
+      false,
+      "no second vehicle_exited on 0x1b completion",
+    );
 
     // Flip vehicle
     veh.up = { x: 0, y: 0, z: -1 };
