@@ -718,4 +718,210 @@ describe("Vehicle runtime simulation", () => {
     world.stepVehicles();
     assert.ok(veh.velocity.z < 0, `Expected downward soft-clamp above ceiling, got vz=${veh.velocity.z}`);
   });
+
+  it("blocks/slides Warthog into a vertical ledge/wall (floorZ jump > 1.0 wu) instead of snapping onto the roof", () => {
+    // Wall/ledge at x >= 5.0 with roof at z = 2.5 wu (jump > 1.0 wu) and a vertical wall plane at x = 5.0
+    const wallSampler = {
+      sampleFloor: (x: number) =>
+        x >= 5.0
+          ? { z: 2.5, nx: 0, ny: 0, nz: 1, surfaceFlags: 0 }
+          : { z: 0.0, nx: 0, ny: 0, nz: 1, surfaceFlags: 0 },
+      raycastWorld: (origin: { x: number; y: number; z: number }, end: { x: number; y: number; z: number }) => {
+        if (origin.x < 5.0 && end.x >= 5.0 && origin.z < 2.5) {
+          const t = (5.0 - origin.x) / (end.x - origin.x);
+          return {
+            t,
+            point: { x: 5.0, y: origin.y + (end.y - origin.y) * t, z: origin.z },
+            nx: -1,
+            ny: 0,
+            nz: 0,
+          };
+        }
+        return null;
+      },
+    };
+    const world = new WorldState(wallSampler as any);
+    const def = makeVehicleDef({
+      type: VEHICLE_TYPE_JEEP,
+      maxForwardSpeed: 0.275,
+      speedAcceleration: 0.01,
+    });
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 3.0, y: 0, z: 0 },
+      rotation: { yaw: 0.2, pitch: 0, roll: 0 },
+      vehicleDatum: def.datum,
+      def,
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    veh.occupants[0] = 0;
+    driver.vehicleId = veh.id;
+    driver.seatIndex = 0;
+    driver.yaw = 0.2;
+    driver.digitalThrottle = { forward: true, back: false, left: false, right: false };
+
+    for (let i = 0; i < 60; i++) {
+      world.stepVehicles();
+    }
+    // Must stay at ground floor level (never snap onto the z=2.5 roof) and slide along Y
+    assert.ok(veh.position.z < 1.0, `Warthog scaled the wall onto roof: z=${veh.position.z}`);
+    assert.ok(veh.position.x < 5.0, `Warthog penetrated past wall x=5.0: x=${veh.position.x}`);
+    assert.ok(veh.position.y > 0.2, `Warthog should slide along wall in +Y, got y=${veh.position.y}`);
+
+    // Also verify floor-only ledge rejection (without raycastWorld wall hit)
+    const ledgeOnlySampler = {
+      sampleFloor: (x: number) =>
+        x >= 5.0
+          ? { z: 2.0, nx: 0, ny: 0, nz: 1, surfaceFlags: 0 }
+          : { z: 0.0, nx: 0, ny: 0, nz: 1, surfaceFlags: 0 },
+    };
+    const world2 = new WorldState(ledgeOnlySampler as any);
+    const veh2 = world2.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 4.8, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: def.datum,
+      def,
+    });
+    const driver2 = world2.spawnPlayer(0, "Driver2", 0);
+    veh2.occupants[0] = 0;
+    driver2.vehicleId = veh2.id;
+    driver2.seatIndex = 0;
+    driver2.digitalThrottle = { forward: true, back: false, left: false, right: false };
+    veh2.throttle = 0.25;
+    for (let i = 0; i < 20; i++) {
+      world2.stepVehicles();
+    }
+    assert.ok(veh2.position.z < 1.0, `Warthog scaled floor-only ledge: z=${veh2.position.z}`);
+    assert.ok(veh2.position.x < 5.0, `Warthog entered ledge footprint: x=${veh2.position.x}`);
+  });
+
+  it("glides airborne Banshee gently with throttle == 0 instead of dropping at full -g", () => {
+    const world = new WorldState();
+    const def = makeVehicleDef({
+      type: VEHICLE_TYPE_BANSHEE,
+      maxForwardSpeed: 0.22,
+      speedAcceleration: 0.008,
+      speedDeceleration: 0.016,
+    });
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 4,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 10.0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: def.datum,
+      def,
+    });
+    const pilot = world.spawnPlayer(0, "Pilot", 0);
+    veh.occupants[0] = 0;
+    pilot.vehicleId = veh.id;
+    pilot.seatIndex = 0;
+    pilot.yaw = 0;
+    pilot.pitch = 0;
+    pilot.digitalThrottle = { forward: false, back: false, left: false, right: false };
+    // Start airborne with forward airspeed and throttle == 0
+    veh.throttle = 0;
+    veh.velocity = { x: Math.fround(0.2), y: 0, z: 0 };
+
+    const freeFallDrop30Ticks = 0.5 * 0.0035651773 * 30 * 30; // ~1.604 wu under full -g
+    for (let i = 0; i < 30; i++) {
+      world.stepVehicles();
+    }
+    const actualDrop = 10.0 - veh.position.z;
+    assert.ok(
+      actualDrop < freeFallDrop30Ticks * 0.35,
+      `Airborne Banshee dropped like a brick (${actualDrop.toFixed(3)} wu vs free-fall ${freeFallDrop30Ticks.toFixed(3)} wu)`,
+    );
+    assert.ok(veh.position.x > 3.0, `Airborne Banshee should preserve forward glide momentum, got x=${veh.position.x}`);
+    assert.ok(veh.velocity.z > -0.025, `Banshee glide sink rate too steep: vz=${veh.velocity.z}`);
+  });
+
+  it("sets exiting player velocity to 1x vehicle velocity (not 2x) when exiting a moving vehicle", () => {
+    const world = new WorldState();
+    const def = makeVehicleDef({
+      type: VEHICLE_TYPE_JEEP,
+      maxForwardSpeed: 0.275,
+      speedAcceleration: 0.01,
+      seats: [{ flags: 0x14, label: "W-driver", exitOffset: { x: 0, y: 0.6, z: 0.1 } }],
+    });
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 10, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: def.datum,
+      def,
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    veh.occupants[0] = 0;
+    driver.vehicleId = veh.id;
+    driver.seatIndex = 0;
+    veh.throttle = Math.fround(0.25);
+    veh.velocity = { x: Math.fround(0.25), y: 0, z: 0 };
+
+    // Press ACTION to exit the moving vehicle
+    driver.controlFlags = CONTROL_FLAG_ACTION;
+    driver.prevControlFlags = 0;
+    world.stepPlayer(0);
+    assert.equal(driver.vehicleId, null);
+    assertClose(driver.vx, 0.25, 1e-5);
+    assertClose(driver.vy, 0, 1e-5);
+    assertClose(driver.vz, 0, 1e-5);
+
+    // Subsequent stepVehicles() on the same tick must NOT push-launch the exiting player to 2x velocity
+    world.stepVehicles();
+    assertClose(driver.vx, 0.25, 1e-4);
+    assert.ok(driver.vx < 0.3, `Exiting player must not be launched at ~2x vehicle velocity, got vx=${driver.vx}`);
+    assert.ok(Math.abs(driver.vz) < 0.05, `Exiting player must not be catapulted upward, got vz=${driver.vz}`);
+  });
+
+  it("caps Warthog turn rate and preserves lateral inertia/drift on turns", () => {
+    const world = new WorldState();
+    const def = makeVehicleDef({
+      type: VEHICLE_TYPE_JEEP,
+      maxForwardSpeed: 0.275,
+      speedAcceleration: 0.0028,
+      maxLeftTurn: 30,
+      maxRightTurn: -30,
+      turnRate: 180,
+    });
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: def.datum,
+      def,
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    veh.occupants[0] = 0;
+    driver.vehicleId = veh.id;
+    driver.seatIndex = 0;
+    veh.throttle = Math.fround(0.275);
+    veh.velocity = { x: Math.fround(0.275), y: 0, z: 0 };
+    veh.steer = Math.fround(30 * (Math.PI / 180));
+    driver.digitalThrottle = { forward: true, back: false, left: true, right: false };
+
+    world.stepVehicles();
+    // Bounded angular velocity (no 0.052 rad/tick over-rotation)
+    assert.ok(
+      veh.angularVelocity.z > 0.01 && veh.angularVelocity.z <= 0.036,
+      `Warthog angVelZ should be realistically bounded (<=0.036), got ${veh.angularVelocity.z}`,
+    );
+    // Lateral inertia: velocity lags slightly behind new forward heading (non-zero lateral slip)
+    const lx = -veh.forward.y;
+    const ly = veh.forward.x;
+    const latVel = veh.velocity.x * lx + veh.velocity.y * ly;
+    assert.ok(
+      Math.abs(latVel) > 1e-4,
+      `Warthog should exhibit lateral inertia/drift on turns, got latVel=${latVel}`,
+    );
+  });
 });

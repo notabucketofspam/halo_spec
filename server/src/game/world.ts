@@ -130,6 +130,8 @@ export const VEHICLE_SPLATTER_MIN_VEH_SPEED = Math.fround(0.08); // ~2.4 wu/s mi
 export const VEHICLE_SPLATTER_NO_DMG_REL_SPEED_SQ = Math.fround((1.0 / 30.0) * (1.0 / 30.0)); // 0.0011111111f (FUN_004f24b0)
 export const VEHICLE_SPLATTER_COOLDOWN_TICKS = 90; // 3.0s same-vehicle anti-splatter cooldown
 export const VEHICLE_CONTACT_TIMER_TICKS = 60;
+export const MAX_VEHICLE_STEP_UP = Math.fround(0.35); // max vertical floor jump (wu/tick) a vehicle can climb
+export const VEHICLE_EXIT_GRACE_TICKS = 15; // 0.5s grace so exiting a moving vehicle skips push-impulse re-hit
 export const DAMAGE_IMPULSE_LIFT_Z = Math.fround(0.45); // 0x3ee66666 (FUN_004dc790)
 export const DAMAGE_IMPULSE_MIN_ACCEL = Math.fround(0.0001);
 export const VEHICLE_COLLISION_DAMAGE = Math.fround(1000.0);
@@ -895,6 +897,8 @@ export interface PlayerWorldState {
   lastVehicleContactTimer: number; // obj+0x4d3 (60 ticks)
   splatterCooldownVehicleId: number | null; // biped+0x32c (FUN_004f24b0)
   splatterCooldownTicks: number; // 90-tick same-vehicle anti-splatter cooldown
+  vehicleExitGraceVehicleId: number | null; // brief grace against push-impulse from just-exited vehicle
+  vehicleExitGraceTicks: number;
   speedMultiplier: number; // player+0x6c (1.0f default; scaled by Slayer/Oddball/catchup)
   camoTimer: number; // active camo remaining ticks (1350 = 45s)
   camoLevel: number; // obj+0x37c (0.0 = visible, 1.0 = fully cloaked)
@@ -1412,6 +1416,8 @@ export class WorldState {
       lastVehicleContactTimer: 0,
       splatterCooldownVehicleId: null,
       splatterCooldownTicks: 0,
+      vehicleExitGraceVehicleId: null,
+      vehicleExitGraceTicks: 0,
       speedMultiplier: 1.0,
       camoTimer: (this.gameVariant.flags & UNIVERSAL_FLAG_INVISIBLE_PLAYERS) !== 0 ? 9999999 : 0,
       camoLevel: (this.gameVariant.flags & UNIVERSAL_FLAG_INVISIBLE_PLAYERS) !== 0 ? 1.0 : 0.0,
@@ -1576,7 +1582,14 @@ export class WorldState {
         p.lastVehicleContactId = null;
       }
     }
+    if (p.vehicleExitGraceTicks > 0) {
+      p.vehicleExitGraceTicks -= 1;
+      if (p.vehicleExitGraceTicks === 0) {
+        p.vehicleExitGraceVehicleId = null;
+      }
+    }
 
+    const wasInVehicle = p.vehicleId !== null;
     let handledVehAction = false;
     let handledGroundSwap = false;
     const actionPressed =
@@ -1587,6 +1600,15 @@ export class WorldState {
       if (!handledVehAction) {
         handledGroundSwap = this.trySwapGroundWeapon(p);
       }
+    }
+
+    if (handledVehAction && wasInVehicle && p.vehicleId === null) {
+      // Preserve exact 1x inherited vehicle velocity (wu/tick) on the exit tick
+      // without double-stepping biped movement or colliding with the exited vehicle.
+      p.prevControlFlags = p.controlFlags;
+      p.inputTickCounter += 1;
+      p.remoteSeq = (p.remoteSeq + 1) & 0x07;
+      return p;
     }
 
     if (p.vehicleId !== null) {
@@ -4546,9 +4568,11 @@ export class WorldState {
             z: Math.fround(veh.position.z + 0.1),
           };
         }
-        p.vx = veh.velocity.x;
-        p.vy = veh.velocity.y;
-        p.vz = veh.velocity.z;
+        p.vx = Math.fround(veh.velocity.x);
+        p.vy = Math.fround(veh.velocity.y);
+        p.vz = Math.fround(veh.velocity.z);
+        p.vehicleExitGraceVehicleId = prevVehicleId;
+        p.vehicleExitGraceTicks = VEHICLE_EXIT_GRACE_TICKS;
       }
       const exitPosition: Vec3 = { x: p.position.x, y: p.position.y, z: p.position.z };
       p.prevPosition = { x: exitPosition.x, y: exitPosition.y, z: exitPosition.z };
@@ -4972,8 +4996,10 @@ export class WorldState {
           v.velocity.z = Math.fround(v.velocity.z + netZAccel);
         }
       } else if (def.type === VEHICLE_TYPE_BANSHEE) {
-        // Pitch-driven 3D flight thrust + altitude soft-clamp (haloce.exe:0x005775d0 / 0x005745f0)
-        // When parked / zero-throttle on the ground, Banshee rests on its hull/wing mass points (no hover lift).
+        // Pitch-driven 3D flight thrust, aerodynamic lift/glide & altitude soft-clamp
+        // (haloce.exe:0x005775d0 / 0x00577650 / 0x00577b50 / 0x005745f0).
+        // When parked / zero-throttle on the ground, Banshee rests on its hull/wing mass points.
+        const isAirborne = v.position.z > restZ + 0.05;
         if (driver && !driver.dead) {
           const cosP = Math.cos(driver.pitch);
           const sinP = Math.sin(driver.pitch);
@@ -4989,19 +5015,51 @@ export class WorldState {
             y: Math.fround(-sinP * sy),
             z: Math.fround(cosP),
           };
-          if (Math.abs(v.throttle) > 1e-4) {
+          const hasAeroRadius = phys && typeof phys.radius === "number" && phys.radius > 0;
+          if (isAirborne && hasAeroRadius) {
+            // 0x00577b50 aerodynamic thrust + lift model
+            const vFwd =
+              v.velocity.x * v.forward.x +
+              v.velocity.y * v.forward.y +
+              v.velocity.z * v.forward.z;
+            const thrust = (v.throttle - vFwd) * 0.05;
+            const speedFrac = Math.max(0, Math.min(1, Math.abs(vFwd) / (maxFwd || 0.22)));
+            const lift = speedFrac * GRAVITY_PER_TICK_SQ * gravityScale * 1.05;
+            const damp = 1 - airFriction;
+            v.velocity.x = Math.fround(
+              (v.velocity.x + v.forward.x * thrust + v.up.x * lift) * damp,
+            );
+            v.velocity.y = Math.fround(
+              (v.velocity.y + v.forward.y * thrust + v.up.y * lift) * damp,
+            );
+            v.velocity.z = Math.fround(
+              (v.velocity.z + v.forward.z * thrust + v.up.z * lift - GRAVITY_PER_TICK_SQ * gravityScale) *
+                damp,
+            );
+          } else if (Math.abs(v.throttle) > 1e-4) {
+            // 0x00577650 active 3D thruster velocity
             v.velocity.x = Math.fround(v.forward.x * v.throttle);
             v.velocity.y = Math.fround(v.forward.y * v.throttle);
             v.velocity.z = Math.fround(v.forward.z * v.throttle);
+          } else if (isAirborne) {
+            // Airborne with throttle == 0: preserve glide momentum & apply aerodynamic lift /
+            // gentle powered hover-glide sink instead of dropping straight down at full -g.
+            const glideDrag = 1 - Math.max(airFriction, 0.015);
+            v.velocity.x = Math.fround(v.velocity.x * glideDrag);
+            v.velocity.y = Math.fround(v.velocity.y * glideDrag);
+            const horizSpeed = Math.hypot(v.velocity.x, v.velocity.y);
+            const speedFrac = Math.max(0, Math.min(1, horizSpeed / (maxFwd || 0.22)));
+            const lift = Math.max(0.85, speedFrac * 1.05) * GRAVITY_PER_TICK_SQ * gravityScale;
+            const netZAccel = lift - GRAVITY_PER_TICK_SQ * gravityScale;
+            v.velocity.z = Math.fround(Math.max(-0.02, v.velocity.z * 0.96 + netZAccel));
           } else {
-            v.velocity.x = 0;
-            v.velocity.y = 0;
-            if (v.position.z > restZ + 0.01) {
-              v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
-            } else {
-              v.position.z = restZ;
-              v.velocity.z = 0;
-            }
+            // Grounded & zero throttle: settle onto hull/wing resting Z
+            v.velocity.x = Math.fround(v.velocity.x * (1 - groundFriction));
+            v.velocity.y = Math.fround(v.velocity.y * (1 - groundFriction));
+            if (Math.abs(v.velocity.x) < 1e-5) v.velocity.x = 0;
+            if (Math.abs(v.velocity.y) < 1e-5) v.velocity.y = 0;
+            v.position.z = restZ;
+            v.velocity.z = 0;
           }
         } else {
           if (v.position.z > restZ + 0.01) {
@@ -5015,10 +5073,10 @@ export class WorldState {
         }
 
         // Altitude ceiling/floor soft clamp (`haloce.exe:0x005745f0`, type == 5) — active in flight only
-        if (driver && !driver.dead && Math.abs(v.throttle) > 1e-4) {
+        if (driver && !driver.dead && (Math.abs(v.throttle) > 1e-4 || isAirborne)) {
           const vehFloor = this.floorSampler?.vehicleFloor ?? null;
           const vehCeiling = this.floorSampler?.vehicleCeiling ?? null;
-          if (vehFloor !== null && v.position.z < vehFloor) {
+          if (vehFloor !== null && v.position.z < vehFloor && Math.abs(v.throttle) > 1e-4) {
             v.velocity.z = Math.fround(
               v.velocity.z + (vehFloor - v.position.z) * 0.015625 - v.velocity.z * 0.0625,
             );
@@ -5032,11 +5090,31 @@ export class WorldState {
         // Ground vehicles: Warthog (human_jeep=1), Scorpion (human_tank=0), etc.
         if (def.type === VEHICLE_TYPE_JEEP) {
           // 4-wheel steering (q_z(±steer/2)): cannot rotate in place when stationary;
-          // yaw rate scales with signed forward/reverse velocity × clamped steering angle.
+          // yaw rate scales with signed forward/reverse velocity × steering angle,
+          // bounded by wheelbase and vehi+0x314 turn_rate so it doesn't over-rotate.
           const forwardSpeed = v.throttle;
           if (driver && !driver.dead && Math.abs(forwardSpeed) >= 1e-4 && Math.abs(v.steer) > 1e-4) {
+            let wheelbase = 1.3;
+            if (phys && phys.massPoints.length > 0) {
+              let minWheelX = Infinity;
+              let maxWheelX = -Infinity;
+              for (const mp of phys.massPoints) {
+                if (mp.poweredMassPointIndex >= 0) {
+                  if (mp.position.x < minWheelX) minWheelX = mp.position.x;
+                  if (mp.position.x > maxWheelX) maxWheelX = mp.position.x;
+                }
+              }
+              if (Number.isFinite(minWheelX) && Number.isFinite(maxWheelX) && maxWheelX - minWheelX > 0.2) {
+                wheelbase = maxWheelX - minWheelX;
+              }
+            }
+            const turnRateDegPerSec = def.turnRate > 0 ? def.turnRate : 180;
+            const maxAngVelZ = Math.min(0.035, turnRateDegPerSec * (Math.PI / 180) * TICK_DT * 0.35);
             const speedRatio = forwardSpeed / (maxFwd || 0.275);
-            const turnStep = Math.fround(v.steer * 0.1 * speedRatio);
+            const rawTurnStep = v.steer * (0.072 / Math.max(0.8, wheelbase)) * speedRatio;
+            const turnStep = Math.fround(
+              Math.max(-maxAngVelZ, Math.min(maxAngVelZ, rawTurnStep)),
+            );
             const curYaw = Math.atan2(v.forward.y, v.forward.x) + turnStep;
             v.forward = {
               x: Math.fround(Math.cos(curYaw)),
@@ -5049,20 +5127,33 @@ export class WorldState {
           } else if (!flipping) {
             v.angularVelocity.z = 0;
           }
-        } else if (driver && !driver.dead && Math.abs(v.steer) > 1e-4) {
-          const turnStep =
-            def.type === VEHICLE_TYPE_TANK
-              ? (v.steer / (maxFwd || 1)) * 0.04
-              : v.steer * 0.1;
-          const curYaw = Math.atan2(v.forward.y, v.forward.x) + turnStep;
-          v.forward = {
-            x: Math.fround(Math.cos(curYaw)),
-            y: Math.fround(Math.sin(curYaw)),
-            z: 0,
-          };
+
+          // Blend lateral velocity using phys.groundFriction so the Warthog has realistic
+          // lateral inertia / powerslide drift on turns (haloce.exe:0x0050b5d0) while keeping
+          // straight-line acceleration exact.
+          const lx = -v.forward.y;
+          const ly = v.forward.x;
+          const curLat = v.velocity.x * lx + v.velocity.y * ly;
+          const latGrip = Math.max(0.05, Math.min(0.95, groundFriction * (handbrake ? 0.35 : 1.0)));
+          const nextLat = Math.abs(curLat) > 1e-6 ? curLat * (1 - latGrip) : 0;
+          v.velocity.x = Math.fround(v.forward.x * v.throttle + lx * nextLat);
+          v.velocity.y = Math.fround(v.forward.y * v.throttle + ly * nextLat);
+        } else {
+          if (driver && !driver.dead && Math.abs(v.steer) > 1e-4) {
+            const turnStep =
+              def.type === VEHICLE_TYPE_TANK
+                ? (v.steer / (maxFwd || 1)) * 0.04
+                : v.steer * 0.1;
+            const curYaw = Math.atan2(v.forward.y, v.forward.x) + turnStep;
+            v.forward = {
+              x: Math.fround(Math.cos(curYaw)),
+              y: Math.fround(Math.sin(curYaw)),
+              z: 0,
+            };
+          }
+          v.velocity.x = Math.fround(v.forward.x * v.throttle);
+          v.velocity.y = Math.fround(v.forward.y * v.throttle);
         }
-        v.velocity.x = Math.fround(v.forward.x * v.throttle);
-        v.velocity.y = Math.fround(v.forward.y * v.throttle);
 
         if (v.position.z > restZ + 0.01) {
           v.velocity.z = Math.fround(v.velocity.z - GRAVITY_PER_TICK_SQ * gravityScale);
@@ -5076,14 +5167,123 @@ export class WorldState {
         }
       }
 
+      // Horizontal BSP wall collision & step-up rejection before integrating position
+      // (prevents vehicles from penetrating walls and snapping onto roofs).
+      const oldPos: Vec3 = { x: v.position.x, y: v.position.y, z: v.position.z };
+      let newX = Math.fround(oldPos.x + v.velocity.x);
+      let newY = Math.fround(oldPos.y + v.velocity.y);
+      const newZ = Math.fround(oldPos.z + v.velocity.z);
+      if (this.floorSampler) {
+        const moveX = newX - oldPos.x;
+        const moveY = newY - oldPos.y;
+        const moveDist = Math.hypot(moveX, moveY);
+        if (moveDist > 1e-6) {
+          const bounds = computeVehicleLocalBounds(def);
+          const vehRadius = Math.max(
+            0.5,
+            Math.min(
+              2.0,
+              Math.max(
+                Math.abs(bounds.minX),
+                Math.abs(bounds.maxX),
+                Math.abs(bounds.minY),
+                Math.abs(bounds.maxY),
+              ),
+            ),
+          );
+          const dirX = moveX / moveDist;
+          const dirY = moveY / moveDist;
+          const rayLen = moveDist + vehRadius;
+          const wallHit =
+            typeof this.floorSampler.raycastWorld === "function"
+              ? this.floorSampler.raycastWorld(
+                  { x: oldPos.x, y: oldPos.y, z: oldPos.z },
+                  { x: oldPos.x + dirX * rayLen, y: oldPos.y + dirY * rayLen, z: oldPos.z },
+                )
+              : null;
+          if (wallHit && Math.abs(wallHit.nz) < 0.7) {
+            let wnx = wallHit.nx;
+            let wny = wallHit.ny;
+            const wnLen = Math.hypot(wnx, wny);
+            if (wnLen > 1e-6) {
+              wnx /= wnLen;
+              wny /= wnLen;
+            } else {
+              wnx = -dirX;
+              wny = -dirY;
+            }
+            // Ensure wall normal opposes incoming horizontal motion
+            if (wnx * dirX + wny * dirY > 0) {
+              wnx = -wnx;
+              wny = -wny;
+            }
+            const vn = v.velocity.x * wnx + v.velocity.y * wny;
+            if (vn < 0) {
+              v.velocity.x = Math.fround(v.velocity.x - vn * wnx);
+              v.velocity.y = Math.fround(v.velocity.y - vn * wny);
+            }
+            const hitDist = wallHit.t * rayLen;
+            const safeDist = Math.max(0, hitDist - vehRadius - 0.01);
+            const remFrac = Math.max(0, 1 - safeDist / moveDist);
+            newX = Math.fround(oldPos.x + dirX * safeDist + v.velocity.x * remFrac);
+            newY = Math.fround(oldPos.y + dirY * safeDist + v.velocity.y * remFrac);
+          }
+
+          // Reject any horizontal move onto a ledge/roof where newFloorZ - oldFloorZ > MAX_VEHICLE_STEP_UP
+          // while the vehicle is below the ledge top.
+          const candFloor = this.floorSampler.sampleFloor(
+            newX,
+            newY,
+            Math.max(oldPos.z, newZ) + 1.0,
+            2.0,
+          );
+          if (
+            floorSample &&
+            candFloor &&
+            candFloor.z - floorZ > MAX_VEHICLE_STEP_UP &&
+            oldPos.z < candFloor.z + groundClearance - MAX_VEHICLE_STEP_UP
+          ) {
+            const slideXFloor = this.floorSampler.sampleFloor(
+              newX,
+              oldPos.y,
+              Math.max(oldPos.z, newZ) + 1.0,
+              2.0,
+            );
+            const slideYFloor = this.floorSampler.sampleFloor(
+              oldPos.x,
+              newY,
+              Math.max(oldPos.z, newZ) + 1.0,
+              2.0,
+            );
+            const canSlideX =
+              !slideXFloor || slideXFloor.z - floorZ <= MAX_VEHICLE_STEP_UP;
+            const canSlideY =
+              !slideYFloor || slideYFloor.z - floorZ <= MAX_VEHICLE_STEP_UP;
+            if (canSlideX && Math.abs(newX - oldPos.x) > 1e-6) {
+              newY = oldPos.y;
+              v.velocity.y = 0;
+            } else if (canSlideY && Math.abs(newY - oldPos.y) > 1e-6) {
+              newX = oldPos.x;
+              v.velocity.x = 0;
+            } else {
+              newX = oldPos.x;
+              newY = oldPos.y;
+              v.velocity.x = 0;
+              v.velocity.y = 0;
+            }
+          }
+        }
+      }
+
       // Integrate position & evaluate mass-point ground/antigrav contact (S-07)
-      v.position.x = Math.fround(v.position.x + v.velocity.x);
-      v.position.y = Math.fround(v.position.y + v.velocity.y);
-      v.position.z = Math.fround(v.position.z + v.velocity.z);
-      // Re-sample floorZ at the post-integration (x, y) so vehicles moving over sloped
-      // terrain climb smoothly and never clamp below floorZ + groundClearance into hills.
+      v.position.x = newX;
+      v.position.y = newY;
+      v.position.z = newZ;
+      // Re-sample floorZ at the post-integration (x, y) bounded by MAX_VEHICLE_STEP_UP
+      // so vehicles climb drivable hills smoothly without snapping onto vertical ledges/roofs.
+      const postFloorRefZ = Math.max(floorZ, v.position.z - groundClearance);
       const postFloorSample = this.floorSampler
-        ? this.floorSampler.sampleFloor(v.position.x, v.position.y, v.position.z + 1.0, 2.0)
+        ? this.floorSampler.sampleFloor(v.position.x, v.position.y, postFloorRefZ, MAX_VEHICLE_STEP_UP)
         : floorSample;
       const activeFloorSample = postFloorSample ?? floorSample;
       const postFloorZ = activeFloorSample ? activeFloorSample.z : floorZ;
@@ -5171,6 +5371,9 @@ export class WorldState {
       const isParkedUnoccupied = !hasOccupant && vehHorizSpeed < 0.005;
       for (const victim of this.players.values()) {
         if (victim.dead || victim.vehicleId !== null) continue;
+        if (victim.vehicleExitGraceVehicleId === v.id && victim.vehicleExitGraceTicks > 0) {
+          continue;
+        }
         if (victim.splatterCooldownTicks > 0) {
           victim.splatterCooldownTicks -= 1;
           if (victim.splatterCooldownTicks === 0) victim.splatterCooldownVehicleId = null;
