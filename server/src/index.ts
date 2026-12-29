@@ -48,6 +48,7 @@ import {
   encodeLocalPlayerVehicleUpdate24,
   encodeMapReset17,
   encodeObjectDelete00,
+  encodeObjectProjectileUpdate01,
   encodeCarriedWeaponUpdate03,
   encodeOddballScoreboard12,
   encodePlayerActionEvent0a,
@@ -411,6 +412,30 @@ function flushWorldEvents(): void {
           );
         }
         broadcastReliable(pkt1e);
+      }
+      continue;
+    }
+    if (ev.type === "projectile_updated") {
+      // Unreliable 0x01 (H_OBJ) trajectory sync on grenade bounce / flight so haloce.exe
+      // tracks the server's exact grenade position before 0x30 fires (§5.3).
+      const projObjIndex = ev.projectileId & 0x1ff;
+      if (ev.usesObjectIndex === true && projObjIndex >= 1 && projObjIndex <= 510) {
+        const pkt01 = encodeObjectProjectileUpdate01({
+          objectIndex: projObjIndex,
+          baselineId: ev.baselineId,
+          sequenceNumber: ev.sequenceNumber,
+          updateBaseline: true,
+          position: ev.position,
+          velocity: ev.velocity,
+        });
+        for (const slot of getReadySlots()) {
+          const peer = peers.get(slot.peerId);
+          if (!peer || !isPeerSnapshotSynced(slot, peer)) {
+            continue;
+          }
+          logUnreliableTx(0x01, peer.id, pkt01, projObjIndex);
+          peer.sendUnreliablePayload(pkt01);
+        }
       }
       continue;
     }

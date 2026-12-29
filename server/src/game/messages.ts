@@ -34,6 +34,7 @@ import {
 } from "../net/codecs.js";
 
 export const MSG_OBJECT_DELETE = 0x00;
+export const MSG_OBJECT_PROJECTILE_UPDATE = 0x01;
 export const MSG_OBJECT_WEAPON_UPDATE = 0x03;
 export const MSG_UNIT_UPDATE = 0x04;
 export const MSG_VEHICLE_UPDATE = 0x05;
@@ -1193,8 +1194,54 @@ export function decodeHudGameEvent18FromReader(r: BitReader): DecodedHudGameEven
 }
 
 // ---------------------------------------------------------------------------
-// Combat Network Codecs: 0x03, 0x0a, 0x1b, 0x1f, 0x20
+// Combat Network Codecs: 0x01, 0x03, 0x0a, 0x1b, 0x1f, 0x20
 // ---------------------------------------------------------------------------
+
+export interface ObjectProjectileUpdate01 {
+  // H_OBJ header (26b)
+  objectIndex: number; // 9b (+0x00)
+  baselineId?: number; // 8b (+0x04, matches 0x1e baseline_id -> proj+0x27a)
+  sequenceNumber?: number; // 8b (+0x05, wraps 0..254 skipping 0xff -> proj+0x27b)
+  updateBaseline?: boolean; // 1b (+0x06, true when hf==0)
+  // Body (2 fields, hf=0 full sync)
+  position: Vec3; // locality_reference_position (93b abs LAN)
+  velocity?: Vec3; // translational_velocity (1b zero / 94b LAN)
+}
+
+/**
+ * `0x01` (Headered Projectile / Object Position & Velocity Update, `hf=0` full sync):
+ * `H_OBJ` (26b) + `[locality_reference_position, translational_velocity]`.
+ * Verified against `HALO_CE_NETWORK_SPEC.md` §5.3 (`haloce.exe:0x006316d8`, `0x004c4430`).
+ */
+export function encodeObjectProjectileUpdate01(u: ObjectProjectileUpdate01): Buffer {
+  return frameBitstreamPacket(MSG_OBJECT_PROJECTILE_UPDATE, 0, (w) => {
+    w.writeBits(u.objectIndex & 0x1ff, 9);
+    w.writeUint8((u.baselineId ?? 0) & 0xff);
+    w.writeUint8((u.sequenceNumber ?? 0) & 0xff);
+    w.writeBoolean(u.updateBaseline ?? true);
+    writeLocalityPosition(w, u.position, null);
+    writeTranslationalVelocity(w, u.velocity ?? { x: 0, y: 0, z: 0 });
+  });
+}
+
+/** Decodes `0x01` (Headered Projectile / Object Position & Velocity Update). */
+export function decodeObjectProjectileUpdate01(
+  buf: Uint8Array,
+): ObjectProjectileUpdate01 | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_OBJECT_PROJECTILE_UPDATE || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  return {
+    objectIndex: r.readBits(9),
+    baselineId: r.readUint8(),
+    sequenceNumber: r.readUint8(),
+    updateBaseline: r.readBoolean(),
+    position: readLocalityPosition(r, null),
+    velocity: readTranslationalVelocity(r),
+  };
+}
 
 export interface ObjectWeaponUpdate03 {
   // H_OBJ header (26b)

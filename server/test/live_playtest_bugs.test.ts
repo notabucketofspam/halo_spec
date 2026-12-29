@@ -13,6 +13,8 @@ import {
   buildPlayerDeathPackets,
   decodeHudGameEvent18,
   decodeHudItemPickup06,
+  decodeLocalPlayerVehicleUpdate24,
+  decodeObjectProjectileUpdate01,
   decodeObjectWeaponUpdate03,
   decodePlayerActionEvent0a,
   decodePlayerStats15,
@@ -21,7 +23,9 @@ import {
   decodeWeaponReloadScavenge2c,
   encodeCarriedWeaponUpdate03,
   encodeHudItemPickup06,
+  encodeLocalPlayerVehicleUpdate24,
   encodeObjectDelete00,
+  encodeObjectProjectileUpdate01,
   encodeObjectWeaponUpdate03,
   encodePlayerActionEvent0a,
   encodeWeaponReloadComplete2d,
@@ -512,7 +516,7 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
       physics: ghostPhys,
     };
     const ghostRestZ = computePhysicsGroundClearance(ghostPhys);
-    assert.ok(Math.abs(ghostRestZ - 0.6647) < 1e-3, `expected Ghost restZ ~0.6647, got ${ghostRestZ}`);
+    assert.ok(Math.abs(ghostRestZ - 0.5802) < 1e-3, `expected Ghost restZ ~0.5802, got ${ghostRestZ}`);
 
     const flatFloor = {
       bounds: { minX: -100, maxX: 100, minY: -100, maxY: 100, minZ: -10, maxZ: 100 },
@@ -880,6 +884,224 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     assert.ok(
       timer0c >= ticksToRespawn && timer0c <= ticksToRespawn + 2,
       `0x0c respawnTimerTicks (${timer0c}) must be 0..2 ticks >= actual ticks to respawn (${ticksToRespawn})`,
+    );
+  });
+
+  it("Live-playtest Fix #1: plasma grenade on a continuous slope / low-speed bounce always arms and detonates (no duds) and 0x01 round-trips", () => {
+    // 1. Verify 0x01 (H_OBJ Projectile Position/Velocity Update) round-trip (moving + stationary)
+    const pkt01Moving = encodeObjectProjectileUpdate01({
+      objectIndex: 123,
+      baselineId: 4,
+      sequenceNumber: 17,
+      updateBaseline: true,
+      position: { x: 42.25, y: -98.5, z: 3.125 },
+      velocity: { x: 0.18, y: -0.09, z: 0.04 },
+    });
+    const dec01Moving = decodeObjectProjectileUpdate01(pkt01Moving);
+    assert.ok(dec01Moving);
+    assert.equal(dec01Moving.objectIndex, 123);
+    assert.equal(dec01Moving.baselineId, 4);
+    assert.equal(dec01Moving.sequenceNumber, 17);
+    assert.equal(dec01Moving.updateBaseline, true);
+    assert.ok(Math.abs(dec01Moving.position.x - 42.25) < 1e-3);
+    assert.ok(Math.abs(dec01Moving.position.y - -98.5) < 1e-3);
+    assert.ok(Math.abs(dec01Moving.position.z - 3.125) < 1e-3);
+    assert.ok(Math.abs((dec01Moving.velocity?.x ?? 0) - 0.18) < 1e-3);
+    assert.ok(Math.abs((dec01Moving.velocity?.y ?? 0) - -0.09) < 1e-3);
+    assert.ok(Math.abs((dec01Moving.velocity?.z ?? 0) - 0.04) < 1e-3);
+
+    const pkt01Zero = encodeObjectProjectileUpdate01({
+      objectIndex: 123,
+      baselineId: 0,
+      sequenceNumber: 1,
+      updateBaseline: true,
+      position: { x: 1.5, y: 2.5, z: 0.25 },
+      velocity: { x: 0, y: 0, z: 0 },
+    });
+    const dec01Zero = decodeObjectProjectileUpdate01(pkt01Zero);
+    assert.ok(dec01Zero);
+    assert.deepEqual(dec01Zero.velocity, { x: 0, y: 0, z: 0 });
+    assert.ok(pkt01Zero.length < pkt01Moving.length, "zero-velocity 0x01 should use 1-bit preset");
+
+    // 2. Simulate a plasma grenade bouncing continuously down a steep 45-degree slope
+    // where worldHit triggers repeatedly; it MUST arm and detonate within a bounded tick count
+    // and emit 0x01 projectile_updated events on bounce/flight before 0x30 detonation.
+    const slopeSampler = {
+      bounds: { minX: -100, maxX: 100, minY: -100, maxY: 100, minZ: -100, maxZ: 100 },
+      sampleFloor: (x: number) => ({ z: -x * 0.5, nx: 0.4472136, ny: 0, nz: 0.8944272 }),
+      sampleFloorZ: (x: number) => -x * 0.5,
+      raycastWorld: (
+        from: { x: number; y: number; z: number },
+        to: { x: number; y: number; z: number },
+      ) => {
+        const f0 = from.z + from.x * 0.5;
+        const f1 = to.z + to.x * 0.5;
+        if (f1 <= 0) {
+          const t = f0 > 0 && f0 !== f1 ? Math.max(0, Math.min(1, f0 / (f0 - f1))) : 0;
+          return {
+            t,
+            point: {
+              x: from.x + (to.x - from.x) * t,
+              y: from.y + (to.y - from.y) * t,
+              z: from.z + (to.z - from.z) * t,
+            },
+            nx: 0.4472136,
+            ny: 0,
+            nz: 0.8944272,
+          };
+        }
+        return null;
+      },
+      sweepSphere: () => null,
+    } as any;
+
+    const world = new WorldState(slopeSampler);
+    const p = world.spawnPlayer(0, "Chief", 0);
+    p.position = { x: 0, y: 0, z: 0 };
+    p.floorZ = 0;
+    p.yaw = 0;
+    p.pitch = -0.4; // throw downhill onto the slope
+    p.grenadeIndex = 1; // plasma
+    world.drainEvents();
+
+    const plasma = world.throwGrenade(p);
+    assert.ok(plasma);
+    assert.equal(plasma.usesObjectIndex, true);
+
+    let updateCount = 0;
+    let detonatedAtTick = -1;
+    for (let tick = 1; tick <= 160; tick++) {
+      world.stepProjectiles();
+      for (const ev of world.drainEvents()) {
+        if (ev.type === "projectile_updated" && ev.projectileId === plasma.id) {
+          updateCount += 1;
+          assert.equal(ev.baselineId, 0);
+          assert.ok(ev.sequenceNumber >= 1 && ev.sequenceNumber <= 254);
+        }
+        if (ev.type === "projectile_detonated" && ev.projectileId === plasma.id) {
+          detonatedAtTick = tick;
+        }
+      }
+      if (detonatedAtTick >= 0) break;
+    }
+
+    assert.ok(
+      detonatedAtTick > 0 && detonatedAtTick <= 155,
+      `plasma grenade on slope must detonate within bounded ticks, got ${detonatedAtTick}`,
+    );
+    assert.ok(
+      updateCount >= 1,
+      `expected at least one 0x01 projectile_updated sync on bounce/flight, got ${updateCount}`,
+    );
+  });
+
+  it("Live-playtest Fix #2: 0x24 carries wu/tick velocity, stays lockstepped to 0x0d update_id without timer double-step, and Banshee/Ghost rest pop-free", () => {
+    const jeepDef: VehicleDef = {
+      datum: 0x21,
+      tagIndex: 21,
+      name: "test\\warthog",
+      flags: 0xcd1,
+      type: VEHICLE_TYPE_JEEP,
+      maxForwardSpeed: 0.275, // wu/tick
+      maxReverseSpeed: 0.12, // wu/tick
+      speedAcceleration: 0.0028, // wu/tick^2
+      speedDeceleration: 0.011, // wu/tick^2
+      maxLeftTurn: 30,
+      maxRightTurn: -30,
+      turnRate: 180,
+      flipMin: -1,
+      flipMax: 1,
+      seats: [{ flags: 0x14, label: "W-driver" }],
+      physicsDatum: 0,
+    };
+
+    const world = new WorldState(null);
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 10, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: jeepDef.datum,
+      def: jeepDef,
+    });
+    veh.occupants[0] = driver.playerIndex;
+    driver.vehicleId = veh.id;
+    driver.seatIndex = 0;
+
+    // Simulate 0x0d tick 20 via applyInput + stepPlayer (live-play path)
+    world.applyInput(driver.playerIndex, {
+      updateId: 20,
+      digitalThrottle: { forward: true, back: false, left: false, right: false },
+      yaw: 0,
+      pitch: 0,
+    });
+    world.stepPlayer(driver.playerIndex);
+    const posAt20 = { ...veh.position };
+    const velAt20 = { ...veh.velocity };
+
+    // Extra server timer stepVehicles() ticks with NO new 0x0d must NOT double-step the driven vehicle
+    world.stepVehicles();
+    world.stepVehicles();
+    assert.equal(veh.position.x, posAt20.x, "stepVehicles() must not double-step an input-driven vehicle");
+    assert.equal(veh.velocity.x, velAt20.x);
+
+    // Simulate 0x0d tick 21
+    world.applyInput(driver.playerIndex, {
+      updateId: 21,
+      digitalThrottle: { forward: true, back: false, left: false, right: false },
+      yaw: 0,
+      pitch: 0,
+    });
+    world.stepPlayer(driver.playerIndex);
+    assert.ok(veh.position.x > posAt20.x);
+
+    // 0x24 must carry updateId = 20 (N - 1) paired with exact tick 20 pos/vel in wu/tick
+    const upd24 = world.consumeLocalVehicle24Update(driver.playerIndex);
+    assert.ok(upd24);
+    assert.equal(upd24.updateId, 20);
+    assert.equal(upd24.position.x, posAt20.x);
+    assert.equal(upd24.velocity.x, velAt20.x);
+    assert.ok(
+      Math.abs(upd24.velocity.x - jeepDef.speedAcceleration) < 1e-4,
+      `first-tick velocity must be ~${jeepDef.speedAcceleration} wu/tick, got ${upd24.velocity.x}`,
+    );
+
+    // Wire round-trip preserves updateId and wu/tick velocity
+    const pkt24 = encodeLocalPlayerVehicleUpdate24(upd24);
+    const dec24 = decodeLocalPlayerVehicleUpdate24(pkt24);
+    assert.ok(dec24);
+    assert.equal(dec24.updateId, 20);
+    assert.ok(Math.abs((dec24.velocity?.x ?? 0) - velAt20.x) < 1e-4);
+
+    // Banshee with antigrav poweredMassPoints settles at non-antigrav N_contact=2 height (0.5929 wu)
+    const bansheePhys: PhysicsDef = {
+      datum: 0x3,
+      tagIndex: 3,
+      name: "test\\banshee_full",
+      mass: 4000,
+      centerOfMass: { x: -0.1166, y: 0, z: 0.5979 },
+      gravityScale: 1.0,
+      groundFriction: 0.2,
+      groundDepth: 0.15,
+      groundDampFrac: 0.2,
+      airFriction: 0.005,
+      poweredMassPoints: [
+        { name: "body antigrav", flags: 0x40, antigravStrength: 1.0, antigravOffset: 0, antigravHeight: 0.75, antigravDampFrac: 0.01, antigravNormalK1: 0.1, antigravNormalK0: 0 },
+        { name: "wing antigrav", flags: 0x40, antigravStrength: 1.0, antigravOffset: 0, antigravHeight: 0.25, antigravDampFrac: 0.01, antigravNormalK1: 0.1, antigravNormalK0: 0 },
+      ],
+      massPoints: [
+        { name: "wing right tip ag", poweredMassPointIndex: 1, flags: 1, relativeMass: 1, position: { x: 0.025, y: -0.85, z: 0.27 }, radius: 0.35 },
+        { name: "wing left tip ag", poweredMassPointIndex: 1, flags: 1, relativeMass: 1, position: { x: 0.025, y: 0.85, z: 0.27 }, radius: 0.35 },
+        { name: "wing right tip", poweredMassPointIndex: -1, flags: 0, relativeMass: 1, position: { x: 0.025, y: -0.9, z: 0.18 }, radius: 0.25 },
+        { name: "wing left tip", poweredMassPointIndex: -1, flags: 0, relativeMass: 1, position: { x: 0.025, y: 0.9, z: 0.18 }, radius: 0.25 },
+      ],
+    };
+    const bansheeRestZ = computePhysicsMassPointClearance(bansheePhys);
+    assert.ok(
+      Math.abs(bansheeRestZ - 0.5929) < 1e-3,
+      `expected Banshee non-antigrav N_contact=2 restZ ~0.5929, got ${bansheeRestZ}`,
     );
   });
 });

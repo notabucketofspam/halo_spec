@@ -125,13 +125,13 @@ describe("Vehicle tag parsing (bloodgulch.map)", () => {
     assertClose(computeVehicleGroundClearance(warthog), 0.3543, 1e-3);
     assertClose(computePhysicsMassPointClearance(scorpion.physics), 0.4963, 1e-3);
     assertClose(computeVehicleGroundClearance(scorpion), 0.4963, 1e-3);
-    assertClose(computePhysicsMassPointClearance(ghost.physics), 0.238, 1e-3);
-    // Ghost multi-point antigrav equilibrium across all 3 hover points (mp0: 0.14, mp2/mp4: 0.17) = 0.6647 wu
-    assertClose(computeVehicleGroundClearance(ghost), 0.6647, 1e-3);
-    // Banshee bottom-contacting mass points (N=4: 2 at 0.08, 2 at 0.07) -> d_eq = 0.0375 -> 0.6404 wu
-    assertClose(computePhysicsMassPointClearance(banshee.physics), 0.6404, 1e-3);
-    // Banshee (alien_fighter) rests on its hull/wing mass points when grounded (no antigrav hover offset)
-    assertClose(computeVehicleGroundClearance(banshee), 0.6404, 1e-3);
+    assertClose(computePhysicsMassPointClearance(ghost.physics), 0.138, 1e-3);
+    // Ghost antigrav equilibrium with N_hover = 2 powered mass points (1.5 front split across 2 wings + 1.5 rear = 3.0) -> 0.5802 wu
+    assertClose(computeVehicleGroundClearance(ghost), 0.5802, 1e-3);
+    // Banshee non-antigrav bottom-contacting mass points (N_contact = 2 wing tips at r - z = 0.07) -> d_eq = 0.075 -> 0.5929 wu
+    assertClose(computePhysicsMassPointClearance(banshee.physics), 0.5929, 1e-3);
+    // Banshee (alien_fighter) rests on its non-antigrav hull/wing mass points when grounded (no antigrav hover offset)
+    assertClose(computeVehicleGroundClearance(banshee), 0.5929, 1e-3);
   });
 
   it("returns empty arrays cleanly on invalid buffers", () => {
@@ -391,9 +391,9 @@ describe("Vehicle runtime simulation", () => {
         ],
       },
     });
-    // Multi-point antigrav equilibrium across rear (r-z=0.14) and front wings (r-z=0.17):
-    // 1.5 * ((1 - (Z-0.248)/0.75)^2 + 2*(1 - (Z-0.278)/0.75)^2) = 1.0 -> Z ≈ 0.66473 wu
-    const expectedZ = 0.66473;
+    // Multi-point antigrav equilibrium across N_hover = 2 powered mass points:
+    // 1.5 * (1 - (Z-0.248)/0.75)^2 + 1.5 * (1 - (Z-0.278)/0.75)^2 = 1.0 -> Z ≈ 0.58025 wu
+    const expectedZ = 0.58025;
     assertClose(computeVehicleGroundClearance(def), expectedZ, 1e-3);
 
     const veh = world.spawnVehicle({

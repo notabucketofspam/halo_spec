@@ -106,6 +106,9 @@ export const GRENADE_THROW_SPEED = Math.fround(10.0 / 30.0); // bipd+0x2c0 (10.0
 export const GRENADE_BOUNCE_RESTITUTION = Math.fround(0.5);
 export const GRENADE_SPAWN_FORWARD_CLEARANCE = Math.fround(0.05); // spawn outside thrower's pill (bipedRadius + 0.05 = 0.30 wu)
 export const GRENADE_SELF_COLLISION_GRACE_TICKS = 6; // ~200 ms grace period ignoring thrower self-collision
+export const PLASMA_GRENADE_ARM_SPEED = Math.fround(0.08); // low-speed ground contact fuse arm threshold (wu/tick)
+export const PLASMA_GRENADE_MAX_UNARMED_TICKS = 90; // 3.0s guaranteed fallback fuse arm/settle cap (prevents slope duds)
+export const GRENADE_FLIGHT_SYNC_INTERVAL_TICKS = 5; // 6 Hz lightweight 0x01 trajectory sync in flight
 export const HEADSHOT_OFFSET_FROM_TOP = Math.fround(0.22);
 export const MAX_PROJECTILE_AGE_TICKS = 150;
 
@@ -385,6 +388,7 @@ export interface VehicleWorldState {
   prevAngularVelocity?: Vec3;
   lastSimulatedUpdateId?: number;
   prevSimulatedUpdateId?: number;
+  driverInputDriven?: boolean;
   throttle: number;
   slide: number;
   steer: number;
@@ -432,6 +436,9 @@ export interface ActiveProjectile {
   ageTicks: number;
   fuseTicks: number; // -1 if fuse not started
   bounced: boolean;
+  bounceCount?: number;
+  baselineId?: number;
+  updateSeq?: number;
   stuckToPlayerIndex: number | null;
   stuckToVehicleId?: number | null;
   sourceVehicleId?: number | null;
@@ -504,6 +511,16 @@ export interface ProjectileCreatedEvent {
   parentObjectIndex: number;
   projectileId: number;
   definitionIndex: number;
+  position: Vec3;
+  velocity: Vec3;
+  usesObjectIndex: boolean;
+}
+
+export interface ProjectileUpdatedEvent {
+  type: "projectile_updated";
+  projectileId: number;
+  baselineId: number;
+  sequenceNumber: number;
   position: Vec3;
   velocity: Vec3;
   usesObjectIndex: boolean;
@@ -731,6 +748,7 @@ export type WorldLifecycleEvent =
   | MeleeAttackEvent
   | GrenadeThrownEvent
   | ProjectileCreatedEvent
+  | ProjectileUpdatedEvent
   | ProjectileDetonatedEvent
   | VehicleEnteredEvent
   | VehicleExitedEvent
@@ -1563,6 +1581,10 @@ export class WorldState {
     if (p.vehicleId !== null) {
       const veh = this.vehicles.get(p.vehicleId);
       if (veh) {
+        if (this.isPlayerDrivingVehicle(p)) {
+          this.stepVehicle(veh);
+          veh.driverInputDriven = true;
+        }
         p.position = { x: veh.position.x, y: veh.position.y, z: veh.position.z };
         p.prevPosition = { x: veh.position.x, y: veh.position.y, z: veh.position.z };
         p.vx = veh.velocity.x;
@@ -3276,6 +3298,20 @@ export class WorldState {
   }
 
   stepProjectiles(): void {
+    const emitGrenadeSync = (proj: ActiveProjectile): void => {
+      if (!proj.usesObjectIndex) return;
+      proj.updateSeq = ((proj.updateSeq ?? 0) + 1) % 255;
+      this.pendingEvents.push({
+        type: "projectile_updated",
+        projectileId: proj.id,
+        baselineId: proj.baselineId ?? 0,
+        sequenceNumber: proj.updateSeq,
+        position: { x: proj.position.x, y: proj.position.y, z: proj.position.z },
+        velocity: { x: proj.velocity.x, y: proj.velocity.y, z: proj.velocity.z },
+        usesObjectIndex: true,
+      });
+    };
+
     const count = this.activeProjectiles.length;
     for (let i = 0; i < count; i++) {
       const proj = this.activeProjectiles[i];
@@ -3368,6 +3404,11 @@ export class WorldState {
           }
           continue;
         }
+      } else if (isPlasma && proj.fuseTicks < 0 && proj.ageTicks >= PLASMA_GRENADE_MAX_UNARMED_TICKS) {
+        // Guaranteed fallback fuse arming after max flight/settle time (3.0s / 90 ticks)
+        // so a plasma grenade resting on a slope or bouncing repeatedly can never be a dud.
+        const fuseSec = proj.def.fuseTimerMin > 0 ? proj.def.fuseTimerMin : 2.0;
+        proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
       }
 
       const prevPos: Vec3 = { x: proj.position.x, y: proj.position.y, z: proj.position.z };
@@ -3524,7 +3565,9 @@ export class WorldState {
             const fuseSec = proj.def.fuseTimerMin > 0 ? proj.def.fuseTimerMin : 0.5;
             proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
           }
+          proj.bounceCount = (proj.bounceCount ?? 0) + 1;
           proj.ageTicks += 1;
+          emitGrenadeSync(proj);
           continue;
         }
         // Non-grenade vehicle hit: detonate splash if explosive (e.g. rocket) or apply direct damage
@@ -3569,6 +3612,7 @@ export class WorldState {
             y: Math.fround((proj.velocity.y - 2 * dot * worldHit.ny) * GRENADE_BOUNCE_RESTITUTION),
             z: Math.fround((proj.velocity.z - 2 * dot * worldHit.nz) * GRENADE_BOUNCE_RESTITUTION),
           };
+          proj.bounceCount = (proj.bounceCount ?? 0) + 1;
           if (!proj.bounced) {
             proj.bounced = true;
             if (isFrag) {
@@ -3578,12 +3622,17 @@ export class WorldState {
           }
           if (isPlasma && proj.fuseTicks < 0) {
             const speed = Math.hypot(proj.velocity.x, proj.velocity.y, proj.velocity.z);
-            if (speed < 0.05) {
+            if (
+              speed < PLASMA_GRENADE_ARM_SPEED ||
+              proj.bounceCount >= 2 ||
+              proj.ageTicks >= PLASMA_GRENADE_MAX_UNARMED_TICKS
+            ) {
               const fuseSec = proj.def.fuseTimerMin > 0 ? proj.def.fuseTimerMin : 2.0;
               proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
             }
           }
           proj.ageTicks += 1;
+          emitGrenadeSync(proj);
           continue;
         }
         // Non-grenade world hit: detonate (with splash if rocket)
@@ -3633,7 +3682,9 @@ export class WorldState {
             const fuseSec = proj.def.fuseTimerMin > 0 ? proj.def.fuseTimerMin : 0.5;
             proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
           }
+          proj.bounceCount = (proj.bounceCount ?? 0) + 1;
           proj.ageTicks += 1;
+          emitGrenadeSync(proj);
           continue;
         }
 
@@ -3714,6 +3765,9 @@ export class WorldState {
           }
           continue;
         }
+      }
+      if (isGrenade && proj.ageTicks % GRENADE_FLIGHT_SYNC_INTERVAL_TICKS === 0) {
+        emitGrenadeSync(proj);
       }
       if (!isGrenade && proj.ageTicks >= MAX_PROJECTILE_AGE_TICKS) {
         proj.dead = true;
@@ -4329,9 +4383,11 @@ export class WorldState {
       return null;
     }
     p.localSeq = (p.localSeq + 1) & 0x1f;
-    // Match 0x23's N - 1 temporal alignment: when stepVehicles() has already advanced
-    // `veh` to tick N (`p.updateId`), emit the snapshotted tick N - 1 (`p.prevUpdateId`)
+    // Match 0x23's N - 1 temporal alignment: when the vehicle has already been stepped
+    // to tick N (`p.updateId`), emit the snapshotted tick N - 1 (`prevSimulatedUpdateId`)
     // pose & velocity so haloce.exe does not double-step the vehicle by +1 tick on 2 Hz 0x24.
+    // If no N - 1 snapshot is available yet, pair the live state with `lastSimulatedUpdateId`
+    // so `update_id` ALWAYS matches the exact tick `position`/`velocity` were recorded.
     const usePrevSnapshot =
       veh.prevPosition !== undefined &&
       veh.prevVelocity !== undefined &&
@@ -4339,15 +4395,18 @@ export class WorldState {
       veh.prevForward !== undefined &&
       veh.prevUp !== undefined &&
       veh.lastSimulatedUpdateId === p.updateId &&
-      veh.prevSimulatedUpdateId === p.prevUpdateId;
+      veh.prevSimulatedUpdateId !== undefined;
     const pos = usePrevSnapshot ? veh.prevPosition! : veh.position;
     const vel = usePrevSnapshot ? veh.prevVelocity! : veh.velocity;
     const angVel = usePrevSnapshot ? veh.prevAngularVelocity! : veh.angularVelocity;
     const fwd = usePrevSnapshot ? veh.prevForward! : veh.forward;
     const up = usePrevSnapshot ? veh.prevUp! : veh.up;
+    const updateId = usePrevSnapshot
+      ? veh.prevSimulatedUpdateId!
+      : (veh.lastSimulatedUpdateId ?? p.prevUpdateId);
     return {
       localSeq: p.localSeq,
-      updateId: p.prevUpdateId,
+      updateId,
       objectIndex: veh.objectIndex,
       position: { x: pos.x, y: pos.y, z: pos.z },
       velocity: { x: vel.x, y: vel.y, z: vel.z },
@@ -4426,6 +4485,9 @@ export class WorldState {
       if (veh) {
         if (prevSeatIndex >= 0 && prevSeatIndex < veh.occupants.length) {
           veh.occupants[prevSeatIndex] = null;
+        }
+        if (!this.getVehicleDriver(veh)) {
+          veh.driverInputDriven = false;
         }
         // Place player at transformed seat exit marker offset (`FUN_004e0810`),
         // falling back to a cleared left offset when no marker offset is present.
@@ -4580,9 +4642,23 @@ export class WorldState {
   /**
    * Advances all vehicles by one 30 Hz tick (driver input, flipping,
    * class physics, occupant sync, falling terminal velocity, and splatters).
+   * Vehicles driven in lockstep by `stepPlayer()` (`0x0d` input ticks) are
+   * skipped here to prevent server-timer vs. client-input double-stepping.
    */
   stepVehicles(): void {
     for (const v of this.vehicles.values()) {
+      const driver = this.getVehicleDriver(v);
+      if (driver && v.driverInputDriven) {
+        continue;
+      }
+      if (!driver) {
+        v.driverInputDriven = false;
+      }
+      this.stepVehicle(v);
+    }
+  }
+
+  private stepVehicle(v: VehicleWorldState): void {
       const def = v.def;
       const phys = def.physics;
       const gravityScale = phys?.gravityScale ?? 1.0;
@@ -4621,7 +4697,7 @@ export class WorldState {
         Math.abs(v.angularVelocity.y) < 1e-6 &&
         Math.abs(v.angularVelocity.z) < 1e-6
       ) {
-        continue;
+        return;
       }
 
       const prevVx = v.velocity.x;
@@ -4785,6 +4861,7 @@ export class WorldState {
         const comZ = Number.isFinite(phys?.centerOfMass?.z) ? phys!.centerOfMass!.z : 0;
         const hoverPoints: Array<{ baseZ: number; agH: number; agStr: number; agDamp: number }> = [];
         if (phys && phys.poweredMassPoints.length > 0) {
+          const pmpMemberCounts = new Map<number, number>();
           for (const mp of phys.massPoints) {
             const pmpIdx = mp.poweredMassPointIndex;
             if (pmpIdx < 0 || pmpIdx >= phys.poweredMassPoints.length) continue;
@@ -4792,9 +4869,19 @@ export class WorldState {
             if ((pmp.flags & 0x40) === 0 || !Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) {
               continue;
             }
+            pmpMemberCounts.set(pmpIdx, (pmpMemberCounts.get(pmpIdx) ?? 0) + 1);
+          }
+          for (const mp of phys.massPoints) {
+            const pmpIdx = mp.poweredMassPointIndex;
+            if (pmpIdx < 0 || pmpIdx >= phys.poweredMassPoints.length) continue;
+            const pmp = phys.poweredMassPoints[pmpIdx];
+            if ((pmp.flags & 0x40) === 0 || !Number.isFinite(pmp.antigravHeight) || pmp.antigravHeight <= 0) {
+              continue;
+            }
+            const memberCount = pmpMemberCounts.get(pmpIdx) ?? 1;
             const agStr =
               Number.isFinite(pmp.antigravStrength) && pmp.antigravStrength > 0
-                ? pmp.antigravStrength
+                ? pmp.antigravStrength / memberCount
                 : 0;
             const agDamp = Number.isFinite(pmp.antigravDampFrac) ? pmp.antigravDampFrac : 0.02;
             hoverPoints.push({
@@ -5126,7 +5213,6 @@ export class WorldState {
           instantKill: true,
         });
       }
-    }
   }
 
   /**
