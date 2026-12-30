@@ -533,8 +533,17 @@ function flushWorldEvents(): void {
       );
       broadcastReliable(pkt2d);
 
-      const p = world.getPlayer(ev.playerIndex);
-      const reloadedWeapon = p?.weapons.find((w) => w.objectIndex === ev.weaponObjectId);
+      const p = ev.playerIndex >= 0 ? world.getPlayer(ev.playerIndex) : undefined;
+      let reloadedWeapon = p?.weapons.find((w) => w.objectIndex === ev.weaponObjectId);
+      if (!reloadedWeapon) {
+        for (const veh of world.getAllVehicles()) {
+          const vw = veh.weapons.find((w) => w.objectIndex === ev.weaponObjectId);
+          if (vw) {
+            reloadedWeapon = vw;
+            break;
+          }
+        }
+      }
       // 0x03 age (weap+0x240) is depletion in [0.0=fresh, 1.0=depleted]; hf=0 overwrites weap+0x240
       // and age >= 1.0 blocks FUN_004c72d0 firing sounds. Ballistic weapons must always send 0 (fresh).
       const ageDepletion = reloadedWeapon?.def.isBattery

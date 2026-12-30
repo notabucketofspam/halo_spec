@@ -37,6 +37,7 @@ import { parseBitstreamHeader } from "../src/net/bitstream.js";
 import {
   CONTROL_FLAG_PRIMARY_TRIGGER,
   CONTROL_FLAG_RELOAD,
+  CONTROL_FLAG_SECONDARY_TRIGGER,
 } from "../src/net/codecs.js";
 import {
   RESPAWN_TIMER_0C_CUSHION_TICKS,
@@ -48,12 +49,15 @@ import {
 import {
   DEFAULT_COMBAT_CONFIG,
   DEFAULT_EQUIPMENT_RESPAWN_SECONDS,
+  SbspFloorSampler,
   WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
   computePhysicsGroundClearance,
   computePhysicsMassPointClearance,
   computeVehicleGroundClearance,
+  computeVehiclePhysicsBroadphaseRadius,
   isWeaponTriggerClientPredicted,
   parseMapVehicles,
+  testSweptSphereTri,
   type PhysicsDef,
   type VehicleDef,
 } from "../src/game/bsp.js";
@@ -1294,5 +1298,264 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
       );
     }
     assert.ok(ghost.position.x > 3.0, `Ghost must climb hill continuously (got x=${ghost.position.x})`);
+  });
+
+  it("Fix #1 & #2: exact 3D orthogonal testSweptSphereTri and smooth walking slide along Blood Gulch rock coll & parked Warthog coll", () => {
+    // 1. Direct regression test for 45-degree angled face (previous 2D dominant-axis projection sheared by ~0.141 wu)
+    const invSqrt2 = Math.SQRT1_2;
+    const a = { x: 0, y: 0, z: 0 };
+    const b = { x: 1, y: -1, z: 0 };
+    const c = { x: 0, y: 0, z: 1 };
+    const n = { nx: invSqrt2, ny: invSqrt2, nz: 0 };
+    const r = 0.2;
+    const qIn = { x: 0.05, y: -0.05, z: 0.3 };
+    const startIn = {
+      x: qIn.x + (r + 0.05) * invSqrt2,
+      y: qIn.y + (r + 0.05) * invSqrt2,
+      z: qIn.z,
+    };
+    const dispIn = { x: -0.1 * invSqrt2, y: -0.1 * invSqrt2, z: 0 };
+    const hitIn = testSweptSphereTri(startIn, dispIn, a, b, c, n, r);
+    assert.ok(hitIn !== null, "expected interior hit on 45-degree wall near vertex a");
+    assert.ok(Math.abs(hitIn.t - 0.5) < 1e-3, `expected t≈0.5, got ${hitIn.t}`);
+
+    const mapPath = path.resolve(import.meta.dirname, "../../maps/bloodgulch.map");
+    if (!fs.existsSync(mapPath)) return;
+    const sampler = SbspFloorSampler.fromMapFile(mapPath);
+    const world = new WorldState(sampler);
+
+    // 2. Walking biped sliding along Blood Gulch boulder[0] coll at (37.93, -88.69)
+    const p = world.spawnPlayer(0, "Walker", 0);
+    const rockFloor = sampler.sampleFloor(36.0, -88.69, 5.0);
+    assert.ok(rockFloor !== null);
+    p.position = { x: Math.fround(36.0), y: Math.fround(-88.69), z: Math.fround(rockFloor.z) };
+    p.prevPosition = { ...p.position };
+    p.floorZ = rockFloor.z;
+    p.groundNx = rockFloor.nx;
+    p.groundNy = rockFloor.ny;
+    p.groundNz = rockFloor.nz;
+    p.airborne = false;
+    // Walk diagonally (+X, +Y) toward boulder[0] so the biped contacts and slides smoothly along its face
+    world.applyInput(p.playerIndex, {
+      updateId: 1,
+      yaw: 0.35,
+      pitch: 0,
+      digitalThrottle: { forward: true, back: false, left: false, right: false },
+    });
+    let prevYRock = p.position.y;
+    for (let t = 0; t < 45; t++) {
+      const pxBefore = p.position.x;
+      world.stepPlayer(p.playerIndex);
+      const stepDist = Math.hypot(p.position.x - pxBefore, p.position.y - prevYRock);
+      assert.ok(stepDist < 0.12, `unexpected snap against rock coll on tick ${t}: dist=${stepDist}`);
+      prevYRock = p.position.y;
+    }
+    assert.ok(p.position.y > -88.69 + 0.5, `expected smooth slide along rock, y=${p.position.y}`);
+
+    // 3. Walking biped sliding along a parked Blood Gulch Warthog coll hull
+    const warthogDef = sampler.vehicles.palette.find((v) => v.name.includes("mp_warthog"));
+    assert.ok(warthogDef);
+    const clearFloor = sampler.sampleFloor(65.0, -120.0, 10.0);
+    assert.ok(clearFloor !== null);
+    const hog = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 65.0, y: -120.0, z: clearFloor.z + 0.5 },
+      rotation: { yaw: 0.4, pitch: 0, roll: 0 },
+      vehicleDatum: warthogDef.datum,
+      def: warthogDef,
+    });
+    for (let s = 0; s < 30; s++) world.stepVehicles();
+
+    p.position = {
+      x: Math.fround(hog.position.x - 1.6),
+      y: Math.fround(hog.position.y - 0.3),
+      z: Math.fround(clearFloor.z),
+    };
+    p.prevPosition = { ...p.position };
+    p.vx = 0;
+    p.vy = 0;
+    p.vz = 0;
+    p.airborne = false;
+    world.applyInput(p.playerIndex, {
+      updateId: 2,
+      yaw: 0.25,
+      pitch: 0,
+      digitalThrottle: { forward: true, back: false, left: false, right: false },
+    });
+    for (let t = 0; t < 40; t++) {
+      const x0 = p.position.x;
+      const y0 = p.position.y;
+      world.stepPlayer(p.playerIndex);
+      const stepDist = Math.hypot(p.position.x - x0, p.position.y - y0);
+      assert.ok(stepDist < 0.12, `unexpected snap against Warthog coll on tick ${t}: dist=${stepDist}`);
+    }
+    assert.ok(p.position.x > hog.position.x - 1.5, "biped should advance/slide smoothly along parked Warthog");
+  });
+
+  it("Fix #3: sleeping Blood Gulch Warthog wakes reliably on bumper-to-bumper collision for both activeIdx < sleepingIdx and activeIdx > sleepingIdx", () => {
+    const mapPath = path.resolve(import.meta.dirname, "../../maps/bloodgulch.map");
+    if (!fs.existsSync(mapPath)) return;
+    const sampler = SbspFloorSampler.fromMapFile(mapPath);
+    const warthogDef = sampler.vehicles.palette.find((v) => v.name.includes("mp_warthog"));
+    assert.ok(warthogDef, "expected mp_warthog in bloodgulch.map");
+
+    // Broadphase radius must cover all mass points (Warthog maxMpR ≈ 1.207 > collBoundingRadius ≈ 1.134)
+    const physBroadR = computeVehiclePhysicsBroadphaseRadius(warthogDef);
+    assert.ok(
+      physBroadR >= 1.20,
+      `expected Warthog physics broadphase radius >= 1.20 to cover bumper/tire mass points, got ${physBroadR}`,
+    );
+
+    const floor = sampler.sampleFloor(65.0, -120.0, 10.0);
+    assert.ok(floor !== null);
+
+    for (const activeFirst of [true, false]) {
+      const world = new WorldState(sampler);
+      const spawnHog = (idx: number, x: number) =>
+        world.spawnVehicle({
+          index: idx,
+          typeIndex: 0,
+          notPlacedFlags: 0,
+          position: { x, y: -120.0, z: floor.z + 0.45 },
+          rotation: { yaw: 0, pitch: 0, roll: 0 },
+          vehicleDatum: warthogDef.datum,
+          def: warthogDef,
+        });
+
+      // Spawn in both index orders (activeIdx < sleepingIdx and activeIdx > sleepingIdx)
+      const vA = spawnHog(0, activeFirst ? 63.0 : 65.1);
+      const vB = spawnHog(1, activeFirst ? 65.1 : 63.0);
+      const activeVeh = activeFirst ? vA : vB;
+      const sleepingVeh = activeFirst ? vB : vA;
+
+      // Put sleepingVeh to sleep, drive activeVeh into its bumper
+      sleepingVeh.atRest = true;
+      sleepingVeh.sleepTimer = 0;
+      sleepingVeh.velocity = { x: 0, y: 0, z: 0 };
+      sleepingVeh.forceImmediateSync05 = false;
+
+      activeVeh.atRest = false;
+      activeVeh.velocity = { x: 0.25, y: 0, z: 0 };
+      const initialSleepX = sleepingVeh.position.x;
+
+      let wokeWithImmediateSync = false;
+      for (let t = 0; t < 10; t++) {
+        world.stepVehicles();
+        if (!sleepingVeh.atRest && sleepingVeh.forceImmediateSync05) {
+          wokeWithImmediateSync = true;
+        }
+      }
+
+      assert.equal(
+        wokeWithImmediateSync,
+        true,
+        `sleeping Warthog must wake with forceImmediateSync05=true (activeFirst=${activeFirst})`,
+      );
+      assert.equal(
+        sleepingVeh.atRest,
+        false,
+        `sleeping Warthog must remain awake after bumper collision (activeFirst=${activeFirst})`,
+      );
+      assert.ok(
+        sleepingVeh.position.x > initialSleepX + 0.05,
+        `sleeping Warthog must move under collision impulse (activeFirst=${activeFirst}, dx=${sleepingVeh.position.x - initialSleepX})`,
+      );
+    }
+  });
+
+  it("Fix #4: Blood Gulch Banshee alt-fire (Fuel Rod Cannon) reloads via 0x2b -> timer -> 0x2d and fires a second Fuel Rod", () => {
+    const mapPath = path.resolve(import.meta.dirname, "../../maps/bloodgulch.map");
+    if (!fs.existsSync(mapPath)) return;
+    const sampler = SbspFloorSampler.fromMapFile(mapPath);
+    const bansheeDef = sampler.vehicles.palette.find((v) => v.name.includes("banshee_mp"));
+    assert.ok(bansheeDef, "expected banshee_mp in bloodgulch.map");
+
+    const world = new WorldState(sampler);
+    const floor = sampler.sampleFloor(65.0, -120.0, 10.0);
+    assert.ok(floor !== null);
+    const banshee = world.spawnVehicle({
+      index: 0,
+      typeIndex: 4,
+      notPlacedFlags: 0,
+      position: { x: 65.0, y: -120.0, z: floor.z + 2.0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: bansheeDef.datum,
+      def: bansheeDef,
+    });
+    const pilot = world.spawnPlayer(0, "Pilot", 0);
+    banshee.occupants[0] = pilot.playerIndex;
+    pilot.vehicleId = banshee.id;
+    pilot.seatIndex = 0;
+
+    assert.equal(banshee.weapons.length, 1);
+    const gun = banshee.weapons[0];
+    assert.equal(gun.def.magSize, 1);
+    assert.ok(gun.def.chamberTimeSec >= 3.9, `expected 4.0s Fuel Rod chamberTimeSec, got ${gun.def.chamberTimeSec}`);
+    assert.equal(gun.def.triggers?.[0]?.magazineIndex, -1);
+    assert.equal(gun.def.triggers?.[1]?.magazineIndex, 0);
+
+    // 1. Fire first Fuel Rod via secondary trigger
+    world.drainEvents();
+    world.applyInput(pilot.playerIndex, {
+      updateId: 1,
+      yaw: 0,
+      pitch: 0,
+      controlFlags: CONTROL_FLAG_SECONDARY_TRIGGER,
+    });
+    world.stepPlayer(pilot.playerIndex);
+    const eventsAfterShot1 = world.drainEvents();
+    const reloadStartEv = eventsAfterShot1.find(
+      (e) => e.type === "weapon_reload_started" && e.weaponObjectId === gun.objectIndex,
+    );
+    assert.ok(reloadStartEv, "expected 0x2b weapon_reload_started after first Fuel Rod shot");
+    assert.equal(gun.roundsLoaded, 0);
+    assert.equal(gun.reloadTimer, Math.round(gun.def.chamberTimeSec * 30));
+
+    // Verify firing again mid-reload is blocked while primary bolts (trg[0], mag=-1) still fire
+    world.applyInput(pilot.playerIndex, {
+      updateId: 2,
+      yaw: 0,
+      pitch: 0,
+      controlFlags: CONTROL_FLAG_PRIMARY_TRIGGER | CONTROL_FLAG_SECONDARY_TRIGGER,
+    });
+    world.stepPlayer(pilot.playerIndex);
+    assert.equal(gun.roundsLoaded, 0, "Fuel Rod must not fire while reloading");
+
+    // 2. Advance through the 4.0s (120-tick) reload cycle with triggers released
+    let sawReloaded = false;
+    for (let t = 3; t <= 130; t++) {
+      world.applyInput(pilot.playerIndex, {
+        updateId: t & 0x3f,
+        yaw: 0,
+        pitch: 0,
+        controlFlags: 0,
+      });
+      world.stepPlayer(pilot.playerIndex);
+      const evs = world.drainEvents();
+      if (evs.some((e) => e.type === "weapon_reloaded" && e.weaponObjectId === gun.objectIndex && e.roundsLoaded === 1)) {
+        sawReloaded = true;
+        break;
+      }
+    }
+    assert.equal(sawReloaded, true, "expected 0x2d weapon_reloaded with roundsLoaded=1 after 4.0s");
+    assert.equal(gun.roundsLoaded, 1);
+    assert.equal(gun.reloadTimer, 0);
+
+    // 3. Fire a second Fuel Rod cleanly and verify reload restarts
+    world.applyInput(pilot.playerIndex, {
+      updateId: 10,
+      yaw: 0,
+      pitch: 0,
+      controlFlags: CONTROL_FLAG_SECONDARY_TRIGGER,
+    });
+    world.stepPlayer(pilot.playerIndex);
+    const eventsAfterShot2 = world.drainEvents();
+    const reloadStartEv2 = eventsAfterShot2.find(
+      (e) => e.type === "weapon_reload_started" && e.weaponObjectId === gun.objectIndex,
+    );
+    assert.ok(reloadStartEv2, "expected second Fuel Rod shot to fire and restart 0x2b reload cycle");
+    assert.equal(gun.roundsLoaded, 0);
   });
 });

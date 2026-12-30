@@ -31,6 +31,7 @@ import {
   computeVehicleBoundingRadius,
   computeVehicleGroundClearance,
   computeVehicleLocalBounds,
+  computeVehiclePhysicsBroadphaseRadius,
   getVehicleCollTriangles,
   isWeaponTriggerClientPredicted,
   type BipedPhysicsConfig,
@@ -419,6 +420,7 @@ export interface VehicleWorldState {
   groundContacts: number; // count of mass points in ground contact (obj+0x10 & 0x02 when > 0)
   forceImmediateSync05: boolean; // *(uint8*)(obj + 0x524) == 1 (bypass 4-tick 0x05 throttle)
   pendingSleepSync05: boolean; // emit one final atRest=true 0x05 on sleep transition
+  wokenByExternalImpulse?: boolean; // prevents same-tick re-sleep before wake 0x05 is sent
   lastSync05Tick: number; // obj+0x0c (-1 until first 0x05 sent)
   sync05Seq: number; // obj+0x527 (0..254)
   extForce: Vec3; // obj+0x508..0x510 vehicle-vs-vehicle collision force accumulator
@@ -454,7 +456,8 @@ export interface WeaponRuntimeState {
   age: number; // 0..1
   reloadTimer: number; // ticks remaining
   reloadTicksTotal?: number; // total ticks for current reload (for >50% interrupt check)
-  fireCooldown: number; // ticks remaining
+  fireCooldown: number; // ticks remaining (trigger 0)
+  secondaryFireCooldown?: number; // ticks remaining (trigger 1, e.g. Banshee Fuel Rod / Scorpion MG)
   chargeTicks?: number; // ticks holding primary_trigger on multi-trigger plasma weapons (e.g. Plasma Pistol trg[1])
 }
 
@@ -2990,14 +2993,76 @@ export class WorldState {
     return false;
   }
 
+  private startVehicleWeaponReload(
+    veh: VehicleWorldState,
+    w: WeaponRuntimeState,
+    playerIndex: number,
+  ): void {
+    if (w.def.isBattery || w.def.magSize <= 0 || w.reloadTimer > 0 || w.roundsReserve <= 0) {
+      return;
+    }
+    const reloadSec = w.def.chamberTimeSec > 0 ? w.def.chamberTimeSec : 4.0;
+    const totalTicks = Math.max(1, Math.round(reloadSec * 30));
+    w.reloadTicksTotal = totalTicks;
+    w.reloadTimer = totalTicks;
+    this.pendingEvents.push({
+      type: "weapon_reload_started",
+      playerIndex,
+      objectIndex: veh.objectIndex,
+      weaponObjectId: w.objectIndex,
+      magazineIndex: 0,
+      roundsLoaded: w.roundsLoaded,
+      roundsReserve: w.roundsReserve,
+    });
+  }
+
+  private stepVehicleWeaponTimers(veh: VehicleWorldState, playerIndex: number): void {
+    for (const vw of veh.weapons) {
+      if (vw.fireCooldown > 0) vw.fireCooldown -= 1;
+      if ((vw.secondaryFireCooldown ?? 0) > 0) {
+        vw.secondaryFireCooldown = (vw.secondaryFireCooldown ?? 0) - 1;
+      }
+      if (vw.heat > 0) vw.heat = Math.max(0, vw.heat - 0.02);
+
+      if (vw.reloadTimer > 0) {
+        vw.reloadTimer -= 1;
+        if (vw.reloadTimer === 0 && !vw.def.isBattery && vw.def.magSize > 0) {
+          vw.reloadTicksTotal = 0;
+          const maxReload =
+            vw.def.roundsReloaded && vw.def.roundsReloaded > 0
+              ? vw.def.roundsReloaded
+              : vw.def.magSize;
+          const needed = Math.max(0, vw.def.magSize - vw.roundsLoaded);
+          const take = Math.min(needed, maxReload, vw.roundsReserve);
+          vw.roundsLoaded += take;
+          vw.roundsReserve -= take;
+          this.pendingEvents.push({
+            type: "weapon_reloaded",
+            playerIndex,
+            objectIndex: veh.objectIndex,
+            weaponObjectId: vw.objectIndex,
+            magazineIndex: 0,
+            roundsLoaded: vw.roundsLoaded,
+            roundsReserve: vw.roundsReserve,
+            age: vw.age,
+          });
+        }
+      } else if (
+        !vw.def.isBattery &&
+        vw.def.magSize > 0 &&
+        vw.roundsLoaded <= 0 &&
+        vw.roundsReserve > 0
+      ) {
+        this.startVehicleWeaponReload(veh, vw, playerIndex);
+      }
+    }
+  }
+
   private stepSeatedVehicleCombat(p: PlayerWorldState, veh: VehicleWorldState): void {
     if (veh.weapons.length === 0) return;
     if (!this.seatControlsVehicleWeapon(veh, p.seatIndex)) return;
 
-    for (const vw of veh.weapons) {
-      if (vw.fireCooldown > 0) vw.fireCooldown -= 1;
-      if (vw.heat > 0) vw.heat = Math.max(0, vw.heat - 0.02);
-    }
+    this.stepVehicleWeaponTimers(veh, p.playerIndex);
 
     const primaryHeld = (p.controlFlags & CONTROL_FLAG_PRIMARY_TRIGGER) !== 0;
     const secondaryHeld = (p.controlFlags & CONTROL_FLAG_SECONDARY_TRIGGER) !== 0;
@@ -3007,14 +3072,26 @@ export class WorldState {
     let fired = false;
 
     if (primaryHeld && primaryWeapon.fireCooldown <= 0) {
-      fired = this.fireVehicleWeapon(p, veh, primaryWeapon, 0);
-    } else if (secondaryHeld) {
-      if ((primaryWeapon.def.triggers?.length ?? 0) > 1 && primaryWeapon.fireCooldown <= 0) {
-        fired = this.fireVehicleWeapon(p, veh, primaryWeapon, 1);
+      if (this.fireVehicleWeapon(p, veh, primaryWeapon, 0)) {
+        fired = true;
+      }
+    }
+    if (secondaryHeld) {
+      if (
+        (primaryWeapon.def.triggers?.length ?? 0) > 1 &&
+        (primaryWeapon.secondaryFireCooldown ?? 0) <= 0
+      ) {
+        if (this.fireVehicleWeapon(p, veh, primaryWeapon, 1)) {
+          fired = true;
+        }
       } else if (veh.weapons.length > 1 && veh.weapons[1].fireCooldown <= 0) {
-        fired = this.fireVehicleWeapon(p, veh, veh.weapons[1], 0);
-      } else if (primaryWeapon.fireCooldown <= 0) {
-        fired = this.fireVehicleWeapon(p, veh, primaryWeapon, 0);
+        if (this.fireVehicleWeapon(p, veh, veh.weapons[1], 0)) {
+          fired = true;
+        }
+      } else if ((primaryWeapon.def.triggers?.length ?? 0) <= 1 && primaryWeapon.fireCooldown <= 0) {
+        if (this.fireVehicleWeapon(p, veh, primaryWeapon, 0)) {
+          fired = true;
+        }
       }
     }
 
@@ -3033,7 +3110,7 @@ export class WorldState {
   ): boolean {
     const def = w.def;
     const trg =
-      triggerIndex > 0 && def.triggers && def.triggers[triggerIndex]
+      def.triggers && def.triggers[triggerIndex]
         ? def.triggers[triggerIndex]
         : null;
     const projDatum = trg ? trg.projectileDatum : def.projectileDatum;
@@ -3043,10 +3120,34 @@ export class WorldState {
       DEFAULT_COMBAT_CONFIG.projectilesByDatum.get(projDatum);
     if (!projDef) return false;
 
+    const magIdx = trg?.magazineIndex ?? 0;
+    const usesMagazine = !def.isBattery && def.magSize > 0 && magIdx >= 0;
+    const roundsPerShot = Math.max(1, trg?.roundsPerShot ?? 1);
+    if (usesMagazine) {
+      if (w.reloadTimer > 0 || w.roundsLoaded < roundsPerShot) {
+        if (w.reloadTimer <= 0 && w.roundsLoaded < roundsPerShot && w.roundsReserve > 0) {
+          this.startVehicleWeaponReload(veh, w, p.playerIndex);
+        }
+        return false;
+      }
+    }
+
     const rpsMin = trg ? trg.rpsMin : def.rpsMin;
     const rpsMax = trg ? trg.rpsMax : def.rpsMax;
-    const rps = rpsMax > 0 ? rpsMax : rpsMin > 0 ? rpsMin : 1.0;
-    w.fireCooldown = Math.max(1, Math.round(30 / rps));
+    const rps = rpsMax > 0 ? rpsMax : rpsMin > 0 ? rpsMin : 0;
+    const cooldownTicks = rps > 0 ? Math.max(1, Math.round(30 / rps)) : 1;
+    if (triggerIndex > 0) {
+      w.secondaryFireCooldown = cooldownTicks;
+    } else {
+      w.fireCooldown = cooldownTicks;
+    }
+
+    if (usesMagazine) {
+      w.roundsLoaded = Math.max(0, w.roundsLoaded - roundsPerShot);
+      if (w.roundsLoaded <= 0 && w.roundsReserve > 0) {
+        this.startVehicleWeaponReload(veh, w, p.playerIndex);
+      }
+    }
 
     const count = Math.max(1, trg ? trg.projectilesPerShot : def.projectilesPerShot);
     const err = Math.max(
@@ -3651,6 +3752,7 @@ export class WorldState {
     v.sleepTimer = 0;
     v.pendingSleepSync05 = false;
     v.forceImmediateSync05 = true;
+    v.wokenByExternalImpulse = true;
     return imp;
   }
 
@@ -5243,10 +5345,8 @@ export class WorldState {
     if (n < 2) return;
     for (let i = 0; i < n; i++) {
       const v1 = vehicles[i];
-      if (v1.driverInputDriven && this.getVehicleDriver(v1)) continue;
       for (let j = i + 1; j < n; j++) {
         const v2 = vehicles[j];
-        if (v2.driverInputDriven && this.getVehicleDriver(v2)) continue;
         const key = this.vehiclePairKey(v1.id, v2.id);
         if (this.resolvedVehiclePairs.has(key)) continue;
         this.resolvedVehiclePairs.add(key);
@@ -5257,8 +5357,8 @@ export class WorldState {
 
   private resolveVehiclePairCollision(v1: VehicleWorldState, v2: VehicleWorldState): void {
     if (v1.atRest && v2.atRest) return;
-    const r1Bound = computeVehicleBoundingRadius(v1.def) + 0.5;
-    const r2Bound = computeVehicleBoundingRadius(v2.def) + 0.5;
+    const r1Bound = computeVehiclePhysicsBroadphaseRadius(v1.def) + 0.5;
+    const r2Bound = computeVehiclePhysicsBroadphaseRadius(v2.def) + 0.5;
     const dxB = v1.position.x - v2.position.x;
     const dyB = v1.position.y - v2.position.y;
     const dzB = v1.position.z - v2.position.z;
@@ -5363,10 +5463,12 @@ export class WorldState {
       v1.sleepTimer = 0;
       v1.pendingSleepSync05 = false;
       v1.forceImmediateSync05 = true;
+      v1.wokenByExternalImpulse = true;
       v2.atRest = false;
       v2.sleepTimer = 0;
       v2.pendingSleepSync05 = false;
       v2.forceImmediateSync05 = true;
+      v2.wokenByExternalImpulse = true;
     }
   }
 
@@ -5546,16 +5648,33 @@ export class WorldState {
         Math.abs(v.extTorque.x) > 1e-6 ||
         Math.abs(v.extTorque.y) > 1e-6 ||
         Math.abs(v.extTorque.z) > 1e-6;
+      const wokenExternally = !!v.wokenByExternalImpulse;
+      v.wokenByExternalImpulse = false;
       const hasDriverControlWake =
         Math.abs(v.throttle) > 1e-6 ||
         Math.abs(v.slide) > 1e-6 ||
         (hasActiveDriver && Math.abs(v.steer) > 1e-6) ||
         (isHoverVehicle && (v.hoverPower > 1e-6 || hoverPowerChanging));
 
-      if (flipping || hasDriverControlWake || hasExtForce) {
+      if (flipping || hasDriverControlWake || hasExtForce || wokenExternally) {
         v.atRest = false;
         v.sleepTimer = 0;
         v.pendingSleepSync05 = false;
+      }
+
+      // Advance unoccupied vehicle weapon reload/cooldown timers (e.g. Banshee Fuel Rod
+      // reloading after the driver exits); occupied gunner seats step in stepSeatedVehicleCombat.
+      if (!hasActiveDriver && v.weapons.length > 0) {
+        const hasPendingWeaponTimer = v.weapons.some(
+          (vw) =>
+            vw.reloadTimer > 0 ||
+            vw.fireCooldown > 0 ||
+            (vw.secondaryFireCooldown ?? 0) > 0 ||
+            vw.heat > 0,
+        );
+        if (hasPendingWeaponTimer) {
+          this.stepVehicleWeaponTimers(v, -1);
+        }
       }
 
       const prevVx = v.velocity.x;
@@ -6229,6 +6348,8 @@ export class WorldState {
           !flipping &&
           !hasDriverControlWake &&
           !hoverPowerChanging &&
+          !hasExtForce &&
+          !wokenExternally &&
           allMpSlow &&
           groundContactCount >= 3 &&
           dynamicOrBreakableCount === 0 &&
@@ -6597,6 +6718,8 @@ export class WorldState {
           !flipping &&
           !hasDriverControlWake &&
           !hoverPowerChanging &&
+          !hasExtForce &&
+          !wokenExternally &&
           hadGroundContact &&
           velSq < VEHICLE_SLEEP_VEL_SQ &&
           angVelSq < VEHICLE_SLEEP_ANG_VEL_SQ
