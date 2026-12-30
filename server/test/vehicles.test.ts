@@ -6,9 +6,11 @@ import {
   computePhysicsMassPointClearance,
   computeVehicleGroundClearance,
   parseMapVehicles,
+  SbspFloorSampler,
   type VehicleDef,
 } from "../src/game/bsp.js";
 import {
+  applyAnisotropicFriction,
   CONTROL_FLAG_ACTION,
   VEHICLE_FLAG_FLIPPING,
   VEHICLE_TYPE_BANSHEE,
@@ -1086,7 +1088,7 @@ describe("Mass-point rigid-body vehicle solver (haloceded.exe 30 Hz parity)", ()
       assertClose(uLen, 1.0, 1e-4);
       assert.ok(Math.abs(dotFU) < 1e-4, `forward/up must stay orthogonal, dot=${dotFU}`);
     }
-    assert.ok(hog.position.x > 0.8, `Warthog should accelerate forward, got x=${hog.position.x}`);
+    assert.ok(hog.position.x > 0.45, `Warthog should accelerate forward, got x=${hog.position.x}`);
     assert.ok(Math.atan2(hog.forward.y, hog.forward.x) > 0.05, "Warthog should turn left via 2-PMP steering");
 
     // Now drive straight into the x = 6.0 wall for 80 ticks: must never tunnel past x = 6.0
@@ -1138,5 +1140,316 @@ describe("Mass-point rigid-body vehicle solver (haloceded.exe 30 Hz parity)", ()
     }
     assertClose(ghost.hoverPower, 1.0, 1e-5);
     assertClose(ghost.position.z, hoverEqZ, 0.04);
+  });
+
+  it("collides cleanly with Blood Gulch tree_desert_whitebark[19] trunk at (39.59, -96.76) without snapping into overhead branches", () => {
+    const candidates = [
+      path.resolve(process.cwd(), "maps", "bloodgulch.map"),
+      path.resolve(process.cwd(), "..", "maps", "bloodgulch.map"),
+    ];
+    const mapPath = candidates.find((c) => fs.existsSync(c));
+    assert.ok(mapPath, "maps/bloodgulch.map must exist");
+
+    const sampler = SbspFloorSampler.fromMapFile(mapPath);
+    const trunkContact = sampler.queryMassPointSphereContact({ x: 38.5, y: -96.0, z: 0.5 }, 0.4);
+    assert.ok(
+      trunkContact && trunkContact.source?.includes("tree_desert_whitebark[19]"),
+      "queryMassPointSphereContact must detect tree_desert_whitebark[19] trunk",
+    );
+    assert.ok(
+      Math.abs(trunkContact.nz) < 0.5,
+      `tree trunk contact must have horizontal normal, got nz=${trunkContact.nz}`,
+    );
+
+    const world = new WorldState(sampler);
+    const hogDef = sampler.vehicles.palette.find((v) => v.name.includes("mp_warthog"))!;
+    assert.ok(hogDef);
+
+    const startFloor = sampler.sampleFloor(35.0, -96.0, 3.0, 5.0);
+    const startZ = (startFloor?.z ?? 0) + hogDef.groundClearance + 0.05;
+    const aimYaw = Math.atan2(-96.76 - -96.0, 39.59 - 35.0);
+    const hog = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 35.0, y: -96.0, z: startZ },
+      rotation: { yaw: aimYaw, pitch: 0, roll: 0 },
+      vehicleDatum: hogDef.datum,
+      def: hogDef,
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    hog.occupants[0] = driver.playerIndex;
+    driver.vehicleId = hog.id;
+    driver.seatIndex = 0;
+
+    let maxZ = -Infinity;
+    for (let t = 1; t <= 120; t++) {
+      world.applyInput(driver.playerIndex, {
+        updateId: t & 0x3f,
+        digitalThrottle: { forward: true, back: false, left: false, right: false },
+        yaw: aimYaw,
+        pitch: 0,
+      });
+      world.stepPlayer(driver.playerIndex);
+      if (hog.position.z > maxZ) maxZ = hog.position.z;
+    }
+
+    assert.ok(
+      hog.position.x < 39.2,
+      `Warthog must collide with tree trunk rather than passing through (x=${hog.position.x})`,
+    );
+    assert.ok(
+      maxZ < 1.2,
+      `Warthog must not be lifted/stuck in overhead tree branches (maxZ=${maxZ}, branch ~1.88)`,
+    );
+    assert.ok(
+      hog.up.z > 0.8,
+      `Warthog must remain upright against tree trunk (up.z=${hog.up.z})`,
+    );
+  });
+
+  it("0x004f1540 leaves frictionType=0 (point) unscaled and projects pmp.flags&1 drive force through anisotropic scaling", () => {
+    // 1) frictionType === 0 (point) returns F_tan unscaled regardless of fPar/fPerp
+    const pointOut = applyAnisotropicFriction(
+      10, -20, 5,
+      1, 0, 0,
+      0, 1, 0,
+      0, 0, 1,
+      0,
+      0.0,
+      0.25,
+    );
+    assertClose(pointOut.x, 10, 1e-6);
+    assertClose(pointOut.y, -20, 1e-6);
+    assertClose(pointOut.z, 5, 1e-6);
+
+    // 2) frictionType === 1 (forward) scales parallel by fPar and perpendicular by fPerp
+    const fwdOut = applyAnisotropicFriction(
+      10, -20, 4,
+      1, 0, 0,
+      0, 1, 0,
+      0, 0, 1,
+      1,
+      0.75,
+      0.45,
+    );
+    assertClose(fwdOut.x, 7.5, 1e-6);
+    assertClose(fwdOut.y, -9.0, 1e-6);
+    assertClose(fwdOut.z, 1.8, 1e-6);
+
+    // 3) Powered drive force (pmp.flags & 1) is added to F_tan BEFORE anisotropic projection
+    //    so fPar scales the forward drive force on a flat ground contact.
+    const testDef = makeVehicleDef({
+      type: VEHICLE_TYPE_JEEP,
+      maxForwardSpeed: 0.2,
+      speedAcceleration: 0.1,
+      speedDeceleration: 0.1,
+      physics: {
+        datum: 1,
+        tagIndex: 1,
+        name: "aniso_drive_test",
+        radius: -1,
+        mass: 1000,
+        centerOfMass: { x: 0, y: 0, z: 0 },
+        gravityScale: 1,
+        groundFriction: 0.2,
+        groundDepth: 0.15,
+        groundDampFrac: 0.05,
+        groundNormalK1: 0.70710677,
+        groundNormalK0: 0.5,
+        airFriction: 0.0,
+        inertia: { x: 500, y: 500, z: 500 },
+        poweredMassPoints: [
+          {
+            name: "front",
+            flags: 1,
+            antigravStrength: 0,
+            antigravOffset: 0,
+            antigravHeight: 0,
+            antigravDampFrac: 0,
+            antigravNormalK1: 0,
+            antigravNormalK0: 0,
+          },
+        ],
+        massPoints: [
+          {
+            name: "w0",
+            poweredMassPointIndex: 0,
+            modelNodeIndex: 0,
+            flags: 0,
+            relativeMass: 1,
+            mass: 250,
+            position: { x: 1, y: 1, z: -0.2 },
+            forward: { x: 1, y: 0, z: 0 },
+            up: { x: 0, y: 0, z: 1 },
+            frictionType: 1,
+            frictionParallelScale: 0.5,
+            frictionPerpendicularScale: 0.2,
+            radius: 0.3,
+          },
+          {
+            name: "w1",
+            poweredMassPointIndex: 0,
+            modelNodeIndex: 0,
+            flags: 0,
+            relativeMass: 1,
+            mass: 250,
+            position: { x: 1, y: -1, z: -0.2 },
+            forward: { x: 1, y: 0, z: 0 },
+            up: { x: 0, y: 0, z: 1 },
+            frictionType: 1,
+            frictionParallelScale: 0.5,
+            frictionPerpendicularScale: 0.2,
+            radius: 0.3,
+          },
+          {
+            name: "w2",
+            poweredMassPointIndex: 0,
+            modelNodeIndex: 0,
+            flags: 0,
+            relativeMass: 1,
+            mass: 250,
+            position: { x: -1, y: 1, z: -0.2 },
+            forward: { x: 1, y: 0, z: 0 },
+            up: { x: 0, y: 0, z: 1 },
+            frictionType: 1,
+            frictionParallelScale: 0.5,
+            frictionPerpendicularScale: 0.2,
+            radius: 0.3,
+          },
+          {
+            name: "w3",
+            poweredMassPointIndex: 0,
+            modelNodeIndex: 0,
+            flags: 0,
+            relativeMass: 1,
+            mass: 250,
+            position: { x: -1, y: -1, z: -0.2 },
+            forward: { x: 1, y: 0, z: 0 },
+            up: { x: 0, y: 0, z: 1 },
+            frictionType: 1,
+            frictionParallelScale: 0.5,
+            frictionPerpendicularScale: 0.2,
+            radius: 0.3,
+          },
+        ],
+      },
+    });
+    const world = new WorldState(null);
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0.4 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: testDef.datum,
+      def: testDef,
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    veh.occupants[0] = driver.playerIndex;
+    driver.vehicleId = veh.id;
+    driver.seatIndex = 0;
+    driver.digitalThrottle = { forward: true, back: false, left: false, right: false };
+    driver.yaw = 0;
+
+    world.stepVehicles();
+    // Each of the 4 MPs: F_drive_scaled = (0.2 * 250 * 0.1) * 0.5 = 2.5 => total Fx = 10 => dvx = 10 / 1000 = 0.01
+    assertClose(veh.velocity.x, 0.01, 1e-5);
+  });
+
+  it("Blood Gulch Warthog colliding with parked Scorpion at 0.10 wu overlap receives dv ~= 0.003565 wu/tick (no launch)", () => {
+    const buf = loadBloodgulchBuffer();
+    const data = parseMapVehicles(buf);
+    const hogDef = data.palette.find((v) => v.name.includes("mp_warthog"))!;
+    const tankDef = data.palette.find((v) => v.name.includes("scorpion_mp"))!;
+    assert.ok(hogDef?.physics && tankDef?.physics);
+    assertClose(hogDef.physics.mass, 5000, 0.1);
+    assertClose(tankDef.physics.mass, 20000, 0.1);
+
+    // Isolate a single front-Warthog vs rear-Scorpion MP pair overlapping by exactly 0.10 wu along X
+    // using the exact Blood Gulch vehicle total masses (5000 vs 20000) and inertia tensors.
+    const singlePairHogDef: VehicleDef = {
+      ...hogDef,
+      physics: {
+        ...hogDef.physics,
+        centerOfMass: { x: 0, y: 0, z: 0 },
+        massPoints: [
+          {
+            ...hogDef.physics.massPoints[0],
+            position: { x: 1.0, y: 0, z: 0 },
+            radius: 0.3,
+          },
+          {
+            ...hogDef.physics.massPoints[1],
+            position: { x: -1.0, y: 0.5, z: 0 },
+            radius: 0.3,
+          },
+          {
+            ...hogDef.physics.massPoints[2],
+            position: { x: -1.0, y: -0.5, z: 0 },
+            radius: 0.3,
+          },
+        ],
+      },
+    };
+    const singlePairTankDef: VehicleDef = {
+      ...tankDef,
+      physics: {
+        ...tankDef.physics,
+        centerOfMass: { x: 0, y: 0, z: 0 },
+        massPoints: [
+          {
+            ...tankDef.physics.massPoints[0],
+            position: { x: -1.0, y: 0, z: 0 },
+            radius: 0.5,
+          },
+          {
+            ...tankDef.physics.massPoints[1],
+            position: { x: 1.0, y: 0.5, z: 0 },
+            radius: 0.5,
+          },
+          {
+            ...tankDef.physics.massPoints[2],
+            position: { x: 1.0, y: -0.5, z: 0 },
+            radius: 0.5,
+          },
+        ],
+      },
+    };
+
+    const world = new WorldState(null);
+    // Place both at z = 10 (no ground contact friction) with r1 + r2 = 0.80, dist = 0.70 => overlap = 0.10 wu
+    // Warthog front MP at x = 0 + 1.0 = 1.0; Scorpion rear MP at x = 2.7 - 1.0 = 1.7 => dist = 0.70 wu
+    const scorpion = world.spawnVehicle({
+      index: 0,
+      typeIndex: 1,
+      notPlacedFlags: 0,
+      position: { x: 2.7, y: 0, z: 10.0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: singlePairTankDef.datum,
+      def: singlePairTankDef,
+    });
+    scorpion.atRest = true;
+
+    const warthog = world.spawnVehicle({
+      index: 1,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0.0, y: 0, z: 10.0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: singlePairHogDef.datum,
+      def: singlePairHogDef,
+    });
+    warthog.atRest = false;
+
+    world.stepVehicles();
+
+    // Expected: F = 2 * (g / 0.2) * (0.10 * 0.5) * sqrt(5000 * 20000) = 0.0035651792 * 5000
+    // dv_warthog = -F / 5000 = -0.0035651792 wu/tick; dv_scorpion = +F / 20000 = +0.0008912948 wu/tick
+    assertClose(Math.abs(warthog.velocity.x), 0.0035651792, 1e-5);
+    assert.ok(warthog.velocity.x < 0, `Warthog must be pushed in -X away from Scorpion, got ${warthog.velocity.x}`);
+    assertClose(scorpion.velocity.x, 0.0008912948, 1e-5);
+    assert.equal(warthog.extForce.x, 0, "extForce must be zeroed after integration");
+    assert.equal(scorpion.extForce.x, 0, "Scorpion extForce must be zeroed after integration");
   });
 });

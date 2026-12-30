@@ -1227,6 +1227,16 @@ interface FloorTri {
   cz: number;
   source?: string;
   surfaceFlags?: number;
+  isTwoSidedBackface?: boolean;
+}
+
+export interface MassPointSphereContact {
+  penetration: number;
+  nx: number;
+  ny: number;
+  nz: number;
+  surfaceFlags: number;
+  source?: string;
 }
 
 export interface FloorSample {
@@ -1262,6 +1272,7 @@ export interface WallTri {
   cz: number;
   source?: string;
   surfaceFlags?: number;
+  isTwoSidedBackface?: boolean;
 }
 
 export interface WallNormal {
@@ -1290,6 +1301,7 @@ export interface CeilingTri {
   cz: number;
   source?: string;
   surfaceFlags?: number;
+  isTwoSidedBackface?: boolean;
 }
 
 export interface CeilingNormal {
@@ -1774,6 +1786,7 @@ export function makeCeilingTri(
   nz: number,
   source?: string,
   surfaceFlags = 0,
+  isTwoSidedBackface = false,
 ): CeilingTri | null {
   const nLen = Math.hypot(nx, ny, nz);
   if (nLen > 1e-6) {
@@ -1805,6 +1818,7 @@ export function makeCeilingTri(
     cz,
     source,
     surfaceFlags,
+    isTwoSidedBackface,
   };
 }
 
@@ -1831,6 +1845,7 @@ export function makeWallTri(
   nz: number,
   source?: string,
   surfaceFlags = 0,
+  isTwoSidedBackface = false,
 ): WallTri | null {
   const nLen = Math.hypot(nx, ny, nz);
   if (nLen > 1e-6) {
@@ -1865,6 +1880,7 @@ export function makeWallTri(
     cz,
     source,
     surfaceFlags,
+    isTwoSidedBackface,
   };
 }
 
@@ -2894,7 +2910,7 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
               y: readFinite(eo + 0x54, 0.0),
               z: readFinite(eo + 0x58, 1.0),
             },
-            frictionType: buf.readUInt32LE(eo + 0x5c),
+            frictionType: buf.readInt16LE(eo + 0x5c),
             frictionParallelScale: readFinite(eo + 0x60, 1.0),
             frictionPerpendicularScale: readFinite(eo + 0x64, 1.0),
             radius: readFinite(eo + 0x68),
@@ -3951,6 +3967,7 @@ function extractCollisionBsp(
         tbx: number, tby: number, tbz: number,
         tcx: number, tcy: number, tcz: number,
         tnx: number, tny: number, tnz: number,
+        isTwoSidedBackface: boolean,
       ) => {
         if (tnz >= minNormalZ) {
           triangles.push({
@@ -3972,11 +3989,12 @@ function extractCollisionBsp(
             cz: tcz,
             source,
             surfaceFlags,
+            isTwoSidedBackface,
           });
         }
         if (tnz < DEFAULT_MAX_WALKABLE_NORMAL_Z && tnz > DEFAULT_CEILING_MAX_NORMAL_Z) {
           const wt = makeWallTri(
-            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags,
+            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags, isTwoSidedBackface,
           );
           if (wt) {
             wallTriangles.push(wt);
@@ -3984,7 +4002,7 @@ function extractCollisionBsp(
         }
         if (tnz < -1e-4) {
           const ct = makeCeilingTri(
-            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags,
+            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags, isTwoSidedBackface,
           );
           if (ct) {
             ceilingTriangles.push(ct);
@@ -3992,9 +4010,9 @@ function extractCollisionBsp(
         }
       };
 
-      emitTri(ax, ay, az, bx, by, bz, cx, cy, cz, nx, ny, nz);
+      emitTri(ax, ay, az, bx, by, bz, cx, cy, cz, nx, ny, nz, false);
       if (twoSided) {
-        emitTri(ax, ay, az, cx, cy, cz, bx, by, bz, -nx, -ny, -nz);
+        emitTri(ax, ay, az, cx, cy, cz, bx, by, bz, -nx, -ny, -nz, true);
       }
     }
   }
@@ -6359,6 +6377,331 @@ export class SbspFloorSampler {
       vehicleFloor,
       vehicleCeiling,
     );
+  }
+
+  /**
+   * Static 3D sphere overlap query for vehicle mass points
+   * (`haloceded.exe:0x004f1400` -> `0x004efd80` -> `0x004edba0`).
+   *
+   * Tests a static sphere at `center` with `radius` (broadphase padded by `+0.0625` wu)
+   * against all `sbsp` and `scen` `coll` triangles across `floorGrid`, `wallGrid`,
+   * and `ceilingGrid` (zero `n.z` filtering; one-sided front-face test `0 <= s < r`,
+   * `two_sided` backfaces skipped). Evaluates front-facing polygons (`0x004eda60`),
+   * edges (`0x004ed8d0`, `0 <= t < 1`), and vertices (`0x004ed800`), returning the
+   * single deepest-penetrating feature (`max d`).
+   */
+  queryMassPointSphereContact(center: Vec3, radius: number): MassPointSphereContact | null {
+    if (
+      radius <= 0 ||
+      (this.triangles.length === 0 &&
+        this.wallTriangles.length === 0 &&
+        this.ceilingTriangles.length === 0)
+    ) {
+      return null;
+    }
+
+    const px = center.x;
+    const py = center.y;
+    const pz = center.z;
+    const rPad = radius + 0.0625;
+    const rSq = radius * radius;
+    const qMinX = px - rPad;
+    const qMaxX = px + rPad;
+    const qMinY = py - rPad;
+    const qMaxY = py + rPad;
+    const qMinZ = pz - rPad;
+    const qMaxZ = pz + rPad;
+
+    const minCx = Math.floor(qMinX / WALL_GRID_CELL_SIZE);
+    const maxCx = Math.floor(qMaxX / WALL_GRID_CELL_SIZE);
+    const minCy = Math.floor(qMinY / WALL_GRID_CELL_SIZE);
+    const maxCy = Math.floor(qMaxY / WALL_GRID_CELL_SIZE);
+
+    let bestPen = 0;
+    let bestNx = 0;
+    let bestNy = 0;
+    let bestNz = 1;
+    let bestFlags = 0;
+    let bestSource: string | undefined;
+
+    const testEdge = (
+      e0x: number, e0y: number, e0z: number,
+      e1x: number, e1y: number, e1z: number,
+      unx: number, uny: number, unz: number,
+      surfaceFlags: number,
+      source: string | undefined,
+    ): void => {
+      const ex = e1x - e0x;
+      const ey = e1y - e0y;
+      const ez = e1z - e0z;
+      const eLenSq = ex * ex + ey * ey + ez * ez;
+      if (eLenSq <= 1e-10) return;
+      const dx0 = px - e0x;
+      const dy0 = py - e0y;
+      const dz0 = pz - e0z;
+      const t = (dx0 * ex + dy0 * ey + dz0 * ez) / eLenSq;
+      if (t < 0 || t >= 1) return;
+      const dx = dx0 - t * ex;
+      const dy = dy0 - t * ey;
+      const dz = dz0 - t * ez;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (dSq >= rSq) return;
+      const dPerp = Math.sqrt(dSq);
+      const d = radius - dPerp;
+      if (d > bestPen) {
+        bestPen = d;
+        if (dPerp > 1e-6) {
+          bestNx = dx / dPerp;
+          bestNy = dy / dPerp;
+          bestNz = dz / dPerp;
+        } else {
+          bestNx = unx;
+          bestNy = uny;
+          bestNz = unz;
+        }
+        bestFlags = surfaceFlags;
+        bestSource = source;
+      }
+    };
+
+    const testVertex = (
+      vx: number, vy: number, vz: number,
+      unx: number, uny: number, unz: number,
+      surfaceFlags: number,
+      source: string | undefined,
+    ): void => {
+      const dx = px - vx;
+      const dy = py - vy;
+      const dz = pz - vz;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (dSq >= rSq) return;
+      const dist = Math.sqrt(dSq);
+      const d = radius - dist;
+      if (d > bestPen) {
+        bestPen = d;
+        if (dist > 1e-6) {
+          bestNx = dx / dist;
+          bestNy = dy / dist;
+          bestNz = dz / dist;
+        } else {
+          bestNx = unx;
+          bestNy = uny;
+          bestNz = unz;
+        }
+        bestFlags = surfaceFlags;
+        bestSource = source;
+      }
+    };
+
+    const testTri = (
+      ax: number, ay: number, az: number,
+      bx: number, by: number, bz: number,
+      cx: number, cy: number, cz: number,
+      nx: number, ny: number, nz: number,
+      surfaceFlags: number,
+      source: string | undefined,
+    ): void => {
+      let unx = nx;
+      let uny = ny;
+      let unz = nz;
+      const nLen = Math.hypot(unx, uny, unz);
+      if (nLen > 1e-6) {
+        unx /= nLen;
+        uny /= nLen;
+        unz /= nLen;
+      } else {
+        const abx = bx - ax;
+        const aby = by - ay;
+        const abz = bz - az;
+        const acx = cx - ax;
+        const acy = cy - ay;
+        const acz = cz - az;
+        unx = aby * acz - abz * acy;
+        uny = abz * acx - abx * acz;
+        unz = abx * acy - aby * acx;
+        const cLen = Math.hypot(unx, uny, unz);
+        if (cLen <= 1e-6) return;
+        unx /= cLen;
+        uny /= cLen;
+        unz /= cLen;
+      }
+
+      // 1) Front-facing polygon (`0x004eda60`): one-sided 0 <= s < radius
+      const s = (px - ax) * unx + (py - ay) * uny + (pz - az) * unz;
+      if (s >= 0 && s < radius) {
+        const qx = px - s * unx;
+        const qy = py - s * uny;
+        const qz = pz - s * unz;
+
+        const abx = bx - ax;
+        const aby = by - ay;
+        const abz = bz - az;
+        const acx = cx - ax;
+        const acy = cy - ay;
+        const acz = cz - az;
+        const areaDot =
+          (aby * acz - abz * acy) * unx +
+          (abz * acx - abx * acz) * uny +
+          (abx * acy - aby * acx) * unz;
+        const windingSign = areaDot >= 0 ? 1 : -1;
+
+        const c0x = aby * (qz - az) - abz * (qy - ay);
+        const c0y = abz * (qx - ax) - abx * (qz - az);
+        const c0z = abx * (qy - ay) - aby * (qx - ax);
+        if ((c0x * unx + c0y * uny + c0z * unz) * windingSign >= -1e-5) {
+          const bcx = cx - bx;
+          const bcy = cy - by;
+          const bcz = cz - bz;
+          const c1x = bcy * (qz - bz) - bcz * (qy - by);
+          const c1y = bcz * (qx - bx) - bcx * (qz - bz);
+          const c1z = bcx * (qy - by) - bcy * (qx - bx);
+          if ((c1x * unx + c1y * uny + c1z * unz) * windingSign >= -1e-5) {
+            const cax = ax - cx;
+            const cay = ay - cy;
+            const caz = az - cz;
+            const c2x = cay * (qz - cz) - caz * (qy - cy);
+            const c2y = caz * (qx - cx) - cax * (qz - cz);
+            const c2z = cax * (qy - cy) - cay * (qx - cx);
+            if ((c2x * unx + c2y * uny + c2z * unz) * windingSign >= -1e-5) {
+              const d = radius - s;
+              if (d > bestPen) {
+                bestPen = d;
+                bestNx = unx;
+                bestNy = uny;
+                bestNz = unz;
+                bestFlags = surfaceFlags;
+                bestSource = source;
+              }
+            }
+          }
+        }
+      }
+
+      // 2) Edges (`0x004ed8d0`: 0 <= t < 1, d = r - d_perp)
+      testEdge(ax, ay, az, bx, by, bz, unx, uny, unz, surfaceFlags, source);
+      testEdge(bx, by, bz, cx, cy, cz, unx, uny, unz, surfaceFlags, source);
+      testEdge(cx, cy, cz, ax, ay, az, unx, uny, unz, surfaceFlags, source);
+
+      // 3) Vertices (`0x004ed800`: d = r - ||p - v||)
+      testVertex(ax, ay, az, unx, uny, unz, surfaceFlags, source);
+      testVertex(bx, by, bz, unx, uny, unz, surfaceFlags, source);
+      testVertex(cx, cy, cz, unx, uny, unz, surfaceFlags, source);
+    };
+
+    const fStamp = ++this.floorQueryStamp;
+    if (fStamp >= 0x7fffffff) {
+      this.floorSeenStamps.fill(0);
+      this.floorQueryStamp = 1;
+    }
+    const wStamp = ++this.queryStamp;
+    if (wStamp >= 0x7fffffff) {
+      this.seenStamps.fill(0);
+      this.queryStamp = 1;
+    }
+    const cStamp = ++this.ceilQueryStamp;
+    if (cStamp >= 0x7fffffff) {
+      this.ceilSeenStamps.fill(0);
+      this.ceilQueryStamp = 1;
+    }
+    const activeFStamp = this.floorQueryStamp;
+    const activeWStamp = this.queryStamp;
+    const activeCStamp = this.ceilQueryStamp;
+
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      for (let cy = minCy; cy <= maxCy; cy++) {
+        const key = packCellKey(cx, cy);
+
+        const fBucket = this.floorGrid.get(key);
+        if (fBucket) {
+          for (let i = 0; i < fBucket.length; i++) {
+            const idx = fBucket[i];
+            if (this.floorSeenStamps[idx] === activeFStamp) continue;
+            this.floorSeenStamps[idx] = activeFStamp;
+            const tri = this.triangles[idx];
+            if (tri.isTwoSidedBackface) continue;
+            if (tri.maxX < qMinX || tri.minX > qMaxX || tri.maxY < qMinY || tri.minY > qMaxY) {
+              continue;
+            }
+            const triMinZ = Math.min(tri.az, tri.bz, tri.cz);
+            const triMaxZ = Math.max(tri.az, tri.bz, tri.cz);
+            if (triMaxZ < qMinZ || triMinZ > qMaxZ) continue;
+            testTri(
+              tri.ax, tri.ay, tri.az,
+              tri.bx, tri.by, tri.bz,
+              tri.cx, tri.cy, tri.cz,
+              tri.nx ?? 0, tri.ny ?? 0, tri.nz,
+              tri.surfaceFlags ?? 0,
+              tri.source,
+            );
+          }
+        }
+
+        const wBucket = this.wallGrid.get(key);
+        if (wBucket) {
+          for (let i = 0; i < wBucket.length; i++) {
+            const idx = wBucket[i];
+            if (this.seenStamps[idx] === activeWStamp) continue;
+            this.seenStamps[idx] = activeWStamp;
+            const tri = this.wallTriangles[idx];
+            if (tri.isTwoSidedBackface) continue;
+            if (
+              tri.maxX < qMinX || tri.minX > qMaxX ||
+              tri.maxY < qMinY || tri.minY > qMaxY ||
+              tri.maxZ < qMinZ || tri.minZ > qMaxZ
+            ) {
+              continue;
+            }
+            testTri(
+              tri.ax, tri.ay, tri.az,
+              tri.bx, tri.by, tri.bz,
+              tri.cx, tri.cy, tri.cz,
+              tri.nx, tri.ny, tri.nz,
+              tri.surfaceFlags ?? 0,
+              tri.source,
+            );
+          }
+        }
+
+        const cBucket = this.ceilingGrid.get(key);
+        if (cBucket) {
+          for (let i = 0; i < cBucket.length; i++) {
+            const idx = cBucket[i];
+            if (this.ceilSeenStamps[idx] === activeCStamp) continue;
+            this.ceilSeenStamps[idx] = activeCStamp;
+            const tri = this.ceilingTriangles[idx];
+            if (tri.isTwoSidedBackface) continue;
+            if (
+              tri.maxX < qMinX || tri.minX > qMaxX ||
+              tri.maxY < qMinY || tri.minY > qMaxY ||
+              tri.maxZ < qMinZ || tri.minZ > qMaxZ
+            ) {
+              continue;
+            }
+            testTri(
+              tri.ax, tri.ay, tri.az,
+              tri.bx, tri.by, tri.bz,
+              tri.cx, tri.cy, tri.cz,
+              tri.nx, tri.ny, tri.nz,
+              tri.surfaceFlags ?? 0,
+              tri.source,
+            );
+          }
+        }
+      }
+    }
+
+    if (bestPen <= 0) {
+      return null;
+    }
+
+    return {
+      penetration: bestPen,
+      nx: bestNx,
+      ny: bestNy,
+      nz: bestNz,
+      surfaceFlags: bestFlags,
+      source: bestSource,
+    };
   }
 
   /**

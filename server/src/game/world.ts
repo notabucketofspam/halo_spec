@@ -925,10 +925,11 @@ function rodriguesRotateOrientation(
 
 /**
  * Anisotropic friction projection (`haloceded.exe:0x004f1540`):
- * splits force `f` into components parallel and perpendicular to the mass point's
- * selected axis (`0=point`, `1=forward`, `2=left`, `3=up`) and scales by `fPar` / `fPerp`.
+ * - `frictionType === 0` (`point`): returns `(fx, fy, fz)` unscaled (ignores `fPar`/`fPerp`).
+ * - `1` (`mp_fwd`), `2` (`mp_fwd × mp_up`), `3` (`mp_up`): decomposes force into parallel
+ *   and perpendicular components along the selected axis and scales by `fPar` / `fPerp`.
  */
-function applyAnisotropicFriction(
+export function applyAnisotropicFriction(
   fx: number,
   fy: number,
   fz: number,
@@ -946,7 +947,7 @@ function applyAnisotropicFriction(
   fPerp: number,
 ): Vec3 {
   if (frictionType === 0) {
-    return { x: fx * fPar, y: fy * fPar, z: fz * fPar };
+    return { x: fx, y: fy, z: fz };
   }
   let ax: number;
   let ay: number;
@@ -1180,6 +1181,7 @@ export class WorldState {
   readonly activeProjectiles: ActiveProjectile[] = [];
   private nextProjectileId = 1;
   readonly vehicles = new Map<number, VehicleWorldState>();
+  private readonly resolvedVehiclePairs = new Set<number>();
   readonly respawnDelayTicks: number;
   readonly teamPlay: boolean;
   readonly equipmentSpawners: EquipmentSpawnerState[] = [];
@@ -1859,6 +1861,9 @@ export class WorldState {
       const veh = this.vehicles.get(p.vehicleId);
       if (veh) {
         if (this.isPlayerDrivingVehicle(p)) {
+          if (veh.driverInputDriven) {
+            this.clearResolvedVehiclePairsFor(veh.id);
+          }
           this.resolveVehicleCollisionsFor(veh);
           this.stepVehicle(veh);
           veh.driverInputDriven = true;
@@ -5152,11 +5157,31 @@ export class WorldState {
       }
       this.stepVehicle(v);
     }
+    this.resolvedVehiclePairs.clear();
+  }
+
+  private vehiclePairKey(id1: number, id2: number): number {
+    const lo = id1 < id2 ? id1 : id2;
+    const hi = id1 < id2 ? id2 : id1;
+    return lo * 65536 + hi;
+  }
+
+  private clearResolvedVehiclePairsFor(vehicleId: number): void {
+    for (const key of this.resolvedVehiclePairs) {
+      const lo = Math.floor(key / 65536);
+      const hi = key - lo * 65536;
+      if (lo === vehicleId || hi === vehicleId) {
+        this.resolvedVehiclePairs.delete(key);
+      }
+    }
   }
 
   private resolveVehicleCollisionsFor(v1: VehicleWorldState): void {
     for (const v2 of this.vehicles.values()) {
       if (v2 === v1) continue;
+      const key = this.vehiclePairKey(v1.id, v2.id);
+      if (this.resolvedVehiclePairs.has(key)) continue;
+      this.resolvedVehiclePairs.add(key);
       this.resolveVehiclePairCollision(v1, v2);
     }
   }
@@ -5170,6 +5195,9 @@ export class WorldState {
       for (let j = i + 1; j < n; j++) {
         const v2 = vehicles[j];
         if (v2.driverInputDriven && this.getVehicleDriver(v2)) continue;
+        const key = this.vehiclePairKey(v1.id, v2.id);
+        if (this.resolvedVehiclePairs.has(key)) continue;
+        this.resolvedVehiclePairs.add(key);
         this.resolveVehiclePairCollision(v1, v2);
       }
     }
@@ -5203,6 +5231,9 @@ export class WorldState {
         ? p2.massPoints
         : [{ position: com2, radius: Math.max(0.5, r2Bound * 0.5), mass: m2Total }];
 
+    // Precompute sqrt(M1 * M2) once from total vehicle masses (`haloceded.exe:0x004f2a29..0x004f2a54`)
+    const geomMass = Math.sqrt(m1Total * m2Total);
+
     let anyHit = false;
     for (const mp1 of mps1) {
       const r1 = mp1.radius > 0 ? mp1.radius : 0.3;
@@ -5215,7 +5246,6 @@ export class WorldState {
       const w1x = v1.position.x + r1x;
       const w1y = v1.position.y + r1y;
       const w1z = v1.position.z + r1z;
-      const m1 = mp1.mass && mp1.mass > 0 ? mp1.mass : m1Total / mps1.length;
 
       for (const mp2 of mps2) {
         const r2 = mp2.radius > 0 ? mp2.radius : 0.3;
@@ -5234,16 +5264,15 @@ export class WorldState {
         const dz = w1z - w2z;
         const dSq = dx * dx + dy * dy + dz * dz;
         const rSum = r1 + r2;
-        if (dSq >= rSum * rSum || dSq < 1e-10) continue;
+        if (dSq >= rSum * rSum || dSq < 1e-8) continue;
 
         const d = Math.sqrt(dSq);
         const penHalf = (rSum - d) * 0.5;
-        const nx = dx / d; // points from p2 toward p1
+        const nx = dx / d; // dir = normalize(p1 - p2), pushes v1 away from v2
         const ny = dy / d;
         const nz = dz / d;
-        const m2 = mp2.mass && mp2.mass > 0 ? mp2.mass : m2Total / mps2.length;
-        // F = 2 * (g / 0.2) * ((r1 + r2 - d) * 0.5) * sqrt(m1 * m2) (0x004f2a00)
-        const fMag = 2.0 * (GRAVITY_PER_TICK_SQ / 0.2) * penHalf * Math.sqrt(m1 * m2);
+        // F_mag = 2 * (g / 0.2) * ((r1 + r2 - dist) * 0.5) * sqrt(M1 * M2) (0x004f2a00)
+        const fMag = 2.0 * (GRAVITY_PER_TICK_SQ / 0.2) * penHalf * geomMass;
         const fx = nx * fMag;
         const fy = ny * fMag;
         const fz = nz * fMag;
@@ -5636,16 +5665,6 @@ export class WorldState {
           }
         }
 
-        // Precompute total mass of powered drive mass points for stable traction scaling
-        let poweredDriveMassSum = 0;
-        for (let i = 0; i < phys.massPoints.length; i++) {
-          const mp = phys.massPoints[i];
-          const pmpIdx = mp.poweredMassPointIndex;
-          if (pmpIdx >= 0 && pmpIdx < pmpCount && (phys.poweredMassPoints[pmpIdx].flags & 1) !== 0) {
-            poweredDriveMassSum += mp.mass && mp.mass > 0 ? mp.mass : physMass / phys.massPoints.length;
-          }
-        }
-
         // Per-mass-point force & torque accumulation (`0x004f1600`)
         let allMpSlow = true;
         let groundContactCount = 0;
@@ -5680,25 +5699,68 @@ export class WorldState {
             allMpSlow = false;
           }
 
-          // Mass-point world axes (rotated by PMP Z-steering quaternion if powered)
-          let mpFx = fx;
-          let mpFy = fy;
-          let mpFz = fz;
-          let mpLx = lx;
-          let mpLy = ly;
-          let mpLz = lz;
-          const mpUx = ux;
-          const mpUy = uy;
-          const mpUz = uz;
+          // Mass-point world axes: R_eff = R * R_pmp_quat, then transform mp.forward & mp.up
+          let effFx = fx;
+          let effFy = fy;
+          let effFz = fz;
+          let effLx = lx;
+          let effLy = ly;
+          let effLz = lz;
           if (pmp && Math.abs(pmpSteerYaw[pmpIdx]) > 1e-6) {
             const cs = Math.cos(pmpSteerYaw[pmpIdx]);
             const sn = Math.sin(pmpSteerYaw[pmpIdx]);
-            mpFx = fx * cs + lx * sn;
-            mpFy = fy * cs + ly * sn;
-            mpFz = fz * cs + lz * sn;
-            mpLx = -fx * sn + lx * cs;
-            mpLy = -fy * sn + ly * cs;
-            mpLz = -fz * sn + lz * cs;
+            effFx = fx * cs + lx * sn;
+            effFy = fy * cs + ly * sn;
+            effFz = fz * cs + lz * sn;
+            effLx = -fx * sn + lx * cs;
+            effLy = -fy * sn + ly * cs;
+            effLz = -fz * sn + lz * cs;
+          }
+          const lFwdX = mp.forward?.x ?? 1.0;
+          const lFwdY = mp.forward?.y ?? 0.0;
+          const lFwdZ = mp.forward?.z ?? 0.0;
+          const lUpX = mp.up?.x ?? 0.0;
+          const lUpY = mp.up?.y ?? 0.0;
+          const lUpZ = mp.up?.z ?? 1.0;
+          let mpFx = effFx * lFwdX + effLx * lFwdY + ux * lFwdZ;
+          let mpFy = effFy * lFwdX + effLy * lFwdY + uy * lFwdZ;
+          let mpFz = effFz * lFwdX + effLz * lFwdY + uz * lFwdZ;
+          const mpFLen = Math.hypot(mpFx, mpFy, mpFz);
+          if (mpFLen > 1e-6) {
+            mpFx /= mpFLen;
+            mpFy /= mpFLen;
+            mpFz /= mpFLen;
+          } else {
+            mpFx = effFx;
+            mpFy = effFy;
+            mpFz = effFz;
+          }
+          let mpUx = effFx * lUpX + effLx * lUpY + ux * lUpZ;
+          let mpUy = effFy * lUpX + effLy * lUpY + uy * lUpZ;
+          let mpUz = effFz * lUpX + effLz * lUpY + uz * lUpZ;
+          const mpULen = Math.hypot(mpUx, mpUy, mpUz);
+          if (mpULen > 1e-6) {
+            mpUx /= mpULen;
+            mpUy /= mpULen;
+            mpUz /= mpULen;
+          } else {
+            mpUx = ux;
+            mpUy = uy;
+            mpUz = uz;
+          }
+          // mp_fwd x mp_up (type 2 lateral axis in 0x004f1540)
+          let mpLx = mpFy * mpUz - mpFz * mpUy;
+          let mpLy = mpFz * mpUx - mpFx * mpUz;
+          let mpLz = mpFx * mpUy - mpFy * mpUx;
+          const mpLLen = Math.hypot(mpLx, mpLy, mpLz);
+          if (mpLLen > 1e-6) {
+            mpLx /= mpLLen;
+            mpLy /= mpLLen;
+            mpLz /= mpLLen;
+          } else {
+            mpLx = effLx;
+            mpLy = effLy;
+            mpLz = effLz;
           }
 
           const fType = mp.frictionType ?? 0;
@@ -5709,84 +5771,98 @@ export class WorldState {
           let mFy = 0;
           let mFz = 0;
 
-          // 1) Ground sphere contact (`0x004f1400`)
-          let contactFloorZ = 0;
+          // 1) Static 3D sphere contact (`haloceded.exe:0x004f1400` -> `0x004edba0`)
+          let contactPen = 0;
           let contactNx = 0;
           let contactNy = 0;
           let contactNz = 1;
           let contactFlags = 0;
-          let hasSurface = true;
           if (this.floorSampler) {
-            const fs = this.floorSampler.sampleFloor(px, py, pz + mpRadius + 0.5, 1.0);
-            if (fs) {
-              contactFloorZ = fs.z;
-              contactNx = fs.nx;
-              contactNy = fs.ny;
-              contactNz = fs.nz;
-              contactFlags = fs.surfaceFlags ?? 0;
-            } else {
-              hasSurface = false;
-            }
-          }
-          if (hasSurface) {
-            const distToPlane = (pz - contactFloorZ) * contactNz;
-            const rawPen = mpRadius - distToPlane;
-            if (rawPen > 0 && pz - mpRadius <= contactFloorZ + 0.5) {
-              hadGroundContact = true;
-              groundContactCount += 1;
-              if ((contactFlags & SURFACE_FLAG_BREAKABLE) !== 0) {
-                dynamicOrBreakableCount += 1;
-              }
-              const pen = Math.min(rawPen, mpRadius + groundDepth);
-              const vn = vmx * contactNx + vmy * contactNy + vmz * contactNz;
-              // Bidirectional normal spring-damper (`0x004f1600`): NOT clamped to >= 0
-              // so upward rebound (vn > 0) while in contact is actively damped.
-              const fnMag =
-                ((pen / groundDepth) * GRAVITY_PER_TICK_SQ - vn * groundDampFrac) * physMass;
-              mFx += contactNx * fnMag;
-              mFy += contactNy * fnMag;
-              mFz += contactNz * fnMag;
-
-              // Tangential ground friction & powered wheel/tread drive
-              let vRelX = vmx;
-              let vRelY = vmy;
-              let vRelZ = vmz;
-              if (pmp && (pmp.flags & 1) !== 0) {
-                const nCurve = evalNormalCurve(contactNz, groundNormalK0, groundNormalK1);
-                const upDot = Math.max(
-                  0,
-                  Math.min(1, contactNx * mpUx + contactNy * mpUy + contactNz * mpUz),
-                );
-                const driveScale = nCurve * nCurve * upDot * upDot;
-                const driveV = pmpDriveSpeed[pmpIdx] * driveScale;
-                vRelX -= mpFx * driveV;
-                vRelY -= mpFy * driveV;
-                vRelZ -= mpFz * driveV;
-              }
-              const vRelN = vRelX * contactNx + vRelY * contactNy + vRelZ * contactNz;
-              const vtX = vRelX - contactNx * vRelN;
-              const vtY = vRelY - contactNy * vRelN;
-              const vtZ = vRelZ - contactNz * vRelN;
-              const isPoweredDrive = !!(pmp && (pmp.flags & 1) !== 0 && poweredDriveMassSum > 0);
-              const effFricMass = isPoweredDrive
-                ? (mpMass / poweredDriveMassSum) * physMass * 4.2
-                : mpMass;
-              const gfScale = -(groundFriction * effFricMass);
-              const fric = applyAnisotropicFriction(
-                vtX * gfScale,
-                vtY * gfScale,
-                vtZ * gfScale,
-                mpFx, mpFy, mpFz,
-                mpLx, mpLy, mpLz,
-                mpUx, mpUy, mpUz,
-                fType,
-                fPar,
-                fPerp,
+            if (typeof this.floorSampler.queryMassPointSphereContact === "function") {
+              // Fallback safety plane at z = -256 (`0x004f140a..0x004f1473`)
+              contactPen = mpRadius - (pz + 256.0);
+              const hit = this.floorSampler.queryMassPointSphereContact(
+                { x: px, y: py, z: pz },
+                mpRadius,
               );
-              mFx += fric.x;
-              mFy += fric.y;
-              mFz += fric.z;
+              if (hit && hit.penetration > contactPen) {
+                contactPen = hit.penetration;
+                contactNx = hit.nx;
+                contactNy = hit.ny;
+                contactNz = hit.nz;
+                contactFlags = hit.surfaceFlags;
+              }
+            } else {
+              // Fallback for synthetic mock floorSampler objects in tests
+              const fs = this.floorSampler.sampleFloor(px, py, pz + mpRadius + 0.5, 1.0);
+              if (fs) {
+                const distToPlane = (pz - fs.z) * fs.nz;
+                const rawPen = mpRadius - distToPlane;
+                if (rawPen > 0 && pz - mpRadius <= fs.z + 0.5) {
+                  contactPen = rawPen;
+                  contactNx = fs.nx;
+                  contactNy = fs.ny;
+                  contactNz = fs.nz;
+                  contactFlags = fs.surfaceFlags ?? 0;
+                }
+              }
             }
+          } else {
+            // Flat z = 0 ground plane in synthetic unit tests without a BSP
+            contactPen = mpRadius - pz;
+          }
+
+          if (contactPen > 0) {
+            hadGroundContact = true;
+            groundContactCount += 1;
+            if ((contactFlags & SURFACE_FLAG_BREAKABLE) !== 0) {
+              dynamicOrBreakableCount += 1;
+            }
+            const vn = vmx * contactNx + vmy * contactNy + vmz * contactNz;
+            // Bidirectional normal spring-damper (`0x004f1600`, uses total `phys.mass`, unclamped)
+            const fnMag =
+              ((contactPen / groundDepth) * GRAVITY_PER_TICK_SQ - vn * groundDampFrac) * physMass;
+            mFx += contactNx * fnMag;
+            mFy += contactNy * fnMag;
+            mFz += contactNz * fnMag;
+
+            // Tangential ground slip friction & powered drive (`0x004f1adc..0x004f1c55`, uses `mp.mass`)
+            const cFric = -(groundFriction * mpMass);
+            const vtX = vmx - contactNx * vn;
+            const vtY = vmy - contactNy * vn;
+            const vtZ = vmz - contactNz * vn;
+            let fTanX = cFric * vtX;
+            let fTanY = cFric * vtY;
+            let fTanZ = cFric * vtZ;
+
+            if (pmp && (pmp.flags & 1) !== 0 && pmpDriveSpeed[pmpIdx] !== 0) {
+              const nCurve = evalNormalCurve(contactNz, groundNormalK0, groundNormalK1);
+              const upDot = Math.max(
+                0,
+                Math.min(1, contactNx * mpUx + contactNy * mpUy + contactNz * mpUz),
+              );
+              const gate = nCurve * nCurve * upDot * upDot;
+              const fwdDotN = mpFx * contactNx + mpFy * contactNy + mpFz * contactNz;
+              const fDriveScale = groundFriction * mpMass * gate * pmpDriveSpeed[pmpIdx];
+              fTanX += fDriveScale * (mpFx - contactNx * fwdDotN);
+              fTanY += fDriveScale * (mpFy - contactNy * fwdDotN);
+              fTanZ += fDriveScale * (mpFz - contactNz * fwdDotN);
+            }
+
+            const fric = applyAnisotropicFriction(
+              fTanX,
+              fTanY,
+              fTanZ,
+              mpFx, mpFy, mpFz,
+              mpLx, mpLy, mpLz,
+              mpUx, mpUy, mpUz,
+              fType,
+              fPar,
+              fPerp,
+            );
+            mFx += fric.x;
+            mFy += fric.y;
+            mFz += fric.z;
           }
 
           // 2) Air friction (`0x004f1540`)
