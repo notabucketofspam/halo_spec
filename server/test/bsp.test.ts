@@ -4,14 +4,22 @@ import {
   DEFAULT_BIPED_RADIUS,
   DEFAULT_GROUND_EPSILON,
   DEFAULT_MAX_WALKABLE_NORMAL_Z,
+  SURFACE_FLAG_TWO_SIDED,
   SbspFloorSampler,
+  buildSceneryTransform,
   clipVelocityAgainstPlanes,
+  makeCeilingTri,
   makeWallTri,
+  parseMapVehicles,
+  quaternionToTransform3,
   testSweptSphereEdge,
   testSweptSphereTri,
   testSweptSphereVertex,
+  testSweptVerticalEdgeQuad,
   tryLoadMapFloorSampler,
 } from "../src/game/bsp.js";
+import fs from "node:fs";
+import path from "node:path";
 import { GROUND_STICK_BIAS, WorldState } from "../src/game/world.js";
 
 describe("Blood Gulch sbsp floor height sampler", () => {
@@ -334,5 +342,296 @@ describe("Dynamic Biped Capsule Collision (Minkowski sum)", () => {
       [crouched],
     );
     assert.equal(clearCrouched.hit, false);
+  });
+});
+
+describe("Coll BSP transforms, two_sided culling & world-space Minkowski swept pill", () => {
+  it("mod2 conjugate quaternionToTransform3 matches haloceded.exe:0x004b7e50 column vectors", () => {
+    const rawI = 0.25;
+    const rawJ = -0.4;
+    const rawK = 0.6;
+    const rawW = 0.64;
+    const len = Math.hypot(rawI, rawJ, rawK, rawW);
+    const i = rawI / len;
+    const j = rawJ / len;
+    const k = rawK / len;
+    const w = rawW / len;
+
+    const xf = quaternionToTransform3(1.5, -2.25, 0.75, rawI, rawJ, rawK, rawW);
+
+    // haloceded.exe:0x004b7e50 exact column vectors:
+    // col 0 = (1 - 2(j² + k²), 2(ij - kw), 2(ik + jw))
+    // col 1 = (2(ij + kw), 1 - 2(i² + k²), 2(jk - iw))
+    // col 2 = (2(ik - jw), 2(jk + iw), 1 - 2(i² + j²))
+    const eps = 1e-12;
+    assert.ok(Math.abs(xf.m00 - (1 - 2 * (j * j + k * k))) < eps);
+    assert.ok(Math.abs(xf.m10 - 2 * (i * j - k * w)) < eps);
+    assert.ok(Math.abs(xf.m20 - 2 * (i * k + j * w)) < eps);
+
+    assert.ok(Math.abs(xf.m01 - 2 * (i * j + k * w)) < eps);
+    assert.ok(Math.abs(xf.m11 - (1 - 2 * (i * i + k * k))) < eps);
+    assert.ok(Math.abs(xf.m21 - 2 * (j * k - i * w)) < eps);
+
+    assert.ok(Math.abs(xf.m02 - 2 * (i * k - j * w)) < eps);
+    assert.ok(Math.abs(xf.m12 - 2 * (j * k + i * w)) < eps);
+    assert.ok(Math.abs(xf.m22 - (1 - 2 * (i * i + j * j))) < eps);
+
+    assert.equal(xf.tx, 1.5);
+    assert.equal(xf.ty, -2.25);
+    assert.equal(xf.tz, 0.75);
+
+    // Orthonormality check: det(R) = +1
+    const det =
+      xf.m00 * (xf.m11 * xf.m22 - xf.m12 * xf.m21) -
+      xf.m01 * (xf.m10 * xf.m22 - xf.m12 * xf.m20) +
+      xf.m02 * (xf.m10 * xf.m21 - xf.m11 * xf.m20);
+    assert.ok(Math.abs(det - 1.0) < 1e-12, `expected det=1, got ${det}`);
+  });
+
+  it("buildSceneryTransform matches extrinsic Rx(roll) * Ry(-pitch) * Rz(yaw) (0x004b7d90)", () => {
+    const yaw = -0.74;
+    const pitch = -0.29;
+    const roll = 0.25;
+
+    const mul3 = (A: number[][], B: number[][]): number[][] =>
+      [0, 1, 2].map((r) =>
+        [0, 1, 2].map((c) => A[r][0] * B[0][c] + A[r][1] * B[1][c] + A[r][2] * B[2][c]),
+      );
+
+    const Rz = [
+      [Math.cos(yaw), -Math.sin(yaw), 0],
+      [Math.sin(yaw), Math.cos(yaw), 0],
+      [0, 0, 1],
+    ];
+    const pNeg = -pitch;
+    const RyNeg = [
+      [Math.cos(pNeg), 0, Math.sin(pNeg)],
+      [0, 1, 0],
+      [-Math.sin(pNeg), 0, Math.cos(pNeg)],
+    ];
+    const Rx = [
+      [1, 0, 0],
+      [0, Math.cos(roll), -Math.sin(roll)],
+      [0, Math.sin(roll), Math.cos(roll)],
+    ];
+    const expected = mul3(Rx, mul3(RyNeg, Rz));
+
+    const xf = buildSceneryTransform(64.06, -169.22, 3.27, yaw, pitch, roll);
+    const actual = [
+      [xf.m00, xf.m01, xf.m02],
+      [xf.m10, xf.m11, xf.m12],
+      [xf.m20, xf.m21, xf.m22],
+    ];
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        assert.ok(
+          Math.abs(actual[r][c] - expected[r][c]) < 1e-12,
+          `R[${r}][${c}] mismatch: got ${actual[r][c]}, expected ${expected[r][c]}`,
+        );
+      }
+    }
+    assert.equal(xf.tx, 64.06);
+    assert.equal(xf.ty, -169.22);
+    assert.equal(xf.tz, 3.27);
+  });
+
+  it("does not block movement from the back side of a two_sided (0x01) player_clip surface", () => {
+    // Vertical player_clip quad at x = 1.0 facing -X (normal = (-1, 0, 0)), flagged two_sided (0x01).
+    const w1 = makeWallTri(
+      1, -2, 0,
+      1, 2, 0,
+      1, 2, 3,
+      -1, 0, 0,
+      "sbsp:player_clip",
+      SURFACE_FLAG_TWO_SIDED,
+    );
+    const w2 = makeWallTri(
+      1, -2, 0,
+      1, 2, 3,
+      1, -2, 3,
+      -1, 0, 0,
+      "sbsp:player_clip",
+      SURFACE_FLAG_TWO_SIDED,
+    );
+    assert.ok(w1 && w2);
+    const sampler = new SbspFloorSampler([], [w1, w2]);
+
+    // Front-side approach (disp = (+0.5, 0, 0), dot(n, disp) = -0.5 < -0.0001): MUST block at x = 1 - r = 0.8.
+    const front = sampler.resolvePillCollisionSwept(
+      { x: 0.5, y: 0, z: 0 },
+      { x: 0.5, y: 0, z: 0 },
+      0.2,
+      0.7,
+    );
+    assert.equal(front.hit, true);
+    assert.ok(Math.abs(front.x - 0.8) < 1e-4, `expected front block at x=0.8, got ${front.x}`);
+
+    // Back-side approach (disp = (-0.8, 0, 0), dot(n, disp) = +0.8 > 0): MUST pass straight through!
+    const back = sampler.resolvePillCollisionSwept(
+      { x: 1.4, y: 0, z: 0 },
+      { x: -0.8, y: 0, z: 0 },
+      0.2,
+      0.7,
+    );
+    assert.equal(back.hit, false, "two_sided surface must NOT block from its back side");
+    assert.ok(Math.abs(back.x - 0.6) < 1e-5, `expected unblocked x=0.6, got ${back.x}`);
+  });
+
+  it("expands convex edges with 2 vertical parallelogram shaft quads and shifts downward polygons by z -= L", () => {
+    // 1. Angled 3D edge crossing chest height z = 0.35 (midway between footOffset=0.2 and headOffset=0.5).
+    const v0 = { x: 1.0, y: -1.0, z: 0.1 };
+    const v1 = { x: 1.0, y: 1.0, z: 0.6 };
+    const qHit = testSweptVerticalEdgeQuad(
+      { x: 0.7, y: 0.0, z: 0.2 },
+      { x: 0.2, y: 0.0, z: 0.0 },
+      v0,
+      v1,
+      0.3,
+      0.2,
+    );
+    assert.ok(qHit !== null, "expected vertical parallelogram shaft quad hit");
+    assert.ok(Math.abs(qHit.t - 0.5) < 1e-5, `expected t=0.5, got ${qHit.t}`);
+    assert.ok(Math.abs(qHit.nx - -1.0) < 1e-5 && Math.abs(qHit.ny) < 1e-5 && qHit.nz === 0);
+
+    // 2. Downward-facing angled polygon (n.z < 0): must shift by z -= L so upper sphere hits at exact plane.
+    // 45-deg sloped underside passing through (1, 0, 0.7) with normal (-1/sqrt2, 0, -1/sqrt2).
+    const invSqrt2 = Math.SQRT1_2;
+    const c1 = makeCeilingTri(
+      1.0, -2.0, 0.7,
+      1.0, 2.0, 0.7,
+      2.0, 2.0, -0.3,
+      -invSqrt2, 0, -invSqrt2,
+      "scen:overhang",
+    );
+    const c2 = makeCeilingTri(
+      1.0, -2.0, 0.7,
+      2.0, 2.0, -0.3,
+      2.0, -2.0, -0.3,
+      -invSqrt2, 0, -invSqrt2,
+      "scen:overhang",
+    );
+    assert.ok(c1 && c2);
+    const sampler = new SbspFloorSampler([], [], undefined, [c1, c2]);
+    // Standing biped (r=0.2, pillHeight=0.7 => headOffset=0.5, L=0.3) at z=0.0 walks +X into overhang.
+    // Upper sphere at (x, 0, z + 0.5) stays on shifted plane x + z = 1.7 - 0.5 - 0.2*sqrt(2) = 0.91716
+    // and slides downward along the 45-deg overhang after impact.
+    const res = sampler.resolvePillCollisionSwept(
+      { x: 0.7, y: 0, z: 0.0 },
+      { x: 0.4, y: 0, z: 0.0 },
+      0.2,
+      0.7,
+    );
+    assert.equal(res.hit, true, "expected upper sphere to hit downward-facing overhang");
+    assert.ok(res.normals[0].nz < -0.5, `expected downward normal, got nz=${res.normals[0].nz}`);
+    const expectedPlaneSum = 1.7 - 0.5 - 0.2 * Math.SQRT2;
+    assert.ok(
+      Math.abs(res.x + res.z - expectedPlaneSum) < 1e-4,
+      `expected final pos on shifted overhang plane x+z=${expectedPlaneSum.toFixed(4)}, got ${(res.x + res.z).toFixed(4)}`,
+    );
+    assert.ok(res.z < -0.05, `expected downward slide along overhang, got z=${res.z.toFixed(4)}`);
+  });
+
+  it("walks smoothly into tilted Blood Gulch boulder and parked Warthog/Ghost coll hulls without snagging or clipping", () => {
+    const mapPath = path.resolve(process.cwd(), "..", "maps", "bloodgulch.map");
+    if (!fs.existsSync(mapPath)) {
+      return;
+    }
+    const sampler = tryLoadMapFloorSampler("bloodgulch");
+    assert.ok(sampler);
+
+    // 1. Tilted Blood Gulch boulder `scen:boulder[0]` at (37.93, -88.69, 0.09), ypr=(2.36, 0.11, 0.10).
+    {
+      const world = new WorldState(sampler);
+      const p = world.spawnPlayer(0, "BoulderWalker", 0);
+      const startX = 35.5;
+      const startY = -88.0;
+      const fl = sampler.sampleFloor(startX, startY, 2.0);
+      assert.ok(fl);
+      p.position = { x: Math.fround(startX), y: Math.fround(startY), z: Math.fround(fl.z) };
+      p.prevPosition = { ...p.position };
+      p.floorZ = fl.z;
+      p.groundNx = fl.nx;
+      p.groundNy = fl.ny;
+      p.groundNz = fl.nz;
+      p.airborne = false;
+      // Walk obliquely toward boulder center (37.93, -88.69)
+      p.yaw = Math.atan2(-88.69 - startY, 37.93 - startX);
+      p.digitalThrottle = { forward: true, back: false, left: false, right: false };
+
+      let minDist = Infinity;
+      let totalProgress = 0;
+      for (let tick = 0; tick < 60; tick++) {
+        const prevX = p.position.x;
+        const prevY = p.position.y;
+        world.tick();
+        const step = Math.hypot(p.position.x - prevX, p.position.y - prevY);
+        totalProgress += step;
+        const d = Math.hypot(p.position.x - 37.93, p.position.y - -88.69);
+        if (d < minDist) minDist = d;
+      }
+      assert.ok(minDist > 0.5, `clipped into tilted boulder center: minDist=${minDist.toFixed(3)}`);
+      assert.ok(totalProgress > 1.5, `snagged on tilted boulder: totalProgress=${totalProgress.toFixed(3)}`);
+    }
+
+    // 2. Parked Warthog and Ghost `coll` hulls on Blood Gulch.
+    const buf = fs.readFileSync(mapPath);
+    const vehicles = parseMapVehicles(buf);
+    const warthogDef = vehicles.palette.find((v) => v.name.toLowerCase().includes("warthog"));
+    const ghostDef = vehicles.palette.find((v) => v.name.toLowerCase().includes("ghost"));
+    assert.ok(warthogDef && warthogDef.collTriangles && warthogDef.collTriangles.length > 0);
+    assert.ok(ghostDef && ghostDef.collTriangles && ghostDef.collTriangles.length > 0);
+
+    for (const [label, def] of [
+      ["warthog", warthogDef],
+      ["ghost", ghostDef],
+    ] as const) {
+      const world = new WorldState(sampler);
+      const vx = 65.0;
+      const vy = -120.0;
+      const fl = sampler.sampleFloor(vx, vy, 2.0);
+      assert.ok(fl);
+      const clearance = def.physics?.groundClearance ?? 0.5;
+      world.spawnVehicle({
+        index: 0,
+        paletteIndex: 0,
+        position: { x: vx, y: vy, z: fl.z + clearance },
+        rotation: { yaw: 0, pitch: 0, roll: 0 },
+        def,
+      });
+
+      const p = world.spawnPlayer(0, `${label}Walker`, 0);
+      const startX = vx - 3.0;
+      const startY = vy + 0.6; // oblique approach into front fender
+      const pfl = sampler.sampleFloor(startX, startY, 2.0);
+      assert.ok(pfl);
+      p.position = { x: Math.fround(startX), y: Math.fround(startY), z: Math.fround(pfl.z) };
+      p.prevPosition = { ...p.position };
+      p.floorZ = pfl.z;
+      p.groundNx = pfl.nx;
+      p.groundNy = pfl.ny;
+      p.groundNz = pfl.nz;
+      p.airborne = false;
+      p.yaw = Math.atan2(vy - startY, vx - startX);
+      p.digitalThrottle = { forward: true, back: false, left: false, right: false };
+
+      let minDist = Infinity;
+      let totalSlide = 0;
+      for (let tick = 0; tick < 60; tick++) {
+        const prevX = p.position.x;
+        const prevY = p.position.y;
+        world.tick();
+        totalSlide += Math.hypot(p.position.x - prevX, p.position.y - prevY);
+        const d = Math.hypot(p.position.x - vx, p.position.y - vy);
+        if (d < minDist) minDist = d;
+      }
+      assert.ok(
+        minDist > 0.4,
+        `${label}: clipped into vehicle COM center (minDist=${minDist.toFixed(3)})`,
+      );
+      assert.ok(
+        totalSlide > 1.5,
+        `${label}: snagged instead of sliding around coll hull (totalSlide=${totalSlide.toFixed(3)})`,
+      );
+    }
   });
 });

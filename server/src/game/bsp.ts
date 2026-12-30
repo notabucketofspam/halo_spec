@@ -1531,6 +1531,109 @@ export function testSweptSphereEdge(
 }
 
 /**
+ * Analytical swept point (`p_low`) vs. the 2 vertical parallelogram shaft-vs-edge quads
+ * extruded by radius `r` along `±normalize((0, 0, -L) × (v1 - v0)) = ±normalize(-e.y, e.x, 0)`,
+ * matching `haloceded.exe:0x004ecdd0` → `0x004ee210`.
+ */
+export function testSweptVerticalEdgeQuad(
+  start: Vec3,
+  disp: Vec3,
+  v0: Vec3,
+  v1: Vec3,
+  segLen: number,
+  r: number,
+): SweptToiHit | null {
+  if (segLen <= 1e-6) {
+    return null;
+  }
+  const ex = v1.x - v0.x;
+  const ey = v1.y - v0.y;
+  const ez = v1.z - v0.z;
+  const horizLen = Math.hypot(ex, ey);
+  if (horizLen < 1e-4) {
+    return null;
+  }
+
+  // Cross product (0, 0, -L) × (ex, ey, ez) = (L*ey, -L*ex, 0); unit horizontal normal ±(-ey, ex, 0)/horizLen.
+  const qnx = -ey / horizLen;
+  const qny = ex / horizLen;
+  const dnPos = disp.x * qnx + disp.y * qny;
+  let nx: number;
+  let ny: number;
+  let dn: number;
+  if (dnPos < NORMAL_OPPOSE_DOT_EPS) {
+    nx = qnx;
+    ny = qny;
+    dn = dnPos;
+  } else if (-dnPos < NORMAL_OPPOSE_DOT_EPS) {
+    nx = -qnx;
+    ny = -qny;
+    dn = -dnPos;
+  } else {
+    return null;
+  }
+
+  const d = v0.x * nx + v0.y * ny;
+  const sd = start.x * nx + start.y * ny - d;
+
+  // Slab clip against 0 <= sd + t * dn <= r (with dn < 0)
+  let t0 = sd <= r + 1e-5 ? 0 : -(sd - r) / dn;
+  let t1 = -sd / dn;
+  if (t0 < 0) t0 = 0;
+  if (t1 > 1) t1 = 1;
+  if (t0 >= t1) {
+    return null;
+  }
+
+  // Orthogonal projection of P(t) - v0 onto the horizontal edge vector (ex, ey) (orthogonal to n):
+  // parallelogram [v0, v1] × [0, -segLen] <=> s(t) ∈ [0, 1] and z(t) - (v0.z + s(t) * ez) ∈ [-segLen, 0].
+  const horizLenSq = ex * ex + ey * ey;
+  const s0 = ((start.x - v0.x) * ex + (start.y - v0.y) * ey) / horizLenSq;
+  const ds = (disp.x * ex + disp.y * ey) / horizLenSq;
+  if (Math.abs(ds) < 1e-12) {
+    if (s0 < 0 || s0 > 1) {
+      return null;
+    }
+  } else {
+    let et0 = -s0 / ds;
+    let et1 = (1 - s0) / ds;
+    if (et0 > et1) {
+      const tmp = et0;
+      et0 = et1;
+      et1 = tmp;
+    }
+    if (et0 > t0) t0 = et0;
+    if (et1 < t1) t1 = et1;
+    if (t0 >= t1) {
+      return null;
+    }
+  }
+
+  const f0 = start.z - v0.z - s0 * ez;
+  const df = disp.z - ds * ez;
+  if (Math.abs(df) < 1e-12) {
+    if (f0 < -segLen || f0 > 0) {
+      return null;
+    }
+  } else {
+    let zt0 = (-segLen - f0) / df;
+    let zt1 = -f0 / df;
+    if (zt0 > zt1) {
+      const tmp = zt0;
+      zt0 = zt1;
+      zt1 = tmp;
+    }
+    if (zt0 > t0) t0 = zt0;
+    if (zt1 < t1) t1 = zt1;
+    if (t0 >= t1) {
+      return null;
+    }
+  }
+
+  return { t: t0, nx, ny, nz: 0, planeD: d + r };
+}
+
+/**
  * Analytical swept sphere vs. triangle surface TOI test (`t ∈ [0, 1]`),
  * matching `haloceded.exe` `FUN_004ee210`.
  */
@@ -2227,7 +2330,7 @@ function closestPointOnTriangle3D(
   return { qx, qy, qz, distSq: dx * dx + dy * dy + dz * dz, isInterior: true };
 }
 
-interface Transform3 {
+export interface Transform3 {
   // 3x3 rotation matrix rows (applied as M * v + t)
   m00: number;
   m01: number;
@@ -2246,13 +2349,13 @@ interface Transform3 {
 /**
  * Builds a 3x3 rotation matrix + translation matching `haloceded.exe`
  * `FUN_004b7d90(yaw, pitch, roll)` + `FUN_004b8160` (`real_matrix4x3` transform):
- * `R = Rx(roll) * Ry(-pitch) * Rz(yaw)`.
+ * extrinsic `R = Rx(roll) * Ry(-pitch) * Rz(yaw)` with uniform `scale = 1.0`.
  *
  * Verified directly against `haloceded.exe` `FUN_004df0b0` (reading `scnr+0x210`
  * placement `+0x14` yaw, `+0x18` pitch, `+0x1c` roll) and `FUN_004ba060`
  * (extracting `forward = m[1..3]` and `up = m[7..9]`).
  */
-function buildSceneryTransform(
+export function buildSceneryTransform(
   tx: number,
   ty: number,
   tz: number,
@@ -2282,7 +2385,7 @@ function buildSceneryTransform(
   };
 }
 
-function multiplyTransform3(a: Transform3, b: Transform3): Transform3 {
+export function multiplyTransform3(a: Transform3, b: Transform3): Transform3 {
   return {
     m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20,
     m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21,
@@ -2299,7 +2402,14 @@ function multiplyTransform3(a: Transform3, b: Transform3): Transform3 {
   };
 }
 
-function quaternionToTransform3(
+/**
+ * Converts a `mod2` default node quaternion `(i, j, k, w)` + translation into a
+ * `Transform3` matching `haloceded.exe:0x004b7e50` exact conjugate/transpose matrix:
+ * - `col 0 = (1 - 2(j² + k²), 2(ij - kw), 2(ik + jw))`
+ * - `col 1 = (2(ij + kw), 1 - 2(i² + k²), 2(jk - iw))`
+ * - `col 2 = (2(ik - jw), 2(jk + iw), 1 - 2(i² + j²))`
+ */
+export function quaternionToTransform3(
   tx: number,
   ty: number,
   tz: number,
@@ -3026,6 +3136,13 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
         const comX = physics?.centerOfMass?.x ?? 0;
         const comY = physics?.centerOfMass?.y ?? 0;
         const comZ = physics?.centerOfMass?.z ?? 0;
+        // `obje.origin_offset` at obje+0x14..0x1c (`haloceded.exe:0x004e2aa0` / `haloce.exe:0x004fbc20`)
+        const originOffX = readFinite(metaOff + 0x14);
+        const originOffY = readFinite(metaOff + 0x18);
+        const originOffZ = readFinite(metaOff + 0x1c);
+        const rootOffsetX = -comX + originOffX;
+        const rootOffsetY = -comY + originOffY;
+        const rootOffsetZ = -comZ + originOffZ;
 
         // Resolve `mod2` (`gbxmodel`, obje+0x34) default node transforms & seat markers.
         let mod2NodeXforms: Transform3[] | null = null;
@@ -3058,13 +3175,23 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
                       const nqw = readFinite(no + 0x40, 1);
                       localXforms.push(quaternionToTransform3(ntx, nty, ntz, nqx, nqy, nqz, nqw));
                     }
+                    // Anchor root node 0 as T(-phys.center_of_mass + obje.origin_offset) * M_anim[0]
+                    // and compose child nodes via M_node[i] = M_node[parent] * M_anim[i] (`0x004e2aa0`).
+                    const rootShift: Transform3 = {
+                      m00: 1, m01: 0, m02: 0,
+                      m10: 0, m11: 1, m12: 0,
+                      m20: 0, m21: 0, m22: 1,
+                      tx: rootOffsetX,
+                      ty: rootOffsetY,
+                      tz: rootOffsetZ,
+                    };
                     const modelXforms: Transform3[] = new Array(localXforms.length);
                     for (let n = 0; n < localXforms.length; n++) {
                       const pIdx = parents[n];
                       modelXforms[n] =
                         pIdx >= 0 && pIdx < n
                           ? multiplyTransform3(modelXforms[pIdx], localXforms[n])
-                          : localXforms[n];
+                          : multiplyTransform3(rootShift, localXforms[n]);
                       nodePos.push({
                         x: modelXforms[n].tx,
                         y: modelXforms[n].ty,
@@ -3092,11 +3219,11 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
                         const instOff = tagPtrToOff(instPtr);
                         if (instOff < 0 || instOff + 0x10 > buf.length) continue;
                         const nodeIdx = buf.readUInt8(instOff + 0x02);
-                        const nOff = nodeIdx < nodePos.length ? nodePos[nodeIdx] : { x: 0, y: 0, z: 0 };
+                        const nOff = nodeIdx < nodePos.length ? nodePos[nodeIdx] : { x: rootOffsetX, y: rootOffsetY, z: rootOffsetZ };
                         markerMap.set(mName, {
-                          x: Math.fround(readFinite(instOff + 0x04) + nOff.x - comX),
-                          y: Math.fround(readFinite(instOff + 0x08) + nOff.y - comY),
-                          z: Math.fround(readFinite(instOff + 0x0c) + nOff.z - comZ),
+                          x: Math.fround(readFinite(instOff + 0x04) + nOff.x),
+                          y: Math.fround(readFinite(instOff + 0x08) + nOff.y),
+                          z: Math.fround(readFinite(instOff + 0x0c) + nOff.z),
                         });
                       }
                     }
@@ -3145,16 +3272,10 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
                         const nodeBspOff = tagPtrToOff(nodeBspPtr);
                         if (nodeBspOff < 0 || nodeBspOff + 0x60 > buf.length) continue;
 
-                        const baseXf =
+                        const comRelXf: Transform3 =
                           mod2NodeXforms && cn < mod2NodeXforms.length
                             ? mod2NodeXforms[cn]
-                            : quaternionToTransform3(0, 0, 0, 0, 0, 0, 1);
-                        const comRelXf: Transform3 = {
-                          ...baseXf,
-                          tx: baseXf.tx - comX,
-                          ty: baseXf.ty - comY,
-                          tz: baseXf.tz - comZ,
-                        };
+                            : quaternionToTransform3(rootOffsetX, rootOffsetY, rootOffsetZ, 0, 0, 0, 1);
 
                         const tmpF: FloorTri[] = [];
                         const tmpW: WallTri[] = [];
@@ -3892,14 +4013,13 @@ function extractCollisionBsp(
     ny /= nLen;
     nz /= nLen;
     const surfaceFlags = buf.readUInt8(so + 8);
-    const twoSided = (surfaceFlags & SURFACE_FLAG_TWO_SIDED) !== 0;
 
     const isFloorCandidate = nz >= minNormalZ;
     // Index ALL downward-facing triangles (nz < 0, including sloped undersides -0.5 < nz < 0)
     // into the 3D underside/ceiling grid so none are trapped in a 2D-only XY wall pass.
     const isCeilingCandidate = nz < -1e-4;
     const isWallCandidate = nz < DEFAULT_MAX_WALKABLE_NORMAL_Z && nz > DEFAULT_CEILING_MAX_NORMAL_Z;
-    if (!isFloorCandidate && !isWallCandidate && !isCeilingCandidate && !twoSided) {
+    if (!isFloorCandidate && !isWallCandidate && !isCeilingCandidate) {
       continue;
     }
 
@@ -4026,10 +4146,9 @@ function extractCollisionBsp(
         }
       };
 
+      // Only negate (n, d) when surface.plane bit 31 (0x80000000) is set above —
+      // NEVER flip back-faces based on surfaceFlags & 0x01 (`two_sided`) (`haloceded.exe:0x004ed590`).
       emitTri(ax, ay, az, bx, by, bz, cx, cy, cz, nx, ny, nz, false);
-      if (twoSided) {
-        emitTri(ax, ay, az, cx, cy, cz, bx, by, bz, -nx, -ny, -nz, true);
-      }
     }
   }
 }
@@ -5358,7 +5477,8 @@ export class SbspFloorSampler {
 
     const footOffset = radius;
     const headOffset = Math.max(radius, pillHeight - radius);
-    const hasUpperSphere = headOffset > footOffset + 1e-6;
+    const segLen = Math.max(0, headOffset - footOffset);
+    const hasUpperSphere = segLen > 1e-6;
 
     // Pre-transform broadphase-passing vehicle `coll` BSP triangles once per tick
     // (`haloceded.exe:0x004efb00` / `0x004eeb40`, broadphase padded by +0.0625 wu).
@@ -5444,12 +5564,24 @@ export class SbspFloorSampler {
     let hitCeiling = false;
     let primaryCeilingZ = Infinity;
 
-    const testSphereAgainstTri = (
-      sPos: Vec3,
+    // World-space Minkowski capsule expansion matching `haloceded.exe:0x004ed6d0`
+    // (`0x004ecca0` vertices, `0x004ecdd0` edges + 2 vertical parallelogram quads,
+    // `0x004ed1e0` surfaces with `z -= L, d -= L * n_w.z` for `n_w.z < 0`).
+    const testCapsuleAgainstTri = (
+      pLow: Vec3,
       disp: Vec3,
-      segOff: number,
-      t: Tri3Like,
+      t: Tri3Like & { isTwoSidedBackface?: boolean },
     ): { hit: SweptToiHit; isInterior: boolean } | null => {
+      if (t.isTwoSidedBackface) {
+        return null;
+      }
+      // Strict front-face culling: a surface facing strictly away from motion
+      // (`dot(n, disp) > 1e-4`) cannot block from its back side (including `two_sided` 0x01).
+      const faceDot = t.nx * disp.x + t.ny * disp.y + t.nz * disp.z;
+      if (faceDot > 1e-4) {
+        return null;
+      }
+
       const va: Vec3 = { x: t.ax, y: t.ay, z: t.az };
       const vb: Vec3 = { x: t.bx, y: t.by, z: t.bz };
       const vc: Vec3 = { x: t.cx, y: t.cy, z: t.cz };
@@ -5481,13 +5613,47 @@ export class SbspFloorSampler {
         }
       };
 
-      consider(testSweptSphereTri(sPos, disp, va, vb, vc, norm, radius), true);
-      consider(testSweptSphereEdge(sPos, disp, va, vb, radius), false);
-      consider(testSweptSphereEdge(sPos, disp, vb, vc, radius), false);
-      consider(testSweptSphereEdge(sPos, disp, vc, va, radius), false);
-      consider(testSweptSphereVertex(sPos, disp, va, radius), false);
-      consider(testSweptSphereVertex(sPos, disp, vb, radius), false);
-      consider(testSweptSphereVertex(sPos, disp, vc, radius), false);
+      // 1. Surface (`0x004ed590` -> `0x004ed1e0`):
+      //    Shift downward-facing polygons (`n_w.z < 0`) by `z -= L` (which shifts `d -= L * n_w.z`).
+      if (faceDot < NORMAL_OPPOSE_DOT_EPS) {
+        if (hasUpperSphere && t.nz < 0) {
+          const vaS: Vec3 = { x: va.x, y: va.y, z: va.z - segLen };
+          const vbS: Vec3 = { x: vb.x, y: vb.y, z: vb.z - segLen };
+          const vcS: Vec3 = { x: vc.x, y: vc.y, z: vc.z - segLen };
+          consider(testSweptSphereTri(pLow, disp, vaS, vbS, vcS, norm, radius), true);
+        } else {
+          consider(testSweptSphereTri(pLow, disp, va, vb, vc, norm, radius), true);
+        }
+      }
+
+      // 2. Edges (`0x004ed420` -> `0x004ecdd0`):
+      //    Lower edge cylinder, upper edge cylinder (`z -= L`), and 2 vertical parallelogram quads.
+      const testEdgeMinkowski = (e0: Vec3, e1: Vec3) => {
+        consider(testSweptSphereEdge(pLow, disp, e0, e1, radius), false);
+        if (hasUpperSphere) {
+          const e0Hi: Vec3 = { x: e0.x, y: e0.y, z: e0.z - segLen };
+          const e1Hi: Vec3 = { x: e1.x, y: e1.y, z: e1.z - segLen };
+          consider(testSweptSphereEdge(pLow, disp, e0Hi, e1Hi, radius), false);
+          consider(testSweptVerticalEdgeQuad(pLow, disp, e0, e1, segLen, radius), false);
+        }
+      };
+      testEdgeMinkowski(va, vb);
+      testEdgeMinkowski(vb, vc);
+      testEdgeMinkowski(vc, va);
+
+      // 3. Vertices (`0x004ed3a0` -> `0x004ecca0`):
+      //    Lower sphere `(v, r)`, upper sphere `(v - (0,0,L), r)`, and vertical shaft cylinder.
+      const testVertexMinkowski = (v: Vec3) => {
+        consider(testSweptSphereVertex(pLow, disp, v, radius), false);
+        if (hasUpperSphere) {
+          const vHi: Vec3 = { x: v.x, y: v.y, z: v.z - segLen };
+          consider(testSweptSphereVertex(pLow, disp, vHi, radius), false);
+          consider(testSweptSphereEdge(pLow, disp, vHi, v, radius), false);
+        }
+      };
+      testVertexMinkowski(va);
+      testVertexMinkowski(vb);
+      testVertexMinkowski(vc);
 
       if (!best) return null;
       const bHit: SweptToiHit = best;
@@ -5497,8 +5663,8 @@ export class SbspFloorSampler {
           nx: bHit.nx,
           ny: bHit.ny,
           nz: bHit.nz,
-          // Express planeD in capsule base pos frame: dot(pos, n) = dot(sPos, n) - n.z * segOff
-          planeD: bHit.planeD - bHit.nz * segOff,
+          // Express planeD in capsule base pos frame: dot(pos, n) = dot(pLow, n) - n.z * footOffset
+          planeD: bHit.planeD - bHit.nz * footOffset,
         },
         isInterior: bestInterior,
       };
@@ -5515,7 +5681,6 @@ export class SbspFloorSampler {
 
       const disp: Vec3 = { x: remX, y: remY, z: remZ };
       const lowerStart: Vec3 = { x: posX, y: posY, z: posZ + footOffset };
-      const upperStart: Vec3 = { x: posX, y: posY, z: posZ + headOffset };
 
       // Broadphase sphere padding: 0.0625 (1/16, FUN_004efd80)
       const pad = radius + BROADPHASE_PADDING;
@@ -5551,7 +5716,7 @@ export class SbspFloorSampler {
       };
 
       const testCapsuleTri = (
-        t: Tri3Like & { source?: string; surfaceFlags?: number },
+        t: Tri3Like & { source?: string; surfaceFlags?: number; isTwoSidedBackface?: boolean },
         isCeiling: boolean,
       ) => {
         if (
@@ -5565,36 +5730,13 @@ export class SbspFloorSampler {
           return;
         }
 
-        const resLo = testSphereAgainstTri(lowerStart, disp, footOffset, t);
-        if (resLo && (!bestHit || isBetterCapsuleHit(resLo.hit, bestHit))) {
-          bestHit = resLo.hit;
+        const res = testCapsuleAgainstTri(lowerStart, disp, t);
+        if (res && (!bestHit || isBetterCapsuleHit(res.hit, bestHit))) {
+          bestHit = res.hit;
           bestIsCeiling = isCeiling;
           bestSource = t.source;
-          bestIsInterior = resLo.isInterior;
+          bestIsInterior = res.isInterior;
           bestSurfaceFlags = t.surfaceFlags ?? 0;
-        }
-
-        if (hasUpperSphere) {
-          const resHi = testSphereAgainstTri(upperStart, disp, headOffset, t);
-          if (resHi && (!bestHit || isBetterCapsuleHit(resHi.hit, bestHit))) {
-            bestHit = resHi.hit;
-            bestIsCeiling = isCeiling;
-            bestSource = t.source;
-            bestIsInterior = resHi.isInterior;
-            bestSurfaceFlags = t.surfaceFlags ?? 0;
-          }
-
-          // Vertical cylinder segment [lowerStart, upperStart] midpoint vs triangle (S-06)
-          const midOff = (footOffset + headOffset) * 0.5;
-          const midStart: Vec3 = { x: posX, y: posY, z: posZ + midOff };
-          const resMid = testSphereAgainstTri(midStart, disp, midOff, t);
-          if (resMid && (!bestHit || isBetterCapsuleHit(resMid.hit, bestHit))) {
-            bestHit = resMid.hit;
-            bestIsCeiling = isCeiling;
-            bestSource = t.source;
-            bestIsInterior = resMid.isInterior;
-            bestSurfaceFlags = t.surfaceFlags ?? 0;
-          }
         }
       };
 
@@ -6202,13 +6344,24 @@ export class SbspFloorSampler {
                             : quaternionToTransform3(0, 0, 0, 0, 0, 0, 1),
                         );
                       }
+                      const scenOriginX = buf.readFloatLE(scenMetaOff + 0x14);
+                      const scenOriginY = buf.readFloatLE(scenMetaOff + 0x18);
+                      const scenOriginZ = buf.readFloatLE(scenMetaOff + 0x1c);
+                      const rootShift: Transform3 = {
+                        m00: 1, m01: 0, m02: 0,
+                        m10: 0, m11: 1, m12: 0,
+                        m20: 0, m21: 0, m22: 1,
+                        tx: Number.isFinite(scenOriginX) ? scenOriginX : 0,
+                        ty: Number.isFinite(scenOriginY) ? scenOriginY : 0,
+                        tz: Number.isFinite(scenOriginZ) ? scenOriginZ : 0,
+                      };
                       const modelXforms: Transform3[] = new Array(localXforms.length);
                       for (let mn = 0; mn < localXforms.length; mn++) {
                         const p = parents[mn];
                         modelXforms[mn] =
                           p >= 0 && p < mn
                             ? multiplyTransform3(modelXforms[p], localXforms[mn])
-                            : localXforms[mn];
+                            : multiplyTransform3(rootShift, localXforms[mn]);
                       }
                       palNodeXforms[i] = modelXforms;
                     }
