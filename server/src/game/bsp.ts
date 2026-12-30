@@ -1082,29 +1082,6 @@ export function computeVehicleBoundingRadius(def: VehicleDef): number {
   return Math.fround(Math.hypot(rx, ry, rz));
 }
 
-/**
- * Computes a vehicle's physics broadphase radius for vehicle-vs-vehicle mass-point
- * collision (`haloceded.exe:0x004f2350`), guaranteeing full coverage of all mass
- * points `max_i(|mp[i].pos - COM| + mp[i].radius)` as well as `collBoundingRadius`.
- */
-export function computeVehiclePhysicsBroadphaseRadius(def: VehicleDef): number {
-  let maxR = computeVehicleBoundingRadius(def);
-  const phys = def.physics;
-  if (phys && phys.massPoints.length > 0) {
-    const comX = phys.centerOfMass?.x ?? 0;
-    const comY = phys.centerOfMass?.y ?? 0;
-    const comZ = phys.centerOfMass?.z ?? 0;
-    for (let i = 0; i < phys.massPoints.length; i++) {
-      const mp = phys.massPoints[i];
-      const mpR = mp.radius > 0 ? mp.radius : 0.3;
-      const extent =
-        Math.hypot(mp.position.x - comX, mp.position.y - comY, mp.position.z - comZ) + mpR;
-      if (extent > maxR) maxR = extent;
-    }
-  }
-  return Math.fround(maxR);
-}
-
 export interface VehicleDef {
   datum: number;
   tagIndex: number;
@@ -1707,45 +1684,49 @@ export function testSweptSphereTri(
     return null;
   }
 
-  // Exact 3D orthogonal-to-normal Cyrus-Beck clipping against the prism extruded
-  // along `n` from triangle (a, b, c) by [0, r]. Since each inward edge normal
-  // `inN = normalize((n × e) * sign)` is strictly orthogonal to `n`,
-  // `dot(P(t) - v_i, inN) === dot(Q(t) - v_i, inN)` where `Q(t) = P(t) - s*n`
-  // is the exact orthogonal projection of `P(t)` onto the triangle plane.
-  const abx = b.x - a.x;
-  const aby = b.y - a.y;
-  const abz = b.z - a.z;
-  const acx = c.x - a.x;
-  const acy = c.y - a.y;
-  const acz = c.z - a.z;
-  const areaDot =
-    (aby * acz - abz * acy) * nx +
-    (abz * acx - abx * acz) * ny +
-    (abx * acy - aby * acx) * nz;
-  const sign = areaDot >= 0 ? 1 : -1;
+  // Dominant normal axis 2D projection for Cyrus-Beck clipping
+  const anx = Math.abs(nx);
+  const any = Math.abs(ny);
+  const anz = Math.abs(nz);
 
-  const verts = [a, b, c];
+  let au: number, av: number, bu: number, bv: number, cu: number, cv: number;
+  let su: number, sv: number, du: number, dv: number;
+  if (anx >= any && anx >= anz) {
+    au = a.y; av = a.z;
+    bu = b.y; bv = b.z;
+    cu = c.y; cv = c.z;
+    su = start.y; sv = start.z;
+    du = disp.y; dv = disp.z;
+  } else if (any >= anx && any >= anz) {
+    au = a.x; av = a.z;
+    bu = b.x; bv = b.z;
+    cu = c.x; cv = c.z;
+    su = start.x; sv = start.z;
+    du = disp.x; dv = disp.z;
+  } else {
+    au = a.x; av = a.y;
+    bu = b.x; bv = b.y;
+    cu = c.x; cv = c.y;
+    su = start.x; sv = start.y;
+    du = disp.x; dv = disp.y;
+  }
+
+  const area = (bu - au) * (cv - av) - (bv - av) * (cu - au);
+  const sign = area >= 0 ? 1 : -1;
+
+  const pu = [au, bu, cu];
+  const pv = [av, bv, cv];
   for (let i = 0; i < 3; i++) {
-    const v0 = verts[i];
-    const v1 = verts[(i + 1) % 3];
-    const ex = v1.x - v0.x;
-    const ey = v1.y - v0.y;
-    const ez = v1.z - v0.z;
-    let inx = (ny * ez - nz * ey) * sign;
-    let iny = (nz * ex - nx * ez) * sign;
-    let inz = (nx * ey - ny * ex) * sign;
-    const inLen = Math.hypot(inx, iny, inz);
-    if (inLen < 1e-12) {
-      continue;
-    }
-    inx /= inLen;
-    iny /= inLen;
-    inz /= inLen;
-
-    const sdEdge = (start.x - v0.x) * inx + (start.y - v0.y) * iny + (start.z - v0.z) * inz;
-    const dnEdge = disp.x * inx + disp.y * iny + disp.z * inz;
+    const j = (i + 1) % 3;
+    const eu = pu[j] - pu[i];
+    const ev = pv[j] - pv[i];
+    // Inward 2D normal
+    const inu = -ev * sign;
+    const inv = eu * sign;
+    const sdEdge = (su - pu[i]) * inu + (sv - pv[i]) * inv;
+    const dnEdge = du * inu + dv * inv;
     if (Math.abs(dnEdge) < 1e-12) {
-      if (sdEdge < -1e-5) {
+      if (sdEdge < 0) {
         return null;
       }
     } else if (dnEdge > 0) {

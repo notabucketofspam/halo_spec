@@ -31,7 +31,6 @@ import {
   computeVehicleBoundingRadius,
   computeVehicleGroundClearance,
   computeVehicleLocalBounds,
-  computeVehiclePhysicsBroadphaseRadius,
   getVehicleCollTriangles,
   isWeaponTriggerClientPredicted,
   type BipedPhysicsConfig,
@@ -420,7 +419,6 @@ export interface VehicleWorldState {
   groundContacts: number; // count of mass points in ground contact (obj+0x10 & 0x02 when > 0)
   forceImmediateSync05: boolean; // *(uint8*)(obj + 0x524) == 1 (bypass 4-tick 0x05 throttle)
   pendingSleepSync05: boolean; // emit one final atRest=true 0x05 on sleep transition
-  wokenByExternalImpulse?: boolean; // prevents same-tick re-sleep before wake 0x05 is sent
   lastSync05Tick: number; // obj+0x0c (-1 until first 0x05 sent)
   sync05Seq: number; // obj+0x527 (0..254)
   extForce: Vec3; // obj+0x508..0x510 vehicle-vs-vehicle collision force accumulator
@@ -3752,7 +3750,6 @@ export class WorldState {
     v.sleepTimer = 0;
     v.pendingSleepSync05 = false;
     v.forceImmediateSync05 = true;
-    v.wokenByExternalImpulse = true;
     return imp;
   }
 
@@ -5345,8 +5342,10 @@ export class WorldState {
     if (n < 2) return;
     for (let i = 0; i < n; i++) {
       const v1 = vehicles[i];
+      if (v1.driverInputDriven && this.getVehicleDriver(v1)) continue;
       for (let j = i + 1; j < n; j++) {
         const v2 = vehicles[j];
+        if (v2.driverInputDriven && this.getVehicleDriver(v2)) continue;
         const key = this.vehiclePairKey(v1.id, v2.id);
         if (this.resolvedVehiclePairs.has(key)) continue;
         this.resolvedVehiclePairs.add(key);
@@ -5357,8 +5356,8 @@ export class WorldState {
 
   private resolveVehiclePairCollision(v1: VehicleWorldState, v2: VehicleWorldState): void {
     if (v1.atRest && v2.atRest) return;
-    const r1Bound = computeVehiclePhysicsBroadphaseRadius(v1.def) + 0.5;
-    const r2Bound = computeVehiclePhysicsBroadphaseRadius(v2.def) + 0.5;
+    const r1Bound = computeVehicleBoundingRadius(v1.def) + 0.5;
+    const r2Bound = computeVehicleBoundingRadius(v2.def) + 0.5;
     const dxB = v1.position.x - v2.position.x;
     const dyB = v1.position.y - v2.position.y;
     const dzB = v1.position.z - v2.position.z;
@@ -5463,12 +5462,10 @@ export class WorldState {
       v1.sleepTimer = 0;
       v1.pendingSleepSync05 = false;
       v1.forceImmediateSync05 = true;
-      v1.wokenByExternalImpulse = true;
       v2.atRest = false;
       v2.sleepTimer = 0;
       v2.pendingSleepSync05 = false;
       v2.forceImmediateSync05 = true;
-      v2.wokenByExternalImpulse = true;
     }
   }
 
@@ -5648,15 +5645,13 @@ export class WorldState {
         Math.abs(v.extTorque.x) > 1e-6 ||
         Math.abs(v.extTorque.y) > 1e-6 ||
         Math.abs(v.extTorque.z) > 1e-6;
-      const wokenExternally = !!v.wokenByExternalImpulse;
-      v.wokenByExternalImpulse = false;
       const hasDriverControlWake =
         Math.abs(v.throttle) > 1e-6 ||
         Math.abs(v.slide) > 1e-6 ||
         (hasActiveDriver && Math.abs(v.steer) > 1e-6) ||
         (isHoverVehicle && (v.hoverPower > 1e-6 || hoverPowerChanging));
 
-      if (flipping || hasDriverControlWake || hasExtForce || wokenExternally) {
+      if (flipping || hasDriverControlWake || hasExtForce) {
         v.atRest = false;
         v.sleepTimer = 0;
         v.pendingSleepSync05 = false;
@@ -6348,8 +6343,6 @@ export class WorldState {
           !flipping &&
           !hasDriverControlWake &&
           !hoverPowerChanging &&
-          !hasExtForce &&
-          !wokenExternally &&
           allMpSlow &&
           groundContactCount >= 3 &&
           dynamicOrBreakableCount === 0 &&
@@ -6718,8 +6711,6 @@ export class WorldState {
           !flipping &&
           !hasDriverControlWake &&
           !hoverPowerChanging &&
-          !hasExtForce &&
-          !wokenExternally &&
           hadGroundContact &&
           velSq < VEHICLE_SLEEP_VEL_SQ &&
           angVelSq < VEHICLE_SLEEP_ANG_VEL_SQ
