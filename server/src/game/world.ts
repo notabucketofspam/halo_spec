@@ -924,6 +924,71 @@ function rodriguesRotateOrientation(
 }
 
 /**
+ * `haloceded.exe:0x004f4cb0` single-step control ramp with exact split-tick zero-crossing.
+ * `s = |step|`, `a = s * accel`, `d = s * decel`:
+ * - `step > 0`: if `val <= -d` -> `val + d`; else if `val < 0` -> `(val / d + 1.0) * a`; else `val + a`; clamped `<= s * maxPos`.
+ * - `step < 0`: if `val >= +d` -> `val - d`; else if `val > 0` -> `(val / d - 1.0) * a`; else `val - a`; clamped `>= -s * maxNeg`.
+ */
+export function stepVehicleControl004f4cb0(
+  val: number,
+  maxPos: number,
+  maxNeg: number,
+  accel: number,
+  decel: number,
+  step: number,
+): number {
+  const s = Math.abs(step);
+  const a = Math.fround(s * accel);
+  const d = Math.fround(s * decel);
+  let out = val;
+  if (step > 0) {
+    if (out <= -d) {
+      out = Math.fround(out + d);
+    } else if (out < 0) {
+      out = d > 0 ? Math.fround((out / d + 1.0) * a) : Math.fround(out + a);
+    } else {
+      out = Math.fround(out + a);
+    }
+    const hi = Math.fround(s * maxPos);
+    if (out > hi) out = hi;
+  } else if (step < 0) {
+    if (out >= d) {
+      out = Math.fround(out - d);
+    } else if (out > 0) {
+      out = d > 0 ? Math.fround((out / d - 1.0) * a) : Math.fround(out - a);
+    } else {
+      out = Math.fround(out - a);
+    }
+    const lo = Math.fround(-s * maxNeg);
+    if (out < lo) out = lo;
+  }
+  return out;
+}
+
+/**
+ * `haloceded.exe:0x004f4da0` -> `0x004f4cb0` control smoothing toward `target`.
+ */
+export function smoothVehicleControl004f4da0(
+  val: number,
+  maxPos: number,
+  maxNeg: number,
+  accel: number,
+  decel: number,
+  target: number,
+  scale: number,
+): number {
+  if (val < target) {
+    const stepped = stepVehicleControl004f4cb0(val, maxPos, maxNeg, accel, decel, scale);
+    return stepped > target ? Math.fround(target) : stepped;
+  }
+  if (val > target) {
+    const stepped = stepVehicleControl004f4cb0(val, maxPos, maxNeg, accel, decel, -scale);
+    return stepped < target ? Math.fround(target) : stepped;
+  }
+  return val;
+}
+
+/**
  * Anisotropic friction projection (`haloceded.exe:0x004f1540`):
  * - `frictionType === 0` (`point`): returns `(fx, fy, fz)` unscaled (ignores `fPar`/`fPerp`).
  * - `1` (`mp_fwd`), `2` (`mp_fwd × mp_up`), `3` (`mp_up`): decomposes force into parallel
@@ -4738,36 +4803,23 @@ export class WorldState {
       return null;
     }
     p.localSeq = (p.localSeq + 1) & 0x1f;
-    // Match 0x23's N - 1 temporal alignment: when the vehicle has already been stepped
-    // to tick N (`p.updateId`), emit the snapshotted tick N - 1 (`prevSimulatedUpdateId`)
-    // pose & velocity so haloce.exe does not double-step the vehicle by +1 tick on 2 Hz 0x24.
-    // If no N - 1 snapshot is available yet, pair the live state with `lastSimulatedUpdateId`
-    // so `update_id` ALWAYS matches the exact tick `position`/`velocity` were recorded.
-    const usePrevSnapshot =
-      veh.prevPosition !== undefined &&
-      veh.prevVelocity !== undefined &&
-      veh.prevAngularVelocity !== undefined &&
-      veh.prevForward !== undefined &&
-      veh.prevUp !== undefined &&
-      veh.lastSimulatedUpdateId === p.updateId &&
-      veh.prevSimulatedUpdateId !== undefined;
-    const pos = usePrevSnapshot ? veh.prevPosition! : veh.position;
-    const vel = usePrevSnapshot ? veh.prevVelocity! : veh.velocity;
-    const angVel = usePrevSnapshot ? veh.prevAngularVelocity! : veh.angularVelocity;
-    const fwd = usePrevSnapshot ? veh.prevForward! : veh.forward;
-    const up = usePrevSnapshot ? veh.prevUp! : veh.up;
-    const updateId = usePrevSnapshot
-      ? veh.prevSimulatedUpdateId!
-      : (veh.lastSimulatedUpdateId ?? p.prevUpdateId);
+    // `haloceded.exe:0x00470d80` -> `0x004d4da0` and `haloce.exe:0x004ea900`:
+    // 0x24 strictly emits `update_id = U` together with the POST-STEP `pos`, `vel`,
+    // `ang_vel`, `forward`, and `up` from tick `U` (`node(U + 1)` holds `pre_step(U + 1) == post_step(U)`).
+    const updateId = veh.lastSimulatedUpdateId ?? p.updateId;
     return {
       localSeq: p.localSeq,
       updateId,
       objectIndex: veh.objectIndex,
-      position: { x: pos.x, y: pos.y, z: pos.z },
-      velocity: { x: vel.x, y: vel.y, z: vel.z },
-      angularVelocity: { x: angVel.x, y: angVel.y, z: angVel.z },
-      forward: { x: fwd.x, y: fwd.y, z: fwd.z },
-      up: { x: up.x, y: up.y, z: up.z },
+      position: { x: veh.position.x, y: veh.position.y, z: veh.position.z },
+      velocity: { x: veh.velocity.x, y: veh.velocity.y, z: veh.velocity.z },
+      angularVelocity: {
+        x: veh.angularVelocity.x,
+        y: veh.angularVelocity.y,
+        z: veh.angularVelocity.z,
+      },
+      forward: { x: veh.forward.x, y: veh.forward.y, z: veh.forward.z },
+      up: { x: veh.up.x, y: veh.up.y, z: veh.up.z },
     };
   }
 
@@ -5334,28 +5386,38 @@ export class WorldState {
       const hasActiveDriver = !!(driver && !driver.dead && driver.vehicleExitAnimTicks === 0);
       const flipping = (v.flags & VEHICLE_FLAG_FLIPPING) !== 0;
 
-      // Snapshot previous-tick vehicle state for 0x24 N - 1 temporal alignment
-      v.prevPosition = { x: v.position.x, y: v.position.y, z: v.position.z };
-      v.prevVelocity = { x: v.velocity.x, y: v.velocity.y, z: v.velocity.z };
-      v.prevAngularVelocity = {
-        x: v.angularVelocity.x,
-        y: v.angularVelocity.y,
-        z: v.angularVelocity.z,
-      };
-      v.prevForward = { x: v.forward.x, y: v.forward.y, z: v.forward.z };
-      v.prevUp = { x: v.up.x, y: v.up.y, z: v.up.z };
+      // Track the latest simulated driver update_id for 0x24 post_step(U) emission (`0x00470d80`)
       if (driver) {
         v.prevSimulatedUpdateId = v.lastSimulatedUpdateId;
         v.lastSimulatedUpdateId = driver.updateId;
       }
 
-      // Ramp hoverPower (vehi+0x338) toward 1.0 when occupied by a driver and toward 0.0 when unoccupied
+      // Ramp hoverPower (`veh+0x338`) using `unit+0x2cc` `powered_seats[0]` (`0x005152f8..0x005153a5`):
+      // +1 / (powerup_s * 30) when occupied/alive, -1 / (powerdown_s * 30) when unoccupied.
+      // Blood Gulch defaults: Ghost/Banshee 2.0s up (+1/60), 1.0s down (-1/30);
+      // Warthog/Scorpion 1.0s up (+1/30), 0.1s down (-1/3).
+      const isHoverVehicle =
+        def.type === VEHICLE_TYPE_GHOST || def.type === VEHICLE_TYPE_BANSHEE;
+      const powerupTime =
+        def.driverPowerupTime !== undefined && def.driverPowerupTime > 0
+          ? def.driverPowerupTime
+          : isHoverVehicle
+            ? 2.0
+            : 1.0;
+      const powerdownTime =
+        def.driverPowerdownTime !== undefined && def.driverPowerdownTime > 0
+          ? def.driverPowerdownTime
+          : isHoverVehicle
+            ? 1.0
+            : 0.1;
+      const powerupStep = Math.fround(1.0 / (powerupTime * 30.0));
+      const powerdownStep = Math.fround(1.0 / (powerdownTime * 30.0));
       const prevHoverPower = v.hoverPower;
-      const targetHoverPower = hasActiveDriver ? 1.0 : 0.0;
-      if (v.hoverPower < targetHoverPower) {
-        v.hoverPower = Math.fround(Math.min(targetHoverPower, v.hoverPower + VEHICLE_HOVER_POWER_RAMP));
-      } else if (v.hoverPower > targetHoverPower) {
-        v.hoverPower = Math.fround(Math.max(targetHoverPower, v.hoverPower - VEHICLE_HOVER_POWER_RAMP));
+      const seat0Powered = !!(driver && !driver.dead);
+      if (seat0Powered) {
+        v.hoverPower = Math.fround(Math.min(1.0, v.hoverPower + powerupStep));
+      } else {
+        v.hoverPower = Math.fround(Math.max(0.0, v.hoverPower - powerdownStep));
       }
       const hoverPowerChanging = Math.abs(v.hoverPower - prevHoverPower) > 1e-6;
 
@@ -5366,17 +5428,33 @@ export class WorldState {
       let handbrake = false;
       let yawErr = 0;
       if (hasActiveDriver && driver) {
-        desiredThrottle = (driver.digitalThrottle.forward ? 1 : 0) - (driver.digitalThrottle.back ? 1 : 0);
-        desiredSlide = (driver.digitalThrottle.left ? 1 : 0) - (driver.digitalThrottle.right ? 1 : 0);
-        desiredSteer = desiredSlide;
+        const fwdAxis = (driver.digitalThrottle.forward ? 1 : 0) - (driver.digitalThrottle.back ? 1 : 0);
+        const leftAxis = (driver.digitalThrottle.left ? 1 : 0) - (driver.digitalThrottle.right ? 1 : 0);
+        // Unit-circle raw throttle: ±1.0 cardinal, ±0.70710677 diagonal (`obj+0x278/+0x27c`)
+        if (fwdAxis !== 0 && leftAxis !== 0) {
+          const invSqrt2 = Math.fround(Math.SQRT1_2);
+          desiredThrottle = Math.fround(fwdAxis * invSqrt2);
+          desiredSlide = Math.fround(leftAxis * invSqrt2);
+        } else {
+          desiredThrottle = fwdAxis;
+          desiredSlide = leftAxis;
+        }
+        desiredSteer = leftAxis;
         handbrake =
           (driver.controlFlags & CONTROL_FLAG_JUMP) !== 0 ||
-          ((def.flags & 0x10) !== 0 && desiredThrottle * v.throttle < 0);
-        const aimX = Math.cos(driver.yaw);
-        const aimY = Math.sin(driver.yaw);
+          ((def.flags & 0x10) !== 0 &&
+            ((desiredThrottle > 0 && v.throttle < 0) || (desiredThrottle < 0 && v.throttle > 0)));
+        const cosP = Math.cos(driver.pitch);
+        const aimX = Math.cos(driver.yaw) * cosP;
+        const aimY = Math.sin(driver.yaw) * cosP;
+        const aimZ = Math.sin(driver.pitch);
         const leftX = v.up.y * v.forward.z - v.up.z * v.forward.y;
         const leftY = v.up.z * v.forward.x - v.up.x * v.forward.z;
-        yawErr = Math.atan2(leftX * aimX + leftY * aimY, v.forward.x * aimX + v.forward.y * aimY);
+        const leftZ = v.up.x * v.forward.y - v.up.y * v.forward.x;
+        yawErr = Math.atan2(
+          leftX * aimX + leftY * aimY + leftZ * aimZ,
+          v.forward.x * aimX + v.forward.y * aimY + v.forward.z * aimZ,
+        );
       }
 
       const accel = def.speedAcceleration > 0 ? def.speedAcceleration : 0.005;
@@ -5384,51 +5462,61 @@ export class WorldState {
       const maxFwd = def.maxForwardSpeed > 0 ? def.maxForwardSpeed : 0.2;
       const maxRev = def.maxReverseSpeed >= 0 ? def.maxReverseSpeed : 0.1;
 
-      const targetSpeed = handbrake
-        ? 0
-        : desiredThrottle >= 0
-          ? desiredThrottle * maxFwd
-          : desiredThrottle * maxRev;
-      const braking =
-        handbrake || targetSpeed * v.throttle < 0 || Math.abs(targetSpeed) < Math.abs(v.throttle);
-      const stepRate = braking ? decel : accel;
-      if (v.throttle < targetSpeed) {
-        v.throttle = Math.fround(Math.min(targetSpeed, v.throttle + stepRate));
-      } else if (v.throttle > targetSpeed) {
-        v.throttle = Math.fround(Math.max(targetSpeed, v.throttle - stepRate));
-      }
-
-      // Slide ramp (vehi+0x330..0x33c)
-      const slideAcc = def.slideAcceleration && def.slideAcceleration > 0 ? def.slideAcceleration : 1.0;
-      const slideDec = def.slideDeceleration && def.slideDeceleration > 0 ? def.slideDeceleration : slideAcc;
-      const slideTarget = desiredSlide;
-      const slideStep = Math.abs(slideTarget) > Math.abs(v.slide) ? slideAcc : slideDec;
-      if (v.slide < slideTarget) {
-        v.slide = Math.fround(Math.min(slideTarget, v.slide + slideStep));
-      } else if (v.slide > slideTarget) {
-        v.slide = Math.fround(Math.max(slideTarget, v.slide - slideStep));
-      }
-
-      // Steering ramp (vehi+0x308/+0x30c/+0x314)
-      if (def.type === VEHICLE_TYPE_TANK) {
-        const tankSteerTarget =
-          Math.abs(v.throttle) < 1e-6 && desiredSteer === 0
-            ? 0
-            : Math.abs(yawErr) > 1e-4
-              ? Math.max(-1, Math.min(1, yawErr * (2 / Math.PI))) * maxFwd
-              : desiredSteer * maxFwd;
-        const tankSteerStep =
-          tankSteerTarget * v.steer < 0 || Math.abs(tankSteerTarget) < Math.abs(v.steer)
-            ? 2 * decel
-            : 2 * accel;
-        if (v.steer < tankSteerTarget) {
-          v.steer = Math.fround(Math.min(tankSteerTarget, v.steer + tankSteerStep));
-        } else if (v.steer > tankSteerTarget) {
-          v.steer = Math.fround(Math.max(tankSteerTarget, v.steer - tankSteerStep));
-        }
+      // Throttle (`obj+0x4d4`) & Slide (`obj+0x4d8`) via `0x004f4da0` -> `0x004f4cb0`:
+      // Pass raw unscaled unit-circle `desiredThrottle` (NOT `desiredThrottle * maxFwd`) so
+      // diagonal W+A/W+D (±0.70710677) saturates at 100% maxFwd / -maxRev, with split-tick zero-crossing.
+      if (handbrake) {
+        v.throttle = smoothVehicleControl004f4da0(v.throttle, maxFwd, maxRev, accel, decel, 0.0, 1.0);
       } else {
-        const maxLeftRad = (def.maxLeftTurn !== 0 ? def.maxLeftTurn : 30) * (Math.PI / 180);
-        const maxRightRad = (def.maxRightTurn !== 0 ? def.maxRightTurn : -30) * (Math.PI / 180);
+        v.throttle = smoothVehicleControl004f4da0(
+          v.throttle,
+          maxFwd,
+          maxRev,
+          accel,
+          decel,
+          desiredThrottle,
+          1.0,
+        );
+        const maxLeftSlide = def.maxLeftSlide ?? 0;
+        const maxRightSlide = def.maxRightSlide ?? 0;
+        const slideAcc = def.slideAcceleration ?? 0;
+        const slideDec = def.slideDeceleration ?? 0;
+        if (maxLeftSlide > 0 || maxRightSlide > 0) {
+          v.slide = smoothVehicleControl004f4da0(
+            v.slide,
+            maxLeftSlide,
+            maxRightSlide,
+            slideAcc,
+            slideDec,
+            desiredSlide,
+            1.0,
+          );
+        } else {
+          v.slide = 0;
+        }
+      }
+
+      // Steering ramp (`vehi+0x308/+0x30c/+0x314`)
+      if (def.type === VEHICLE_TYPE_TANK) {
+        // Scorpion (`type == 0`): force target_steer = 0.0, scale = 1.0 when smoothed_throttle == 0.0;
+        // otherwise clamp(yaw_err * 2/pi, -1, 1) * max_fwd with scale = 2.0 via `0x004f4da0`.
+        const tankSteerTarget =
+          v.throttle === 0
+            ? 0.0
+            : Math.fround(Math.max(-1.0, Math.min(1.0, yawErr * (2.0 / Math.PI))) * maxFwd);
+        const tankSteerScale = v.throttle === 0 ? 1.0 : 2.0;
+        v.steer = smoothVehicleControl004f4da0(
+          v.steer,
+          maxFwd,
+          maxRev,
+          accel,
+          decel,
+          tankSteerTarget,
+          tankSteerScale,
+        );
+      } else {
+        const maxLeftRad = def.maxLeftTurn * (Math.PI / 180);
+        const maxRightRad = def.maxRightTurn * (Math.PI / 180);
         const steerMin = Math.min(maxLeftRad, maxRightRad);
         const steerMax = Math.max(maxLeftRad, maxRightRad);
         const rawSteerTarget =
@@ -5438,12 +5526,14 @@ export class WorldState {
               : yawErr
             : desiredSteer * steerMax;
         const clampedSteerTarget = Math.max(steerMin, Math.min(steerMax, rawSteerTarget));
-        const turnRateDegPerSec = def.turnRate > 0 ? def.turnRate : 180;
-        const turnStepRad = turnRateDegPerSec * (Math.PI / 180) * TICK_DT;
-        if (v.steer < clampedSteerTarget) {
-          v.steer = Math.fround(Math.min(clampedSteerTarget, v.steer + turnStepRad));
-        } else if (v.steer > clampedSteerTarget) {
-          v.steer = Math.fround(Math.max(clampedSteerTarget, v.steer - turnStepRad));
+        const turnRateDegPerSec = def.turnRate > 0 ? def.turnRate : 0;
+        const turnStepRad = Math.fround(turnRateDegPerSec * (Math.PI / 180) * TICK_DT);
+        if (turnStepRad > 0) {
+          if (v.steer < clampedSteerTarget) {
+            v.steer = Math.fround(Math.min(clampedSteerTarget, v.steer + turnStepRad));
+          } else if (v.steer > clampedSteerTarget) {
+            v.steer = Math.fround(Math.max(clampedSteerTarget, v.steer - turnStepRad));
+          }
         }
       }
 
@@ -5456,8 +5546,6 @@ export class WorldState {
         Math.abs(v.extTorque.x) > 1e-6 ||
         Math.abs(v.extTorque.y) > 1e-6 ||
         Math.abs(v.extTorque.z) > 1e-6;
-      const isHoverVehicle =
-        def.type === VEHICLE_TYPE_GHOST || def.type === VEHICLE_TYPE_BANSHEE;
       const hasDriverControlWake =
         Math.abs(v.throttle) > 1e-6 ||
         Math.abs(v.slide) > 1e-6 ||
@@ -5576,13 +5664,14 @@ export class WorldState {
           if (pmpCount >= 1) pmpDriveSpeed[0] = v.throttle - v.steer;
           if (pmpCount >= 2) pmpDriveSpeed[1] = v.throttle + v.steer;
         } else if (def.type === VEHICLE_TYPE_JEEP) {
+          // `0x00524c20`: q = (0, 0, ±sin(steer/2), cos(steer/2)) -> full ±steer 4-wheel counter-steering
           if (pmpCount >= 1) {
             pmpDriveSpeed[0] = v.throttle;
-            pmpSteerYaw[0] = v.steer * 0.5;
+            pmpSteerYaw[0] = v.steer;
           }
           if (pmpCount >= 2) {
             pmpDriveSpeed[1] = v.throttle;
-            pmpSteerYaw[1] = -v.steer * 0.5;
+            pmpSteerYaw[1] = -v.steer;
           }
         } else if (def.type === VEHICLE_TYPE_GHOST || def.type === VEHICLE_TYPE_BANSHEE) {
           for (let i = 0; i < pmpCount; i++) {
@@ -6033,6 +6122,7 @@ export class WorldState {
         const hasRaycast =
           this.floorSampler && typeof this.floorSampler.raycastWorld === "function";
         const maxPasses = hasRaycast ? 4 : 1;
+        let cleanPass = false;
         for (let pass = 0; pass < maxPasses; pass++) {
           const rot = rodriguesRotateOrientation(v.forward, v.up, v.angularVelocity);
           nextFwd = rot.forward;
@@ -6042,7 +6132,10 @@ export class WorldState {
             y: Math.fround(oldPos.y + v.velocity.y),
             z: Math.fround(oldPos.z + v.velocity.z),
           };
-          if (!hasRaycast || !this.floorSampler) break;
+          if (!hasRaycast || !this.floorSampler) {
+            cleanPass = true;
+            break;
+          }
 
           const newBasis = buildVehicleBasis(nextFwd, nextUp);
           let bestT = Infinity;
@@ -6069,11 +6162,13 @@ export class WorldState {
             const dispZ = pNewZ - pOldZ;
             if (dispX * dispX + dispY * dispY + dispZ * dispZ < 1e-10) continue;
 
+            // Zero-radius point raycast against sbsp + scen front faces (`0x0000c0a1`)
             const hit = this.floorSampler.raycastWorld(
               { x: pOldX, y: pOldY, z: pOldZ },
               { x: pNewX, y: pNewY, z: pNewZ },
+              true,
             );
-            if (hit && hit.t >= 0 && hit.t < bestT && hit.t <= 1.0) {
+            if (hit && hit.t >= 0 && hit.t < 1.0 && hit.t < bestT) {
               bestT = hit.t;
               bestNx = hit.nx;
               bestNy = hit.ny;
@@ -6084,11 +6179,14 @@ export class WorldState {
             }
           }
 
-          if (!Number.isFinite(bestT)) break;
+          if (!Number.isFinite(bestT)) {
+            cleanPass = true;
+            break;
+          }
           hadGroundContact = true;
           const denom = Math.abs(bestNx * bestDispX + bestNy * bestDispY + bestNz * bestDispZ);
           const pullback =
-            denom > 1e-5 ? VEHICLE_BSP_PULLBACK / denom : VEHICLE_BSP_PULLBACK_FALLBACK;
+            denom === 0 ? VEHICLE_BSP_PULLBACK_FALLBACK : VEHICLE_BSP_PULLBACK / denom;
           const tPrime = Math.max(0, bestT - pullback);
           const vn = bestNx * v.velocity.x + bestNy * v.velocity.y + bestNz * v.velocity.z;
           if (vn < 0) {
@@ -6100,21 +6198,13 @@ export class WorldState {
           v.angularVelocity.x = Math.fround(v.angularVelocity.x * tPrime);
           v.angularVelocity.y = Math.fround(v.angularVelocity.y * tPrime);
           v.angularVelocity.z = Math.fround(v.angularVelocity.z * tPrime);
-          if (pass === maxPasses - 1) {
-            const clippedRot = rodriguesRotateOrientation(v.forward, v.up, v.angularVelocity);
-            nextFwd = clippedRot.forward;
-            nextUp = clippedRot.up;
-            nextPos = {
-              x: Math.fround(oldPos.x + v.velocity.x),
-              y: Math.fround(oldPos.y + v.velocity.y),
-              z: Math.fround(oldPos.z + v.velocity.z),
-            };
-          }
         }
 
-        v.position = nextPos;
-        v.forward = nextFwd;
-        v.up = nextUp;
+        if (cleanPass) {
+          v.position = nextPos;
+          v.forward = nextFwd;
+          v.up = nextUp;
+        }
         v.groundContacts = groundContactCount > 0 ? groundContactCount : hadGroundContact ? 1 : 0;
         if (flipping && v.up.z >= VEHICLE_FLIP_UPRIGHT_Z) {
           v.flags &= ~VEHICLE_FLAG_FLIPPING;

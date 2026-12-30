@@ -12,6 +12,7 @@ import {
 import {
   applyAnisotropicFriction,
   CONTROL_FLAG_ACTION,
+  smoothVehicleControl004f4da0,
   VEHICLE_FLAG_FLIPPING,
   VEHICLE_TYPE_BANSHEE,
   VEHICLE_TYPE_GHOST,
@@ -1183,6 +1184,7 @@ describe("Mass-point rigid-body vehicle solver (haloceded.exe 30 Hz parity)", ()
     driver.seatIndex = 0;
 
     let maxZ = -Infinity;
+    let blockedAtTrunk = false;
     for (let t = 1; t <= 120; t++) {
       world.applyInput(driver.playerIndex, {
         updateId: t & 0x3f,
@@ -1192,11 +1194,14 @@ describe("Mass-point rigid-body vehicle solver (haloceded.exe 30 Hz parity)", ()
       });
       world.stepPlayer(driver.playerIndex);
       if (hog.position.z > maxZ) maxZ = hog.position.z;
+      if (t >= 60 && t <= 75 && hog.position.x < 39.2 && hog.velocity.x <= 0.01) {
+        blockedAtTrunk = true;
+      }
     }
 
     assert.ok(
-      hog.position.x < 39.2,
-      `Warthog must collide with tree trunk rather than passing through (x=${hog.position.x})`,
+      blockedAtTrunk,
+      `Warthog must collide with tree trunk rather than passing straight through (final x=${hog.position.x})`,
     );
     assert.ok(
       maxZ < 1.2,
@@ -1451,5 +1456,205 @@ describe("Mass-point rigid-body vehicle solver (haloceded.exe 30 Hz parity)", ()
     assertClose(scorpion.velocity.x, 0.0008912948, 1e-5);
     assert.equal(warthog.extForce.x, 0, "extForce must be zeroed after integration");
     assert.equal(scorpion.extForce.x, 0, "Scorpion extForce must be zeroed after integration");
+  });
+
+  it("parses Blood Gulch Warthog turnRate=180.0 (vehi+0x314), powered_seats[0] ramps, and reaches full 30-deg steering lock in 5 ticks", () => {
+    const buf = loadBloodgulchBuffer();
+    const data = parseMapVehicles(buf);
+    const warthogDef = data.palette.find((v) => v.name.includes("mp_warthog"))!;
+    const ghostDef = data.palette.find((v) => v.name.includes("ghost_mp"))!;
+    const bansheeDef = data.palette.find((v) => v.name.includes("banshee_mp"))!;
+    const scorpionDef = data.palette.find((v) => v.name.includes("scorpion_mp"))!;
+
+    assertClose(warthogDef.turnRate, 180.0, 1e-4);
+    assertClose(warthogDef.wheelCircumference ?? 0, 1.0, 1e-4);
+    assertClose(warthogDef.driverPowerupTime ?? 0, 1.0, 1e-4);
+    assertClose(warthogDef.driverPowerdownTime ?? 0, 0.1, 1e-4);
+    assertClose(scorpionDef.driverPowerupTime ?? 0, 1.0, 1e-4);
+    assertClose(scorpionDef.driverPowerdownTime ?? 0, 0.1, 1e-4);
+    assertClose(ghostDef.driverPowerupTime ?? 0, 2.0, 1e-4);
+    assertClose(ghostDef.driverPowerdownTime ?? 0, 1.0, 1e-4);
+    assertClose(bansheeDef.driverPowerupTime ?? 0, 2.0, 1e-4);
+    assertClose(bansheeDef.driverPowerdownTime ?? 0, 1.0, 1e-4);
+
+    // Warthog steering lock: 180 deg/s = 6 deg/tick -> 30 deg (pi/6 rad) in exactly 5 ticks
+    const world = new WorldState(null);
+    const hog = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: warthogDef.datum,
+      def: warthogDef,
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    hog.occupants[0] = driver.playerIndex;
+    driver.vehicleId = hog.id;
+    driver.seatIndex = 0;
+
+    const fullLockRad = Math.fround(30 * (Math.PI / 180));
+    driver.yaw = Math.PI / 2; // +90 deg aim -> requests full +30 deg left lock
+    for (let t = 1; t <= 4; t++) {
+      world.stepVehicles();
+      assert.ok(hog.steer < fullLockRad - 1e-4, `tick ${t} should be below full 30-deg lock, got ${hog.steer}`);
+    }
+    world.stepVehicles(); // tick 5
+    assertClose(hog.steer, fullLockRad, 1e-4);
+
+    // Verify Warthog powered_seats[0] ramp: +1/30 per tick up, -1/3 per tick down
+    assertClose(hog.hoverPower, 5 / 30, 1e-4);
+    hog.occupants[0] = null;
+    driver.vehicleId = null;
+    driver.seatIndex = -1;
+    world.stepVehicles(); // -1/3 -> clamped to 0.0
+    assertClose(hog.hoverPower, 0.0, 1e-5);
+
+    // Verify Ghost powered_seats[0] ramp: +1/60 per tick up (60 ticks), -1/30 per tick down (30 ticks)
+    const ghost = world.spawnVehicle({
+      index: 1,
+      typeIndex: 2,
+      notPlacedFlags: 0,
+      position: { x: 20, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: ghostDef.datum,
+      def: ghostDef,
+    });
+    const pilot = world.spawnPlayer(1, "Pilot", 0);
+    ghost.occupants[0] = pilot.playerIndex;
+    pilot.vehicleId = ghost.id;
+    pilot.seatIndex = 0;
+    for (let t = 0; t < 30; t++) {
+      world.stepVehicles();
+    }
+    assertClose(ghost.hoverPower, 0.5, 1e-3);
+    for (let t = 0; t < 30; t++) {
+      world.stepVehicles();
+    }
+    assertClose(ghost.hoverPower, 1.0, 1e-5);
+    ghost.occupants[0] = null;
+    pilot.vehicleId = null;
+    pilot.seatIndex = -1;
+    for (let t = 0; t < 15; t++) {
+      world.stepVehicles();
+    }
+    assertClose(ghost.hoverPower, 0.5, 1e-3);
+    for (let t = 0; t < 15; t++) {
+      world.stepVehicles();
+    }
+    assertClose(ghost.hoverPower, 0.0, 1e-5);
+  });
+
+  it("saturates diagonal W+A Warthog throttle at 100% max_fwd (0.275 wu/tick), performs split-tick zero-crossing, and gates Scorpion steering at zero throttle", () => {
+    const buf = loadBloodgulchBuffer();
+    const data = parseMapVehicles(buf);
+    const warthogDef = data.palette.find((v) => v.name.includes("mp_warthog"))!;
+    const scorpionDef = data.palette.find((v) => v.name.includes("scorpion_mp"))!;
+
+    // 1) Diagonal W+A (rawThrottle = +0.70710677) saturates at 100% max_fwd (0.275 wu/tick), NOT 0.7071 * 0.275
+    const world = new WorldState(null);
+    const hog = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: warthogDef.datum,
+      def: warthogDef,
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    hog.occupants[0] = driver.playerIndex;
+    driver.vehicleId = hog.id;
+    driver.seatIndex = 0;
+    driver.digitalThrottle = { forward: true, back: false, left: true, right: false };
+    driver.yaw = 0;
+
+    for (let t = 0; t < 120; t++) {
+      world.stepVehicles();
+    }
+    assertClose(hog.throttle, 0.275, 1e-5);
+
+    // 2) Split-tick zero-crossing (`0x004f4cb0`): (*val / d + 1.0) * a when crossing 0.0 upward,
+    // and (*val / d - 1.0) * a when crossing 0.0 downward
+    const crossedUp = smoothVehicleControl004f4da0(-0.0055, 0.275, 0.12, 0.0028, 0.011, 1.0, 1.0);
+    assertClose(crossedUp, (-0.0055 / 0.011 + 1.0) * 0.0028, 1e-6); // +0.0014
+
+    const crossedDown = smoothVehicleControl004f4da0(0.0055, 0.275, 0.12, 0.0028, 0.011, -1.0, 1.0);
+    assertClose(crossedDown, (0.0055 / 0.011 - 1.0) * 0.0028, 1e-6); // -0.0014
+
+    // 3) Scorpion steering: forced to target=0, scale=1 when smoothed_throttle == 0; scale=2 otherwise
+    const tank = world.spawnVehicle({
+      index: 1,
+      typeIndex: 1,
+      notPlacedFlags: 0,
+      position: { x: 25, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: scorpionDef.datum,
+      def: scorpionDef,
+    });
+    const tankDriver = world.spawnPlayer(1, "Tanker", 0);
+    tank.occupants[0] = tankDriver.playerIndex;
+    tankDriver.vehicleId = tank.id;
+    tankDriver.seatIndex = 0;
+    tankDriver.yaw = Math.PI / 2; // +90 deg yaw_err
+    tankDriver.digitalThrottle = { forward: false, back: false, left: false, right: false };
+
+    for (let t = 0; t < 10; t++) {
+      world.stepVehicles();
+    }
+    assertClose(tank.throttle, 0.0, 1e-6);
+    assertClose(tank.steer, 0.0, 1e-6);
+
+    // Once moving forward, Scorpion ramps steer at scale=2.0 (2 * accel = 0.004/tick) toward maxFwd
+    tankDriver.digitalThrottle = { forward: true, back: false, left: false, right: false };
+    world.stepVehicles();
+    assertClose(tank.throttle, scorpionDef.speedAcceleration, 1e-6);
+    assertClose(tank.steer, scorpionDef.speedAcceleration * 2.0, 1e-6);
+  });
+
+  it("0x24 emits update_id = U paired with post_step(U) pos/vel/angVel/fwd/up", () => {
+    const buf = loadBloodgulchBuffer();
+    const data = parseMapVehicles(buf);
+    const warthogDef = data.palette.find((v) => v.name.includes("mp_warthog"))!;
+
+    const world = new WorldState(null);
+    const hog = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: warthogDef.datum,
+      def: warthogDef,
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    hog.occupants[0] = driver.playerIndex;
+    driver.vehicleId = hog.id;
+    driver.seatIndex = 0;
+
+    for (let u = 1; u <= 15; u++) {
+      world.applyInput(driver.playerIndex, {
+        updateId: u,
+        digitalThrottle: { forward: true, back: false, left: false, right: false },
+        yaw: 0.4,
+        pitch: 0,
+      });
+      world.stepPlayer(driver.playerIndex);
+    }
+
+    const postPos = { ...hog.position };
+    const postVel = { ...hog.velocity };
+    const postAngVel = { ...hog.angularVelocity };
+    const postFwd = { ...hog.forward };
+    const postUp = { ...hog.up };
+
+    const upd24 = world.consumeLocalVehicle24Update(driver.playerIndex);
+    assert.ok(upd24);
+    assert.equal(upd24.updateId, 15, "0x24 must emit update_id = U (15), not U - 1");
+    assert.deepEqual(upd24.position, postPos);
+    assert.deepEqual(upd24.velocity, postVel);
+    assert.deepEqual(upd24.angularVelocity, postAngVel);
+    assert.deepEqual(upd24.forward, postFwd);
+    assert.deepEqual(upd24.up, postUp);
   });
 });

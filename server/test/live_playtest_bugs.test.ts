@@ -445,7 +445,7 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     }
   });
 
-  it("Fix #4: computePhysicsMassPointClearance uses bottom-contacting supporting mass points, Ghost hover is pop-free, and 0x24 update_id matches tick N-1 snapshot", () => {
+  it("Fix #4: computePhysicsMassPointClearance uses bottom-contacting supporting mass points, Ghost hover is pop-free, and 0x24 update_id matches post_step(U)", () => {
     // 1. Banshee-like phys with 4 bottom-contacting points and 7 upper canopy points
     const bansheeLikePhys: PhysicsDef = {
       datum: 0x1,
@@ -548,7 +548,7 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
       `stationary Ghost should not vertically pop/drift (initialZ=${initialZ}, after30=${ghostVeh.position.z})`,
     );
 
-    // 3. Moving vehicle 0x24 carries update_id = N - 1 aligned with tick N - 1 vehicle position/velocity
+    // 3. Moving vehicle 0x24 carries update_id = U aligned with post_step(U) vehicle position/velocity
     const jeepDef: VehicleDef = {
       datum: 0x21,
       tagIndex: 21,
@@ -601,14 +601,18 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
       pitch: 0,
     });
     driveWorld.stepVehicles();
-    assert.ok(veh.position.x > posAtTick10.x, "vehicle must advance on tick 11");
+    const posAtTick11 = { ...veh.position };
+    const velAtTick11 = { ...veh.velocity };
+    assert.ok(posAtTick11.x > posAtTick10.x, "vehicle must advance on tick 11");
 
-    // 0x24 must carry updateId = 10 (N - 1) paired with tick 10's position & velocity, NOT tick 11's
+    // 0x24 must carry updateId = 11 (U) paired with post_step(11) pos/vel/fwd/up (`0x00470d80` -> `0x004d4da0`)
     const upd24 = driveWorld.consumeLocalVehicle24Update(driver.playerIndex);
     assert.ok(upd24);
-    assert.equal(upd24.updateId, 10, "0x24 update_id must be N - 1 (10)");
-    assert.equal(upd24.position.x, posAtTick10.x, "0x24 position must match tick N - 1 snapshot");
-    assert.equal(upd24.velocity.x, velAtTick10.x, "0x24 velocity must match tick N - 1 snapshot");
+    assert.equal(upd24.updateId, 11, "0x24 update_id must be U (11)");
+    assert.equal(upd24.position.x, posAtTick11.x, "0x24 position must match post_step(U)");
+    assert.equal(upd24.velocity.x, velAtTick11.x, "0x24 velocity must match post_step(U)");
+    assert.equal(upd24.forward.x, veh.forward.x, "0x24 forward must match post_step(U)");
+    assert.equal(upd24.up.z, veh.up.z, "0x24 up must match post_step(U)");
   });
 
   it("Fix #3 & #6: 0x03 for carried weapons sends node-local (0,0,0) pos/vel and 0x1e/0x30 gate respects trigger flag 0x2000", () => {
@@ -1059,25 +1063,27 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
       pitch: 0,
     });
     world.stepPlayer(driver.playerIndex);
-    assert.ok(veh.position.x > posAt20.x);
+    const posAt21 = { ...veh.position };
+    const velAt21 = { ...veh.velocity };
+    assert.ok(posAt21.x > posAt20.x);
 
-    // 0x24 must carry updateId = 20 (N - 1) paired with exact tick 20 pos/vel in wu/tick
+    // 0x24 must carry updateId = 21 (U) paired with exact post_step(21) pos/vel in wu/tick
     const upd24 = world.consumeLocalVehicle24Update(driver.playerIndex);
     assert.ok(upd24);
-    assert.equal(upd24.updateId, 20);
-    assert.equal(upd24.position.x, posAt20.x);
-    assert.equal(upd24.velocity.x, velAt20.x);
+    assert.equal(upd24.updateId, 21);
+    assert.equal(upd24.position.x, posAt21.x);
+    assert.equal(upd24.velocity.x, velAt21.x);
     assert.ok(
-      Math.abs(upd24.velocity.x - jeepDef.speedAcceleration) < 1e-4,
-      `first-tick velocity must be ~${jeepDef.speedAcceleration} wu/tick, got ${upd24.velocity.x}`,
+      Math.abs(upd24.velocity.x - jeepDef.speedAcceleration * 2) < 1e-4,
+      `second-tick velocity must be ~${jeepDef.speedAcceleration * 2} wu/tick, got ${upd24.velocity.x}`,
     );
 
     // Wire round-trip preserves updateId and wu/tick velocity
     const pkt24 = encodeLocalPlayerVehicleUpdate24(upd24);
     const dec24 = decodeLocalPlayerVehicleUpdate24(pkt24);
     assert.ok(dec24);
-    assert.equal(dec24.updateId, 20);
-    assert.ok(Math.abs((dec24.velocity?.x ?? 0) - velAt20.x) < 1e-4);
+    assert.equal(dec24.updateId, 21);
+    assert.ok(Math.abs((dec24.velocity?.x ?? 0) - velAt21.x) < 1e-4);
 
     // Banshee settles at N_contact=4 bottom-contacting wing-tip height (0.6404 wu)
     const bansheePhys: PhysicsDef = {
@@ -1261,8 +1267,8 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     driver.vehicleId = ghost.id;
     driver.seatIndex = 0;
 
-    // Let Ghost spool up hoverPower (0 -> 1.0) and lift to equilibrium before climbing slope
-    for (let w = 0; w < 45; w++) {
+    // Let Ghost spool up hoverPower (0 -> 1.0 over 2.0s = 60 ticks via powered_seats[0]) and lift to equilibrium
+    for (let w = 0; w < 75; w++) {
       world.stepVehicles();
     }
     assert.ok(ghost.hoverPower > 0.99, `Ghost hoverPower should reach 1.0, got ${ghost.hoverPower}`);

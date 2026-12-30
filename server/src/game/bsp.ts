@@ -1091,8 +1091,10 @@ export interface VehicleDef {
   speedDeceleration: number; // +0x304 float32
   maxLeftTurn: number; // +0x308 float32
   maxRightTurn: number; // +0x30c float32
-  turnScale?: number; // +0x310 float32
-  turnRate: number; // +0x314 float32 (deg/s for wheeled; orientation gain for banshee)
+  wheelCircumference?: number; // +0x310 float32 (visual wheel spin wrap; NOT turn rate)
+  turnRate: number; // +0x314 float32 (deg/s for wheeled; rad/tick for banshee)
+  driverPowerupTime?: number; // unit+0x2cc powered_seats[0]+0x04 float32 (seconds)
+  driverPowerdownTime?: number; // unit+0x2cc powered_seats[0]+0x08 float32 (seconds)
   maxLeftSlide?: number; // +0x330 float32
   maxRightSlide?: number; // +0x334 float32
   slideAcceleration?: number; // +0x338 float32
@@ -3209,6 +3211,18 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
             ? Math.fround(Math.max(tagBoundingRadius, meshBoundingRadius))
             : undefined;
 
+        let driverPowerupTime: number | undefined;
+        let driverPowerdownTime: number | undefined;
+        const psCount = buf.readUInt32LE(metaOff + 0x2cc);
+        const psPtr = buf.readUInt32LE(metaOff + 0x2d0);
+        if (psCount > 0 && psPtr !== 0 && psCount <= 32) {
+          const psOff = tagPtrToOff(psPtr);
+          if (psOff >= 0 && psOff + 0x0c <= buf.length) {
+            driverPowerupTime = readFinite(psOff + 0x04, 0);
+            driverPowerdownTime = readFinite(psOff + 0x08, 0);
+          }
+        }
+
         palette.push({
           datum: vehiDatum,
           tagIndex,
@@ -3221,8 +3235,10 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
           speedDeceleration: readFinite(metaOff + 0x304),
           maxLeftTurn: readFinite(metaOff + 0x308),
           maxRightTurn: readFinite(metaOff + 0x30c),
-          turnScale: readFinite(metaOff + 0x310),
+          wheelCircumference: readFinite(metaOff + 0x310),
           turnRate: readFinite(metaOff + 0x314),
+          driverPowerupTime,
+          driverPowerdownTime,
           maxLeftSlide: readFinite(metaOff + 0x330),
           maxRightSlide: readFinite(metaOff + 0x334),
           slideAcceleration: readFinite(metaOff + 0x338),
@@ -6708,7 +6724,7 @@ export class SbspFloorSampler {
    * Swept-ray / segment intersection query against `floorGrid`, `wallGrid`,
    * and `ceilingGrid` triangles. Returns the closest hit with `t` in `[0, 1]`.
    */
-  raycastWorld(origin: Vec3, end: Vec3): WorldRayHit | null {
+  raycastWorld(origin: Vec3, end: Vec3, frontFaceOnly = false): WorldRayHit | null {
     const dx = end.x - origin.x;
     const dy = end.y - origin.y;
     const dz = end.z - origin.z;
@@ -6734,6 +6750,7 @@ export class SbspFloorSampler {
       nx: number, ny: number, nz: number,
       source?: string,
     ): void => {
+      if (frontFaceOnly && nx * dx + ny * dy + nz * dz >= 0) return;
       const e1x = bx - ax;
       const e1y = by - ay;
       const e1z = bz - az;
@@ -6835,8 +6852,8 @@ export class SbspFloorSampler {
       return null;
     }
 
-    // Orient normal against ray direction for clean bounce reflection.
-    if (bestNx * dx + bestNy * dy + bestNz * dz > 0) {
+    // Orient normal against ray direction for clean bounce reflection (when not frontFaceOnly).
+    if (!frontFaceOnly && bestNx * dx + bestNy * dy + bestNz * dz > 0) {
       bestNx = -bestNx;
       bestNy = -bestNy;
       bestNz = -bestNz;
