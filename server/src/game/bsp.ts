@@ -2306,15 +2306,17 @@ function quaternionToTransform3(
   const wx = qw * qx;
   const wy = qw * qy;
   const wz = qw * qz;
+  // Halo CE Blam! engine stores `mod2` default node quaternions in conjugate form
+  // (rotating local vectors via q^-1 * v * q, i.e., transpose of standard right-handed matrix).
   return {
     m00: 1 - 2 * (yy + zz),
-    m01: 2 * (xy - wz),
-    m02: 2 * (xz + wy),
-    m10: 2 * (xy + wz),
+    m01: 2 * (xy + wz),
+    m02: 2 * (xz - wy),
+    m10: 2 * (xy - wz),
     m11: 1 - 2 * (xx + zz),
-    m12: 2 * (yz - wx),
-    m20: 2 * (xz - wy),
-    m21: 2 * (yz + wx),
+    m12: 2 * (yz + wx),
+    m20: 2 * (xz + wy),
+    m21: 2 * (yz - wx),
     m22: 1 - 2 * (xx + yy),
     tx,
     ty,

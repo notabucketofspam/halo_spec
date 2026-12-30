@@ -416,6 +416,7 @@ export interface VehicleWorldState {
   hoverFrac: number; // obj+0x4ec Ghost antigrav hit fraction
   atRest: boolean; // obj+0x10 & 0x20 (at-rest sleep bit)
   sleepTimer: number; // obj+0x4ce (15-tick 0.835x settle decay)
+  groundContacts: number; // count of mass points in ground contact (obj+0x10 & 0x02 when > 0)
   forceImmediateSync05: boolean; // *(uint8*)(obj + 0x524) == 1 (bypass 4-tick 0x05 throttle)
   pendingSleepSync05: boolean; // emit one final atRest=true 0x05 on sleep transition
   lastSync05Tick: number; // obj+0x0c (-1 until first 0x05 sent)
@@ -1101,6 +1102,8 @@ export interface PlayerWorldState {
   vehicleId: number | null; // obj+0x11c
   seatIndex: number; // obj+0x2f0 (-1 when unseated)
   vehicleExitAnimTicks: number; // >0 while playing 0x1b exit animation (still attached until 0)
+  lastVehicleId: number | null; // unit+0x32c (written on exit for 90-tick anti-splatter grace)
+  lastVehicleExitTick: number; // unit+0x330 (gameTick written on exit)
   lastVehicleContactId: number | null; // obj+0x4d4
   lastVehicleContactTimer: number; // obj+0x4d3 (60 ticks)
   splatterCooldownVehicleId: number | null; // biped+0x32c (FUN_004f24b0)
@@ -1507,6 +1510,7 @@ export class WorldState {
       hoverFrac: 0,
       atRest: spawnedGrounded,
       sleepTimer: 0,
+      groundContacts: spawnedGrounded ? 3 : 0,
       forceImmediateSync05: false,
       pendingSleepSync05: false,
       lastSync05Tick: -1,
@@ -1649,6 +1653,8 @@ export class WorldState {
       vehicleId: null,
       seatIndex: -1,
       vehicleExitAnimTicks: 0,
+      lastVehicleId: null,
+      lastVehicleExitTick: -1,
       lastVehicleContactId: null,
       lastVehicleContactTimer: 0,
       splatterCooldownVehicleId: null,
@@ -1853,8 +1859,25 @@ export class WorldState {
       const veh = this.vehicles.get(p.vehicleId);
       if (veh) {
         if (this.isPlayerDrivingVehicle(p)) {
+          this.resolveVehicleCollisionsFor(veh);
           this.stepVehicle(veh);
           veh.driverInputDriven = true;
+        }
+        // Instantaneous (0-tick) overturned auto-eject (`haloceded.exe:0x0050b0c0`):
+        // if `stepVehicle` already ejected `p`, or if `veh.up.z < 0` with ground contact,
+        // detach immediately and emit `0x09 immediate_exit = 1`.
+        if (p.vehicleId === null) {
+          p.prevControlFlags = p.controlFlags;
+          p.inputTickCounter += 1;
+          p.remoteSeq = (p.remoteSeq + 1) & 0x07;
+          return p;
+        }
+        if (veh.up.z < 0.0 && veh.groundContacts > 0) {
+          this.forceEjectFromVehicle(p);
+          p.prevControlFlags = p.controlFlags;
+          p.inputTickCounter += 1;
+          p.remoteSeq = (p.remoteSeq + 1) & 0x07;
+          return p;
         }
         if (p.vehicleExitAnimTicks > 0) {
           p.vehicleExitAnimTicks -= 1;
@@ -4930,6 +4953,10 @@ export class WorldState {
       p.vx = Math.fround(veh.velocity.x);
       p.vy = Math.fround(veh.velocity.y);
       p.vz = Math.fround(veh.velocity.z);
+      p.lastVehicleId = prevVehicleId;
+      p.lastVehicleExitTick = this.gameTick;
+      p.splatterCooldownVehicleId = prevVehicleId;
+      p.splatterCooldownTicks = VEHICLE_SPLATTER_COOLDOWN_TICKS;
       p.vehicleExitGraceVehicleId = prevVehicleId;
       p.vehicleExitGraceTicks = VEHICLE_EXIT_GRACE_TICKS;
     }
@@ -5127,113 +5154,138 @@ export class WorldState {
     }
   }
 
+  private resolveVehicleCollisionsFor(v1: VehicleWorldState): void {
+    for (const v2 of this.vehicles.values()) {
+      if (v2 === v1) continue;
+      this.resolveVehiclePairCollision(v1, v2);
+    }
+  }
+
   private resolveVehicleToVehicleCollisions(vehicles: VehicleWorldState[]): void {
     const n = vehicles.length;
     if (n < 2) return;
     for (let i = 0; i < n; i++) {
       const v1 = vehicles[i];
-      const r1Bound = computeVehicleBoundingRadius(v1.def) + 0.5;
+      if (v1.driverInputDriven && this.getVehicleDriver(v1)) continue;
       for (let j = i + 1; j < n; j++) {
         const v2 = vehicles[j];
-        if (v1.atRest && v2.atRest) continue;
-        const r2Bound = computeVehicleBoundingRadius(v2.def) + 0.5;
-        const dxB = v1.position.x - v2.position.x;
-        const dyB = v1.position.y - v2.position.y;
-        const dzB = v1.position.z - v2.position.z;
-        const maxDist = r1Bound + r2Bound;
-        if (dxB * dxB + dyB * dyB + dzB * dzB > maxDist * maxDist) continue;
-
-        const p1 = v1.def.physics;
-        const p2 = v2.def.physics;
-        const m1Total = p1 && p1.mass > 0 ? p1.mass : 5000;
-        const m2Total = p2 && p2.mass > 0 ? p2.mass : 5000;
-        const com1 = p1?.centerOfMass ?? { x: 0, y: 0, z: 0 };
-        const com2 = p2?.centerOfMass ?? { x: 0, y: 0, z: 0 };
-        const b1 = buildVehicleBasis(v1.forward, v1.up);
-        const b2 = buildVehicleBasis(v2.forward, v2.up);
-
-        const mps1 =
-          p1 && p1.massPoints.length > 0
-            ? p1.massPoints
-            : [{ position: com1, radius: Math.max(0.5, r1Bound * 0.5), mass: m1Total }];
-        const mps2 =
-          p2 && p2.massPoints.length > 0
-            ? p2.massPoints
-            : [{ position: com2, radius: Math.max(0.5, r2Bound * 0.5), mass: m2Total }];
-
-        let anyHit = false;
-        for (const mp1 of mps1) {
-          const r1 = mp1.radius > 0 ? mp1.radius : 0.3;
-          const l1x = mp1.position.x - com1.x;
-          const l1y = mp1.position.y - com1.y;
-          const l1z = mp1.position.z - com1.z;
-          const r1x = b1.fx * l1x + b1.lx * l1y + b1.ux * l1z;
-          const r1y = b1.fy * l1x + b1.ly * l1y + b1.uy * l1z;
-          const r1z = b1.fz * l1x + b1.lz * l1y + b1.uz * l1z;
-          const w1x = v1.position.x + r1x;
-          const w1y = v1.position.y + r1y;
-          const w1z = v1.position.z + r1z;
-          const m1 = mp1.mass && mp1.mass > 0 ? mp1.mass : m1Total / mps1.length;
-
-          for (const mp2 of mps2) {
-            const r2 = mp2.radius > 0 ? mp2.radius : 0.3;
-            const l2x = mp2.position.x - com2.x;
-            const l2y = mp2.position.y - com2.y;
-            const l2z = mp2.position.z - com2.z;
-            const r2x = b2.fx * l2x + b2.lx * l2y + b2.ux * l2z;
-            const r2y = b2.fy * l2x + b2.ly * l2y + b2.uy * l2z;
-            const r2z = b2.fz * l2x + b2.lz * l2y + b2.uz * l2z;
-            const w2x = v2.position.x + r2x;
-            const w2y = v2.position.y + r2y;
-            const w2z = v2.position.z + r2z;
-
-            const dx = w1x - w2x;
-            const dy = w1y - w2y;
-            const dz = w1z - w2z;
-            const dSq = dx * dx + dy * dy + dz * dz;
-            const rSum = r1 + r2;
-            if (dSq >= rSum * rSum || dSq < 1e-10) continue;
-
-            const d = Math.sqrt(dSq);
-            const pen = rSum - d;
-            const nx = dx / d;
-            const ny = dy / d;
-            const nz = dz / d;
-            const m2 = mp2.mass && mp2.mass > 0 ? mp2.mass : m2Total / mps2.length;
-            // F = 2 * (g / 0.2) * ((r1 + r2 - d) * 0.5) * sqrt(m1 * m2) (0x004f2a00)
-            const fMag = 2.0 * (GRAVITY_PER_TICK_SQ / 0.2) * (pen * 0.5) * Math.sqrt(m1 * m2);
-            const fx = nx * fMag;
-            const fy = ny * fMag;
-            const fz = nz * fMag;
-
-            v1.extForce.x = Math.fround(v1.extForce.x + fx);
-            v1.extForce.y = Math.fround(v1.extForce.y + fy);
-            v1.extForce.z = Math.fround(v1.extForce.z + fz);
-            v1.extTorque.x = Math.fround(v1.extTorque.x + (r1y * fz - r1z * fy));
-            v1.extTorque.y = Math.fround(v1.extTorque.y + (r1z * fx - r1x * fz));
-            v1.extTorque.z = Math.fround(v1.extTorque.z + (r1x * fy - r1y * fx));
-
-            v2.extForce.x = Math.fround(v2.extForce.x - fx);
-            v2.extForce.y = Math.fround(v2.extForce.y - fy);
-            v2.extForce.z = Math.fround(v2.extForce.z - fz);
-            v2.extTorque.x = Math.fround(v2.extTorque.x + (r2y * -fz - r2z * -fy));
-            v2.extTorque.y = Math.fround(v2.extTorque.y + (r2z * -fx - r2x * -fz));
-            v2.extTorque.z = Math.fround(v2.extTorque.z + (r2x * -fy - r2y * -fx));
-            anyHit = true;
-          }
-        }
-
-        if (anyHit) {
-          v1.atRest = false;
-          v1.sleepTimer = 0;
-          v1.pendingSleepSync05 = false;
-          v1.forceImmediateSync05 = true;
-          v2.atRest = false;
-          v2.sleepTimer = 0;
-          v2.pendingSleepSync05 = false;
-          v2.forceImmediateSync05 = true;
-        }
+        if (v2.driverInputDriven && this.getVehicleDriver(v2)) continue;
+        this.resolveVehiclePairCollision(v1, v2);
       }
+    }
+  }
+
+  private resolveVehiclePairCollision(v1: VehicleWorldState, v2: VehicleWorldState): void {
+    if (v1.atRest && v2.atRest) return;
+    const r1Bound = computeVehicleBoundingRadius(v1.def) + 0.5;
+    const r2Bound = computeVehicleBoundingRadius(v2.def) + 0.5;
+    const dxB = v1.position.x - v2.position.x;
+    const dyB = v1.position.y - v2.position.y;
+    const dzB = v1.position.z - v2.position.z;
+    const maxDist = r1Bound + r2Bound;
+    if (dxB * dxB + dyB * dyB + dzB * dzB > maxDist * maxDist) return;
+
+    const p1 = v1.def.physics;
+    const p2 = v2.def.physics;
+    const m1Total = p1 && p1.mass > 0 ? p1.mass : 5000;
+    const m2Total = p2 && p2.mass > 0 ? p2.mass : 5000;
+    const com1 = p1?.centerOfMass ?? { x: 0, y: 0, z: 0 };
+    const com2 = p2?.centerOfMass ?? { x: 0, y: 0, z: 0 };
+    const b1 = buildVehicleBasis(v1.forward, v1.up);
+    const b2 = buildVehicleBasis(v2.forward, v2.up);
+
+    const mps1 =
+      p1 && p1.massPoints.length > 0
+        ? p1.massPoints
+        : [{ position: com1, radius: Math.max(0.5, r1Bound * 0.5), mass: m1Total }];
+    const mps2 =
+      p2 && p2.massPoints.length > 0
+        ? p2.massPoints
+        : [{ position: com2, radius: Math.max(0.5, r2Bound * 0.5), mass: m2Total }];
+
+    let anyHit = false;
+    for (const mp1 of mps1) {
+      const r1 = mp1.radius > 0 ? mp1.radius : 0.3;
+      const l1x = mp1.position.x - com1.x;
+      const l1y = mp1.position.y - com1.y;
+      const l1z = mp1.position.z - com1.z;
+      const r1x = b1.fx * l1x + b1.lx * l1y + b1.ux * l1z;
+      const r1y = b1.fy * l1x + b1.ly * l1y + b1.uy * l1z;
+      const r1z = b1.fz * l1x + b1.lz * l1y + b1.uz * l1z;
+      const w1x = v1.position.x + r1x;
+      const w1y = v1.position.y + r1y;
+      const w1z = v1.position.z + r1z;
+      const m1 = mp1.mass && mp1.mass > 0 ? mp1.mass : m1Total / mps1.length;
+
+      for (const mp2 of mps2) {
+        const r2 = mp2.radius > 0 ? mp2.radius : 0.3;
+        const l2x = mp2.position.x - com2.x;
+        const l2y = mp2.position.y - com2.y;
+        const l2z = mp2.position.z - com2.z;
+        const r2x = b2.fx * l2x + b2.lx * l2y + b2.ux * l2z;
+        const r2y = b2.fy * l2x + b2.ly * l2y + b2.uy * l2z;
+        const r2z = b2.fz * l2x + b2.lz * l2y + b2.uz * l2z;
+        const w2x = v2.position.x + r2x;
+        const w2y = v2.position.y + r2y;
+        const w2z = v2.position.z + r2z;
+
+        const dx = w1x - w2x;
+        const dy = w1y - w2y;
+        const dz = w1z - w2z;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        const rSum = r1 + r2;
+        if (dSq >= rSum * rSum || dSq < 1e-10) continue;
+
+        const d = Math.sqrt(dSq);
+        const penHalf = (rSum - d) * 0.5;
+        const nx = dx / d; // points from p2 toward p1
+        const ny = dy / d;
+        const nz = dz / d;
+        const m2 = mp2.mass && mp2.mass > 0 ? mp2.mass : m2Total / mps2.length;
+        // F = 2 * (g / 0.2) * ((r1 + r2 - d) * 0.5) * sqrt(m1 * m2) (0x004f2a00)
+        const fMag = 2.0 * (GRAVITY_PER_TICK_SQ / 0.2) * penHalf * Math.sqrt(m1 * m2);
+        const fx = nx * fMag;
+        const fy = ny * fMag;
+        const fz = nz * fMag;
+
+        // Contact point p_contact = p1 + dir * (r1 - penHalf), where dir = (p2 - p1)/d = -n
+        const cOff1 = r1 - penHalf;
+        const pcx = w1x - nx * cOff1;
+        const pcy = w1y - ny * cOff1;
+        const pcz = w1z - nz * cOff1;
+        const c1x = pcx - v1.position.x;
+        const c1y = pcy - v1.position.y;
+        const c1z = pcz - v1.position.z;
+        const c2x = pcx - v2.position.x;
+        const c2y = pcy - v2.position.y;
+        const c2z = pcz - v2.position.z;
+
+        v1.extForce.x = Math.fround(v1.extForce.x + fx);
+        v1.extForce.y = Math.fround(v1.extForce.y + fy);
+        v1.extForce.z = Math.fround(v1.extForce.z + fz);
+        v1.extTorque.x = Math.fround(v1.extTorque.x + (c1y * fz - c1z * fy));
+        v1.extTorque.y = Math.fround(v1.extTorque.y + (c1z * fx - c1x * fz));
+        v1.extTorque.z = Math.fround(v1.extTorque.z + (c1x * fy - c1y * fx));
+
+        v2.extForce.x = Math.fround(v2.extForce.x - fx);
+        v2.extForce.y = Math.fround(v2.extForce.y - fy);
+        v2.extForce.z = Math.fround(v2.extForce.z - fz);
+        v2.extTorque.x = Math.fround(v2.extTorque.x + (c2y * -fz - c2z * -fy));
+        v2.extTorque.y = Math.fround(v2.extTorque.y + (c2z * -fx - c2x * -fz));
+        v2.extTorque.z = Math.fround(v2.extTorque.z + (c2x * -fy - c2y * -fx));
+        anyHit = true;
+      }
+    }
+
+    if (anyHit) {
+      v1.atRest = false;
+      v1.sleepTimer = 0;
+      v1.pendingSleepSync05 = false;
+      v1.forceImmediateSync05 = true;
+      v2.atRest = false;
+      v2.sleepTimer = 0;
+      v2.pendingSleepSync05 = false;
+      v2.forceImmediateSync05 = true;
     }
   }
 
@@ -5417,6 +5469,8 @@ export class WorldState {
         }
       } else {
 
+      const useMassPointSolver = !!(phys && phys.massPoints && phys.massPoints.length >= 3);
+
       // Flipping sequence (`FUN_00522e40`)
       if ((v.flags & VEHICLE_FLAG_FLIPPING) !== 0) {
         const dirSign = v.flipDir === 2 || v.flipDir === 4 ? 0.3 : -0.3;
@@ -5431,26 +5485,29 @@ export class WorldState {
           y: Math.fround(ay * rate),
           z: Math.fround(az * rate),
         };
-        // Integrate up vector via angular velocity cross up (fallback upright nudge if rate ~ 0)
-        const dux = v.angularVelocity.y * v.up.z - v.angularVelocity.z * v.up.y;
-        const duy = v.angularVelocity.z * v.up.x - v.angularVelocity.x * v.up.z;
-        const duz = v.angularVelocity.x * v.up.y - v.angularVelocity.y * v.up.x;
-        let nextUpX = Math.fround(v.up.x + dux);
-        let nextUpY = Math.fround(v.up.y + duy);
-        let nextUpZ = Math.fround(v.up.z + duz);
-        if (nextUpZ <= v.up.z + 0.01) {
-          nextUpZ = Math.min(1.0, Math.fround(v.up.z + Math.max(0.08, Math.abs(rate))));
-          const rem = Math.sqrt(Math.max(0, 1 - nextUpZ * nextUpZ));
-          const hLen = Math.hypot(nextUpX, nextUpY);
-          nextUpX = hLen > 1e-4 ? Math.fround((nextUpX / hLen) * rem) : 0;
-          nextUpY = hLen > 1e-4 ? Math.fround((nextUpY / hLen) * rem) : 0;
+        // In the fallback kinematic solver (no Rodrigues mass-point rotation), integrate `up` directly.
+        // When `useMassPointSolver` is active, `0x004f3120` Rodrigues-rotates `(forward, up)` by `angularVelocity`.
+        if (!useMassPointSolver) {
+          const dux = v.angularVelocity.y * v.up.z - v.angularVelocity.z * v.up.y;
+          const duy = v.angularVelocity.z * v.up.x - v.angularVelocity.x * v.up.z;
+          const duz = v.angularVelocity.x * v.up.y - v.angularVelocity.y * v.up.x;
+          let nextUpX = Math.fround(v.up.x + dux);
+          let nextUpY = Math.fround(v.up.y + duy);
+          let nextUpZ = Math.fround(v.up.z + duz);
+          if (nextUpZ <= v.up.z + 0.01) {
+            nextUpZ = Math.min(1.0, Math.fround(v.up.z + Math.max(0.08, Math.abs(rate))));
+            const rem = Math.sqrt(Math.max(0, 1 - nextUpZ * nextUpZ));
+            const hLen = Math.hypot(nextUpX, nextUpY);
+            nextUpX = hLen > 1e-4 ? Math.fround((nextUpX / hLen) * rem) : 0;
+            nextUpY = hLen > 1e-4 ? Math.fround((nextUpY / hLen) * rem) : 0;
+          }
+          const upLen = Math.hypot(nextUpX, nextUpY, nextUpZ) || 1;
+          v.up = {
+            x: Math.fround(nextUpX / upLen),
+            y: Math.fround(nextUpY / upLen),
+            z: Math.fround(nextUpZ / upLen),
+          };
         }
-        const upLen = Math.hypot(nextUpX, nextUpY, nextUpZ) || 1;
-        v.up = {
-          x: Math.fround(nextUpX / upLen),
-          y: Math.fround(nextUpY / upLen),
-          z: Math.fround(nextUpZ / upLen),
-        };
         if (def.type === VEHICLE_TYPE_TANK) {
           const dot = v.velocity.x * v.forward.x + v.velocity.y * v.forward.y + v.velocity.z * v.forward.z;
           v.velocity = {
@@ -5469,8 +5526,6 @@ export class WorldState {
           v.angularVelocity = { x: 0, y: 0, z: 0 };
         }
       }
-
-      const useMassPointSolver = !!(phys && phys.massPoints && phys.massPoints.length >= 3);
 
       if (useMassPointSolver && phys) {
         // =====================================================================
@@ -5684,10 +5739,10 @@ export class WorldState {
               }
               const pen = Math.min(rawPen, mpRadius + groundDepth);
               const vn = vmx * contactNx + vmy * contactNy + vmz * contactNz;
-              const fnMag = Math.max(
-                0,
-                ((pen / groundDepth) * GRAVITY_PER_TICK_SQ - vn * groundDampFrac) * physMass,
-              );
+              // Bidirectional normal spring-damper (`0x004f1600`): NOT clamped to >= 0
+              // so upward rebound (vn > 0) while in contact is actively damped.
+              const fnMag =
+                ((pen / groundDepth) * GRAVITY_PER_TICK_SQ - vn * groundDampFrac) * physMass;
               mFx += contactNx * fnMag;
               mFy += contactNy * fnMag;
               mFz += contactNz * fnMag;
@@ -5969,11 +6024,28 @@ export class WorldState {
           v.angularVelocity.x = Math.fround(v.angularVelocity.x * tPrime);
           v.angularVelocity.y = Math.fround(v.angularVelocity.y * tPrime);
           v.angularVelocity.z = Math.fround(v.angularVelocity.z * tPrime);
+          if (pass === maxPasses - 1) {
+            const clippedRot = rodriguesRotateOrientation(v.forward, v.up, v.angularVelocity);
+            nextFwd = clippedRot.forward;
+            nextUp = clippedRot.up;
+            nextPos = {
+              x: Math.fround(oldPos.x + v.velocity.x),
+              y: Math.fround(oldPos.y + v.velocity.y),
+              z: Math.fround(oldPos.z + v.velocity.z),
+            };
+          }
         }
 
         v.position = nextPos;
         v.forward = nextFwd;
         v.up = nextUp;
+        v.groundContacts = groundContactCount > 0 ? groundContactCount : hadGroundContact ? 1 : 0;
+        if (flipping && v.up.z >= VEHICLE_FLIP_UPRIGHT_Z) {
+          v.flags &= ~VEHICLE_FLAG_FLIPPING;
+          v.flipDir = 0;
+          v.flipTimer = 0;
+          v.angularVelocity = { x: 0, y: 0, z: 0 };
+        }
 
         // Evaluate the 7 at-rest sleep conditions (`haloceded.exe:0x004f3120`)
         const velSq =
@@ -6345,6 +6417,7 @@ export class WorldState {
         } else if (activeFloorSample && v.position.z <= postRestZ + 0.01) {
           hadGroundContact = true;
         }
+        v.groundContacts = hadGroundContact ? 1 : 0;
 
         const velSq =
           v.velocity.x * v.velocity.x +
@@ -6407,6 +6480,19 @@ export class WorldState {
         }
       }
 
+      // Instantaneous (0-tick) overturned auto-eject (`haloceded.exe:0x0050b0c0`):
+      // if vehicle->up.z < 0.0f AND vehicle has ground contact (groundContacts > 0),
+      // immediately eject all seated bipeds with `0x09 immediate_exit = 1`.
+      if (v.up.z < 0.0 && v.groundContacts > 0) {
+        for (const occId of [...v.occupants]) {
+          if (occId === null) continue;
+          const occ = this.players.get(occId);
+          if (occ && !occ.dead && occ.vehicleId === v.id) {
+            this.forceEjectFromVehicle(occ);
+          }
+        }
+      }
+
       // Occupant position sync
       for (const occId of v.occupants) {
         if (occId === null) continue;
@@ -6420,7 +6506,7 @@ export class WorldState {
       const vehSpeed = Math.hypot(v.velocity.x, v.velocity.y, v.velocity.z);
       const vehHorizSpeed = Math.hypot(v.velocity.x, v.velocity.y);
       const hasOccupant = v.occupants.some((o) => o !== null);
-      const isParkedUnoccupied = !hasOccupant && vehHorizSpeed < 0.005;
+      const isParkedUnoccupied = !hasOccupant && !flipping && vehHorizSpeed < 0.005;
       for (const victim of this.players.values()) {
         if (victim.dead || victim.vehicleId !== null) continue;
         if (victim.vehicleExitGraceVehicleId === v.id && victim.vehicleExitGraceTicks > 0) {
@@ -6470,19 +6556,51 @@ export class WorldState {
             ? v.velocity.x * ndx + v.velocity.y * ndy + v.velocity.z * ndz
             : vehSpeed;
 
-        // Pre-damage push impulse: (normalize(normalize(biped - veh) + (0, 0, 0.8f)) * max(||v_veh||, 0.1f) + v_veh) * 0.5f
+        // Pre-damage push impulse (`FUN_004f24b0` -> `FUN_0050bfc0`, halved for alive bipeds)
+        // + `FUN_004f0ab0` horizontal nudge-out so flipping vehicles do not stack impulses across ticks.
         const px = ndx;
         const py = ndy;
         const pz = Math.fround(ndz + 0.8);
         const pLen = Math.hypot(px, py, pz) || 1;
         const spd = Math.max(vehSpeed, 0.1);
-        victim.vx = Math.fround(victim.vx + ((px / pLen) * spd + v.velocity.x) * 0.5);
-        victim.vy = Math.fround(victim.vy + ((py / pLen) * spd + v.velocity.y) * 0.5);
-        victim.vz = Math.fround(victim.vz + ((pz / pLen) * spd + v.velocity.z) * 0.5);
+        const aliveScale = victim.dead ? 1.0 : 0.5;
+        const pushX = ((px / pLen) * spd + v.velocity.x) * 0.5 * aliveScale;
+        const pushY = ((py / pLen) * spd + v.velocity.y) * 0.5 * aliveScale;
+        const pushZ = ((pz / pLen) * spd + v.velocity.z) * 0.5 * aliveScale;
+        const pushMag = Math.hypot(pushX, pushY, pushZ);
+        if (flipping && pushMag > 1e-6) {
+          // During a flip, cap velocity along the push direction to `pushMag` instead of stacking per tick.
+          const pdx = pushX / pushMag;
+          const pdy = pushY / pushMag;
+          const pdz = pushZ / pushMag;
+          const curAlong = victim.vx * pdx + victim.vy * pdy + victim.vz * pdz;
+          if (curAlong < pushMag) {
+            const add = pushMag - curAlong;
+            victim.vx = Math.fround(victim.vx + pdx * add);
+            victim.vy = Math.fround(victim.vy + pdy * add);
+            victim.vz = Math.fround(victim.vz + pdz * add);
+          }
+        } else {
+          victim.vx = Math.fround(victim.vx + pushX);
+          victim.vy = Math.fround(victim.vy + pushY);
+          victim.vz = Math.fround(victim.vz + pushZ);
+        }
+        // `FUN_004f0ab0` nudge-out separates the biped from the hull immediately
+        victim.position.x = Math.fround(
+          victim.position.x + overlap.sepNx * (overlap.penetration + 0.01),
+        );
+        victim.position.y = Math.fround(
+          victim.position.y + overlap.sepNy * (overlap.penetration + 0.01),
+        );
         victim.airborne = true;
 
-        // 90-tick (3.0s) same-vehicle anti-splatter cooldown
-        if (victim.splatterCooldownVehicleId === v.id && victim.splatterCooldownTicks > 0) {
+        // 90-tick (3.0s) same-vehicle anti-splatter cooldown (`unit+0x32c`/`unit+0x330`)
+        if (
+          (victim.splatterCooldownVehicleId === v.id && victim.splatterCooldownTicks > 0) ||
+          (victim.lastVehicleId === v.id &&
+            victim.lastVehicleExitTick >= 0 &&
+            this.gameTick - victim.lastVehicleExitTick <= VEHICLE_SPLATTER_COOLDOWN_TICKS)
+        ) {
           continue;
         }
 
