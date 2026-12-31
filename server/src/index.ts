@@ -1738,18 +1738,20 @@ function runOneSimTick(): void {
     // immediately on the next tick when forceImmediateSync05 == true (jpt! / veh-veh wake),
     // and one final atRest = true 0x05 on sleep transition.
     const isImmediate = veh.forceImmediateSync05;
+    const isWakeTransition = !veh.atRest && veh.lastSync05AtRest === true;
     const isFinalSleep = veh.pendingSleepSync05;
     const isAwakeCadence =
       !veh.atRest &&
       (veh.lastSync05Tick < 0 ||
         simTickCount >= veh.lastSync05Tick + VEHICLE_INCREMENTAL_RATE);
-    if (!isImmediate && !isFinalSleep && !isAwakeCadence) {
+    if (!isImmediate && !isWakeTransition && !isFinalSleep && !isAwakeCadence) {
       continue;
     }
     veh.sync05Seq = (veh.sync05Seq + 1) % 255;
     veh.forceImmediateSync05 = false;
     veh.pendingSleepSync05 = false;
     veh.lastSync05Tick = simTickCount;
+    veh.lastSync05AtRest = veh.atRest;
 
     const pkt05 = encodeVehicleUpdate05({
       objectIndex: veh.objectIndex,

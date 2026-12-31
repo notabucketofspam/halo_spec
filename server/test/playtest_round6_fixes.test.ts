@@ -13,6 +13,8 @@ import {
   CONTROL_FLAG_ACTION,
   GRAVITY_PER_TICK_SQ,
   VEHICLE_FLAG_FLIPPING,
+  VEHICLE_OVERTURNED_EJECT_TICKS,
+  VEHICLE_TYPE_BANSHEE,
   VEHICLE_TYPE_JEEP,
   VEHICLE_TYPE_TANK,
   WorldState,
@@ -154,7 +156,7 @@ function makeMassPointScorpionDef(): VehicleDef {
 }
 
 describe("Playtest Round 6 polish fixes (overturned auto-eject, Warthog anti-tumble, Scorpion collision, flip push)", () => {
-  it("Fix #5: instantly auto-ejects seated biped on 0-tick delay when up.z < 0 and groundContacts > 0 (0x09 immediateExit=true)", () => {
+  it("Fix #5: requires 4 consecutive ticks of up.z < 0 && groundContacts > 0 before overturned auto-eject (0x09 immediateExit=true)", () => {
     const world = new WorldState(null, {
       spawnPoints: [{ x: 10, y: 10, z: 0, facing: 0, teamIndex: 0 }],
     });
@@ -182,18 +184,33 @@ describe("Playtest Round 6 polish fixes (overturned auto-eject, Warthog anti-tum
     veh.groundContacts = 0;
     world.stepPlayer(0);
     assert.equal(p.vehicleId, veh.id, "airborne overturned vehicle must not auto-eject");
+    assert.equal(veh.overturnedGroundTicks, 0, "airborne tick must keep overturnedGroundTicks at 0");
     world.drainEvents();
 
-    // 2. Overturned WITH ground contact -> instantaneous 0-tick auto-eject with immediateExit=true
+    // 2. Overturned WITH ground contact -> grace hysteresis for ticks 1..3, auto-eject on tick 4
+    for (let t = 1; t < VEHICLE_OVERTURNED_EJECT_TICKS; t++) {
+      veh.position = { x: 10, y: 10, z: 0.1 };
+      veh.up = { x: 0, y: 0, z: -1 };
+      veh.atRest = false;
+      world.stepPlayer(0);
+      assert.equal(
+        p.vehicleId,
+        veh.id,
+        `must not auto-eject before ${VEHICLE_OVERTURNED_EJECT_TICKS} consecutive ticks (tick ${t})`,
+      );
+      assert.equal(veh.overturnedGroundTicks, t);
+    }
+
+    // Tick 4 triggers immediateExit=true
     veh.position = { x: 10, y: 10, z: 0.1 };
     veh.up = { x: 0, y: 0, z: -1 };
     veh.atRest = false;
     world.stepPlayer(0);
     const events = world.drainEvents();
     const exitEv = events.find((e) => e.type === "vehicle_exited");
-    assert.ok(exitEv && exitEv.type === "vehicle_exited", "expected immediate vehicle_exited event");
+    assert.ok(exitEv && exitEv.type === "vehicle_exited", "expected immediate vehicle_exited event on tick 4");
     assert.equal(exitEv.immediateExit, true, "overturned auto-eject must set immediateExit=true");
-    assert.equal(p.vehicleId, null, "player must be detached immediately (0-tick delay)");
+    assert.equal(p.vehicleId, null, "player must be detached immediately on tick 4");
     assert.equal(p.lastVehicleId, veh.id, "lastVehicleId must record exited vehicle for 90-tick grace");
     assert.equal(p.lastVehicleExitTick, world.gameTick, "lastVehicleExitTick must record exit tick");
 
@@ -205,6 +222,150 @@ describe("Playtest Round 6 polish fixes (overturned auto-eject, Warthog anti-tum
     const decoded = decodeUnitVehicleEnterExit09(pkt09);
     assert.ok(decoded, "expected decoded 0x09 packet");
     assert.equal(decoded.isExiting, true);
+  });
+
+  it("Banshee 1-2 tick terrain graze with up.z < 0 does not eject pilot and resets counter when recovering", () => {
+    const world = new WorldState(null, {
+      spawnPoints: [{ x: 10, y: 10, z: 0, facing: 0, teamIndex: 0 }],
+    });
+    const bansheeDef: VehicleDef = {
+      ...makeMassPointWarthogDef(),
+      datum: 0xe3840230,
+      tagIndex: 532,
+      name: "vehicles\\banshee\\banshee_mp",
+      type: VEHICLE_TYPE_BANSHEE,
+      turnRate: 0.13,
+      seats: [{ flags: 0x14, label: "B-driver", exitOffset: { x: 0, y: 1.2, z: 0.1 } }],
+    };
+    const banshee = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 10, y: 10, z: 0.1 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: bansheeDef.datum,
+      def: bansheeDef,
+    });
+    const pilot = world.spawnPlayer(0, "Pilot", 0);
+    banshee.occupants[0] = 0;
+    pilot.vehicleId = banshee.id;
+    pilot.seatIndex = 0;
+    pilot.controlFlags = 0;
+    pilot.prevControlFlags = 0;
+
+    // 2-tick inverted terrain graze
+    for (let t = 1; t <= 2; t++) {
+      banshee.position = { x: 10, y: 10, z: 0.1 };
+      banshee.up = { x: 0, y: 0, z: -0.25 };
+      banshee.atRest = false;
+      world.stepPlayer(0);
+      assert.equal(pilot.vehicleId, banshee.id, `Banshee pilot must not be ejected on ${t}-tick terrain graze`);
+      assert.equal(banshee.overturnedGroundTicks, t);
+    }
+
+    // Recover upright (up.z >= 0) -> counter must reset to 0
+    banshee.position = { x: 10, y: 10, z: 0.1 };
+    banshee.up = { x: 0, y: 0, z: 0.8 };
+    banshee.atRest = false;
+    world.stepPlayer(0);
+    assert.equal(pilot.vehicleId, banshee.id);
+    assert.equal(banshee.overturnedGroundTicks, 0, "counter must reset when up.z >= 0");
+
+    // 2 more inverted graze ticks then lift off ground (groundContacts === 0) -> resets again
+    for (let t = 1; t <= 2; t++) {
+      banshee.position = { x: 10, y: 10, z: 0.1 };
+      banshee.up = { x: 0, y: 0, z: -0.25 };
+      banshee.atRest = false;
+      world.stepPlayer(0);
+      assert.equal(pilot.vehicleId, banshee.id);
+      assert.equal(banshee.overturnedGroundTicks, t);
+    }
+    banshee.position = { x: 10, y: 10, z: 5.0 };
+    banshee.up = { x: 0, y: 0, z: -0.25 };
+    banshee.atRest = false;
+    world.stepPlayer(0);
+    assert.equal(pilot.vehicleId, banshee.id);
+    assert.equal(banshee.overturnedGroundTicks, 0, "counter must reset when groundContacts === 0");
+    world.drainEvents();
+
+    // Now sustain 4 consecutive ticks of up.z < 0 && groundContacts > 0 -> ejects with immediateExit=true
+    for (let t = 1; t <= VEHICLE_OVERTURNED_EJECT_TICKS; t++) {
+      banshee.position = { x: 10, y: 10, z: 0.1 };
+      banshee.up = { x: 0, y: 0, z: -0.5 };
+      banshee.atRest = false;
+      world.stepPlayer(0);
+      if (t < VEHICLE_OVERTURNED_EJECT_TICKS) {
+        assert.equal(pilot.vehicleId, banshee.id);
+      }
+    }
+    const events = world.drainEvents();
+    const exitEv = events.find((e) => e.type === "vehicle_exited");
+    assert.ok(exitEv && exitEv.type === "vehicle_exited", "expected Banshee auto-eject after 4 consecutive ticks");
+    assert.equal(exitEv.immediateExit, true, "Banshee overturned auto-eject must set immediateExit=true");
+    assert.equal(pilot.vehicleId, null);
+  });
+
+  it("Driven Warthog bumping a sleeping Warthog wakes it, keeps it awake through end-of-tick, and flags forceImmediateSync05", () => {
+    const world = new WorldState(null, {
+      spawnPoints: [{ x: 0, y: 0, z: 0, facing: 0, teamIndex: 0 }],
+    });
+    // Use an intentionally tight collBoundingRadius (< outer mass-point extent ~1.57) to verify
+    // the vehicle-vs-vehicle broadphase uses Math.max(boundingRadius, maxMassPointExtent).
+    const hogDef: VehicleDef = {
+      ...makeMassPointWarthogDef(),
+      collBoundingRadius: 0.4,
+    };
+
+    // Sleeping Warthog at x = 10.0 on the ground
+    const sleeper = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 10.0, y: 0, z: 0.55 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: hogDef.datum,
+      def: hogDef,
+    });
+    sleeper.atRest = true;
+    sleeper.sleepTimer = 0;
+    sleeper.forceImmediateSync05 = false;
+    sleeper.pendingSleepSync05 = false;
+    sleeper.lastSync05Tick = 10;
+    sleeper.lastSync05AtRest = true;
+
+    // Driven Warthog barely grazing sleeper's rear mass points (tiny penetration that would
+    // otherwise re-sleep on the same tick if !hasExtForce were not checked):
+    // sleeper rear MPs at x = 9.0, y = ±0.7 (r = 0.35); driven front MPs at x + 1.0, y = ±0.7 (r = 0.35).
+    // At x = 7.31, front MPs are at x = 8.31 => dist = 0.69 < rSum = 0.70 (tiny 0.01 wu graze).
+    const driven = world.spawnVehicle({
+      index: 1,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 7.31, y: 0, z: 0.55 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: hogDef.datum,
+      def: hogDef,
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    driven.occupants[0] = 0;
+    driver.vehicleId = driven.id;
+    driver.seatIndex = 0;
+    driver.digitalThrottle = { forward: true, back: false, left: false, right: false };
+    driven.atRest = false;
+
+    // Step driver input (stepPlayer -> resolveVehicleCollisionsFor -> stepVehicle(driven)),
+    // then advance the rest of the sim tick (stepVehicles -> stepVehicle(sleeper)).
+    world.stepPlayer(0);
+    world.stepVehicles();
+
+    assert.equal(sleeper.atRest, false, "bumped sleeping Warthog must remain awake through end-of-tick");
+    assert.equal(sleeper.sleepTimer, 0, "bumped sleeping Warthog sleepTimer must remain 0");
+    assert.equal(sleeper.pendingSleepSync05, false, "bumped sleeping Warthog must not re-enter sleep on wake tick");
+    assert.equal(
+      sleeper.forceImmediateSync05,
+      true,
+      "bumped sleeping Warthog must set forceImmediateSync05=true for immediate 0x05 (atRest=0) broadcast",
+    );
   });
 
   it("Fix #3 & #1: applies bidirectional ground damping (F_n < 0 on upward rebound) and k0/k1 steep-slope drive cutoff", () => {

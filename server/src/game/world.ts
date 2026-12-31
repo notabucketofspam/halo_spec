@@ -140,6 +140,7 @@ export const VEHICLE_CONTACT_TIMER_TICKS = 60;
 export const MAX_VEHICLE_STEP_UP = Math.fround(0.35); // max vertical floor jump (wu/tick) a vehicle can climb
 export const VEHICLE_EXIT_ANIM_TICKS = 18; // ~0.6s matching Halo CE 0x1b seat-exit animation length (`haloceded.exe:0x005173b0`)
 export const VEHICLE_EXIT_GRACE_TICKS = 15; // 0.5s grace so exiting a moving vehicle skips push-impulse re-hit
+export const VEHICLE_OVERTURNED_EJECT_TICKS = 4; // ~133 ms grace hysteresis before overturned auto-eject (0x09 immediate_exit=1)
 export const DAMAGE_IMPULSE_LIFT_Z = Math.fround(0.45); // 0x3ee66666 (FUN_004dc790)
 export const DAMAGE_IMPULSE_MIN_ACCEL = Math.fround(0.0001);
 export const VEHICLE_COLLISION_DAMAGE = Math.fround(1000.0);
@@ -420,9 +421,11 @@ export interface VehicleWorldState {
   atRest: boolean; // obj+0x10 & 0x20 (at-rest sleep bit)
   sleepTimer: number; // obj+0x4ce (15-tick 0.835x settle decay)
   groundContacts: number; // count of mass points in ground contact (obj+0x10 & 0x02 when > 0)
+  overturnedGroundTicks: number; // consecutive ticks with up.z < 0 && groundContacts > 0
   forceImmediateSync05: boolean; // *(uint8*)(obj + 0x524) == 1 (bypass 4-tick 0x05 throttle)
   pendingSleepSync05: boolean; // emit one final atRest=true 0x05 on sleep transition
   lastSync05Tick: number; // obj+0x0c (-1 until first 0x05 sent)
+  lastSync05AtRest?: boolean; // last atRest flag broadcast via 0x05 (detects 1 -> 0 wake flips)
   sync05Seq: number; // obj+0x527 (0..254)
   extForce: Vec3; // obj+0x508..0x510 vehicle-vs-vehicle collision force accumulator
   extTorque: Vec3; // obj+0x514..0x51c vehicle-vs-vehicle collision torque accumulator
@@ -1586,9 +1589,11 @@ export class WorldState {
       atRest: spawnedGrounded,
       sleepTimer: 0,
       groundContacts: spawnedGrounded ? 3 : 0,
+      overturnedGroundTicks: 0,
       forceImmediateSync05: false,
       pendingSleepSync05: false,
       lastSync05Tick: -1,
+      lastSync05AtRest: spawnedGrounded,
       sync05Seq: 0,
       extForce: { x: 0, y: 0, z: 0 },
       extTorque: { x: 0, y: 0, z: 0 },
@@ -1941,8 +1946,9 @@ export class WorldState {
           this.stepVehicle(veh);
           veh.driverInputDriven = true;
         }
-        // Instantaneous (0-tick) overturned auto-eject (`haloceded.exe:0x0050b0c0`):
-        // if `stepVehicle` already ejected `p`, or if `veh.up.z < 0` with ground contact,
+        // Overturned auto-eject with 4-tick grace hysteresis (`haloceded.exe:0x0050b0c0`):
+        // if `stepVehicle` already ejected `p`, or if `veh.up.z < 0 && groundContacts > 0`
+        // persisted for `VEHICLE_OVERTURNED_EJECT_TICKS` consecutive ticks,
         // detach immediately and emit `0x09 immediate_exit = 1`.
         if (p.vehicleId === null) {
           p.prevControlFlags = p.controlFlags;
@@ -1950,7 +1956,11 @@ export class WorldState {
           p.remoteSeq = (p.remoteSeq + 1) & 0x07;
           return p;
         }
-        if (veh.up.z < 0.0 && veh.groundContacts > 0) {
+        if (
+          veh.up.z < 0.0 &&
+          veh.groundContacts > 0 &&
+          veh.overturnedGroundTicks >= VEHICLE_OVERTURNED_EJECT_TICKS
+        ) {
           this.forceEjectFromVehicle(p);
           p.prevControlFlags = p.controlFlags;
           p.inputTickCounter += 1;
@@ -5425,10 +5435,32 @@ export class WorldState {
     }
   }
 
+  private computeVehicleCollisionBroadphaseRadius(def: VehicleDef): number {
+    const boundingRadius = computeVehicleBoundingRadius(def);
+    const phys = def.physics;
+    let maxMassPointExtent = 0;
+    if (phys && phys.massPoints.length > 0) {
+      const com = phys.centerOfMass ?? { x: 0, y: 0, z: 0 };
+      for (const mp of phys.massPoints) {
+        const r = mp.radius > 0 ? mp.radius : 0.3;
+        const extent =
+          Math.hypot(
+            mp.position.x - com.x,
+            mp.position.y - com.y,
+            mp.position.z - com.z,
+          ) + r;
+        if (extent > maxMassPointExtent) {
+          maxMassPointExtent = extent;
+        }
+      }
+    }
+    return Math.max(boundingRadius, maxMassPointExtent);
+  }
+
   private resolveVehiclePairCollision(v1: VehicleWorldState, v2: VehicleWorldState): void {
     if (v1.atRest && v2.atRest) return;
-    const r1Bound = computeVehicleBoundingRadius(v1.def) + 0.5;
-    const r2Bound = computeVehicleBoundingRadius(v2.def) + 0.5;
+    const r1Bound = this.computeVehicleCollisionBroadphaseRadius(v1.def) + 0.5;
+    const r2Bound = this.computeVehicleCollisionBroadphaseRadius(v2.def) + 0.5;
     const dxB = v1.position.x - v2.position.x;
     const dyB = v1.position.y - v2.position.y;
     const dzB = v1.position.z - v2.position.z;
@@ -6416,6 +6448,7 @@ export class WorldState {
         if (
           !flipping &&
           !hasDriverControlWake &&
+          !hasExtForce &&
           !hoverPowerChanging &&
           allMpSlow &&
           groundContactCount >= 3 &&
@@ -6784,6 +6817,7 @@ export class WorldState {
         if (
           !flipping &&
           !hasDriverControlWake &&
+          !hasExtForce &&
           !hoverPowerChanging &&
           hadGroundContact &&
           velSq < VEHICLE_SLEEP_VEL_SQ &&
@@ -6834,17 +6868,23 @@ export class WorldState {
         }
       }
 
-      // Instantaneous (0-tick) overturned auto-eject (`haloceded.exe:0x0050b0c0`):
-      // if vehicle->up.z < 0.0f AND vehicle has ground contact (groundContacts > 0),
-      // immediately eject all seated bipeds with `0x09 immediate_exit = 1`.
+      // Overturned auto-eject with 4-tick grace hysteresis (`haloceded.exe:0x0050b0c0`):
+      // require `VEHICLE_OVERTURNED_EJECT_TICKS` consecutive ticks of `up.z < 0 && groundContacts > 0`
+      // (resetting on any tick where `up.z >= 0` or `groundContacts === 0`) before ejecting all
+      // seated bipeds with `0x09 immediate_exit = 1`.
       if (v.up.z < 0.0 && v.groundContacts > 0) {
-        for (const occId of [...v.occupants]) {
-          if (occId === null) continue;
-          const occ = this.players.get(occId);
-          if (occ && !occ.dead && occ.vehicleId === v.id) {
-            this.forceEjectFromVehicle(occ);
+        v.overturnedGroundTicks += 1;
+        if (v.overturnedGroundTicks >= VEHICLE_OVERTURNED_EJECT_TICKS) {
+          for (const occId of [...v.occupants]) {
+            if (occId === null) continue;
+            const occ = this.players.get(occId);
+            if (occ && !occ.dead && occ.vehicleId === v.id) {
+              this.forceEjectFromVehicle(occ);
+            }
           }
         }
+      } else {
+        v.overturnedGroundTicks = 0;
       }
 
       // Occupant position sync
@@ -7232,6 +7272,7 @@ export class WorldState {
         v.up = { ...v.spawnUp };
         v.velocity = { x: 0, y: 0, z: 0 };
         v.angularVelocity = { x: 0, y: 0, z: 0 };
+        v.overturnedGroundTicks = 0;
         v.lastOccupiedTick = this.gameTick;
         this.pendingEvents.push({
           type: "vehicle_reset",
