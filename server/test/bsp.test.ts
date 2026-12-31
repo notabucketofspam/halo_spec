@@ -634,4 +634,154 @@ describe("Coll BSP transforms, two_sided culling & world-space Minkowski swept p
       );
     }
   });
+
+  it("testSweptSphereTri extrudes along the 3D surface normal rather than a dominant coordinate axis", () => {
+    // 45-degree sloped triangle in X-Z plane: normal = (1/sqrt(2), 0, 1/sqrt(2)), plane x + z = 0.
+    // Vertices span x in [0, 1], y in [-1, 1], z = -x.
+    const invSqrt2 = Math.SQRT1_2;
+    const a = { x: 0, y: -1, z: 0 };
+    const b = { x: 1, y: -1, z: -1 };
+    const c = { x: 0, y: 1, z: 0 };
+    const normal = { nx: invSqrt2, ny: 0, nz: invSqrt2 };
+    const r = 0.2;
+
+    // 1. True interior contact near the bottom edge (x = 0.95, y = -0.95, z = -0.95):
+    //    sphere center P = Q + r*n has P.x = 0.95 + 0.1414 = 1.0914 > 1.0 (outside 2D XY shadow),
+    //    yet the true normal-projected contact point Q is strictly inside the triangle.
+    const insideHit = testSweptSphereTri(
+      { x: 0.95 + r * invSqrt2, y: -0.95, z: -0.95 + r * invSqrt2 + 0.05 },
+      { x: 0, y: 0, z: -0.1 },
+      a,
+      b,
+      c,
+      normal,
+      r,
+    );
+    assert.ok(insideHit !== null, "sphere whose normal-projected contact lies inside tilted tri must hit");
+
+    // 2. Outside-edge miss above the top edge (x = -0.08, y = 0, z = +0.08):
+    //    sphere center P = Q + r*n has P.x = -0.08 + 0.1414 = +0.0614 (inside 2D XY shadow),
+    //    yet the true normal-projected contact point Q is strictly outside the triangle (x < 0).
+    const outsideMiss = testSweptSphereTri(
+      { x: -0.08 + r * invSqrt2, y: 0, z: 0.08 + r * invSqrt2 + 0.05 },
+      { x: 0, y: 0, z: -0.1 },
+      a,
+      b,
+      c,
+      normal,
+      r,
+    );
+    assert.equal(outsideMiss, null, "sphere whose normal-projected contact lies outside tilted tri must not false-hit");
+  });
+
+  it("maintains rock-steady Z (airborne=false, |Δz| < 1e-4) standing 30 ticks on Blood Gulch boulders and parked Warthog", () => {
+    const mapPath = path.resolve(process.cwd(), "..", "maps", "bloodgulch.map");
+    if (!fs.existsSync(mapPath)) {
+      return;
+    }
+    const sampler = tryLoadMapFloorSampler("bloodgulch");
+    assert.ok(sampler);
+    const world = new WorldState(sampler);
+    for (let i = 0; i < 30; i++) {
+      world.stepVehicles();
+    }
+
+    const warthog = [...world.vehicles.values()].find((v) =>
+      v.def.name.toLowerCase().includes("warthog"),
+    );
+    assert.ok(warthog, "expected parked Warthog on Blood Gulch");
+
+    const spots: Array<{ label: string; x: number; y: number; dropZ: number }> = [
+      { label: "boulder_crouch[7]", x: 85.69, y: -150.11, dropZ: 0.65 },
+      { label: "boulder_doublewide[6]", x: 64.24, y: -169.39, dropZ: 4.55 },
+      {
+        label: "parked Warthog",
+        x: warthog.position.x,
+        y: warthog.position.y,
+        dropZ: warthog.position.z + 1.5,
+      },
+    ];
+
+    for (const spot of spots) {
+      const p = world.spawnPlayer(0, "Stander", 0);
+      p.position = {
+        x: Math.fround(spot.x),
+        y: Math.fround(spot.y),
+        z: Math.fround(spot.dropZ),
+      };
+      p.prevPosition = { ...p.position };
+      p.vx = 0;
+      p.vy = 0;
+      p.vz = 0;
+      p.airborne = true;
+      p.floorZ = -Infinity;
+      p.digitalThrottle = { forward: false, back: false, left: false, right: false };
+
+      // Let biped drop and settle onto the top surface
+      for (let t = 0; t < 45; t++) {
+        world.stepPlayer(0);
+      }
+      assert.equal(p.airborne, false, `${spot.label}: expected biped to settle grounded`);
+
+      const restZ = p.position.z;
+      for (let t = 0; t < 30; t++) {
+        world.stepPlayer(0);
+        assert.equal(p.airborne, false, `${spot.label} tick ${t}: unexpected airborne flicker`);
+        const dz = Math.abs(p.position.z - restZ);
+        assert.ok(
+          dz < 1e-4,
+          `${spot.label} tick ${t}: vertical oscillation |Δz|=${dz.toFixed(6)} (restZ=${restZ.toFixed(5)}, z=${p.position.z.toFixed(5)})`,
+        );
+      }
+      world.removePlayer(0);
+    }
+  });
+
+  it("slides monotonically without snagging when walking into and strafing along tilted Blood Gulch boulder", () => {
+    const mapPath = path.resolve(process.cwd(), "..", "maps", "bloodgulch.map");
+    if (!fs.existsSync(mapPath)) {
+      return;
+    }
+    const sampler = tryLoadMapFloorSampler("bloodgulch");
+    assert.ok(sampler);
+    const world = new WorldState(sampler);
+    const p = world.spawnPlayer(0, "StrafeWalker", 0);
+
+    // Approach tilted `scen:boulder[0]` at (37.93, -88.69, 0.09) with forward + left strafe.
+    const startX = 36.4;
+    const startY = -88.69;
+    const fl = sampler.sampleFloor(startX, startY, 2.0);
+    assert.ok(fl);
+    p.position = { x: Math.fround(startX), y: Math.fround(startY), z: Math.fround(fl.z) };
+    p.prevPosition = { ...p.position };
+    p.floorZ = fl.z;
+    p.groundNx = fl.nx;
+    p.groundNy = fl.ny;
+    p.groundNz = fl.nz;
+    p.airborne = false;
+    p.yaw = 0; // facing +X directly at boulder[0] while strafing +Y (left)
+    p.digitalThrottle = { forward: true, back: false, left: true, right: false };
+
+    let minDist = Infinity;
+    let totalProgress = 0;
+    for (let tick = 0; tick < 50; tick++) {
+      const prevX = p.position.x;
+      const prevY = p.position.y;
+      world.stepPlayer(0);
+      const dy = p.position.y - prevY;
+      const step = Math.hypot(p.position.x - prevX, dy);
+      totalProgress += step;
+      // Lateral strafe progress (+Y) must remain monotonic with zero backward snag
+      assert.ok(
+        dy >= -1e-4,
+        `tick ${tick}: backward lateral snag dy=${dy.toFixed(5)} along tilted boulder[0]`,
+      );
+      const d = Math.hypot(p.position.x - 37.93, p.position.y - -88.69);
+      if (d < minDist) minDist = d;
+    }
+
+    assert.ok(minDist > 0.5, `clipped into boulder[0] center: minDist=${minDist.toFixed(3)}`);
+    assert.ok(totalProgress > 2.0, `snagged along boulder[0]: totalProgress=${totalProgress.toFixed(3)}`);
+    assert.ok(p.position.y > startY + 1.5, `failed to strafe smoothly past boulder[0]: endY=${p.position.y.toFixed(3)}`);
+  });
 });
