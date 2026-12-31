@@ -42,11 +42,19 @@ function assertClose(actual: number, expected: number, eps = 1e-4): void {
 }
 
 function makeVehicleDef(overrides: Partial<VehicleDef>): VehicleDef {
+  const defaultFlags =
+    overrides.type === VEHICLE_TYPE_GHOST
+      ? 0x29c5
+      : overrides.type === VEHICLE_TYPE_BANSHEE
+        ? 0x1984
+        : overrides.type === VEHICLE_TYPE_TANK
+          ? 0x08d1
+          : 0x0cd1;
   return {
     datum: 1,
     tagIndex: 1,
     name: "test_vehicle",
-    flags: 0,
+    flags: defaultFlags,
     type: VEHICLE_TYPE_JEEP,
     maxForwardSpeed: 0.275,
     maxReverseSpeed: 0.12,
@@ -1856,5 +1864,159 @@ describe("Mass-point rigid-body vehicle solver (haloceded.exe 30 Hz parity)", ()
       true,
       "completion of 15-tick sleepTimer decay must re-arm pendingSleepSync05 for final settled 0x05",
     );
+  });
+
+  it("entering and exiting a parked Warthog on a gentle Blood Gulch slope with thr=0 keeps atRest=true with zero creep (|Δpos| === 0)", () => {
+    const candidates = [
+      path.resolve(process.cwd(), "maps", "bloodgulch.map"),
+      path.resolve(process.cwd(), "..", "maps", "bloodgulch.map"),
+    ];
+    const mapPath = candidates.find((c) => fs.existsSync(c));
+    assert.ok(mapPath, "maps/bloodgulch.map must exist");
+    const buf = fs.readFileSync(mapPath);
+    const sampler = SbspFloorSampler.fromMapFile(mapPath);
+    const data = parseMapVehicles(buf);
+    const warthogDef = data.palette.find((v) => v.name.includes("mp_warthog"))!;
+    assert.equal(warthogDef.flags, 0x0cd1);
+    assert.equal(warthogDef.flags & 0x2f, 0x01);
+
+    // Find a real Blood Gulch Warthog spawn on a gentle slope (0.85 < nz < 0.999)
+    const hogSpawns = data.spawns.filter(
+      (s) => s.def.name.includes("mp_warthog") && (s.notPlacedFlags & 1) === 0,
+    );
+    let chosenSpawn = hogSpawns[0]!;
+    let chosenNormalZ = 1.0;
+    for (const sp of hogSpawns) {
+      const sample = sampler.sampleFloor(sp.position.x, sp.position.y, sp.position.z + 1.0, 2.0);
+      if (sample && sample.nz < 0.999 && sample.nz > 0.85) {
+        chosenSpawn = sp;
+        chosenNormalZ = sample.nz;
+        break;
+      }
+    }
+    assert.ok(
+      chosenNormalZ < 0.999,
+      `Expected a Blood Gulch Warthog spawn on a gentle slope, got nz=${chosenNormalZ}`,
+    );
+
+    const world = new WorldState(sampler);
+    const hog = world.spawnVehicle(chosenSpawn);
+    // Let it settle cleanly to atRest=true, sleepTimer=0, simulating already-synced parked state
+    hog.atRest = false;
+    for (let t = 0; t < 400 && !(hog.atRest && hog.sleepTimer === 0); t++) {
+      world.stepVehicles();
+    }
+    assert.equal(hog.atRest, true, "Warthog must settle to atRest=true on gentle slope");
+    assert.equal(hog.sleepTimer, 0, "Warthog must finish 15-tick settle decay");
+    hog.pendingSleepSync05 = false;
+    hog.forceImmediateSync05 = false;
+    hog.lastSync05AtRest = true;
+
+    const parkedPos = { ...hog.position };
+    const driver = world.spawnPlayer(0, "IdleDriver", 0);
+    driver.position = { x: hog.position.x, y: hog.position.y, z: hog.position.z };
+
+    // Enter driver seat with thr = 0 and look off-axis (steering alone must not wake 0x0cd1)
+    world.applyInput(0, { updateId: 1, yaw: 0.8, pitch: 0, controlFlags: CONTROL_FLAG_ACTION });
+    world.stepPlayer(0);
+    world.stepVehicles();
+    assert.equal(driver.vehicleId, hog.id);
+    assert.equal(hog.atRest, true, "entering parked Warthog with thr=0 must not wake it");
+
+    // Sit idle for 35 ticks while hoverPower ramps 0 -> 1.0 and steer ramps off-axis
+    for (let t = 0; t < 35; t++) {
+      world.applyInput(0, { updateId: (2 + t) & 0x3f, yaw: 0.8, pitch: 0, controlFlags: 0 });
+      world.stepPlayer(0);
+      world.stepVehicles();
+      assert.equal(hog.atRest, true, `Warthog must stay atRest=true while idle (tick ${t})`);
+    }
+    assertClose(hog.hoverPower, 1.0, 1e-5);
+
+    // Initiate voluntary animated exit (18-tick 0x1b animation) with thr = 0
+    world.applyInput(0, { updateId: 40, yaw: 0.8, pitch: 0, controlFlags: CONTROL_FLAG_ACTION });
+    world.stepPlayer(0);
+    world.stepVehicles();
+    assert.ok(driver.vehicleExitAnimTicks > 0, "voluntary exit starts 0x1b animation");
+
+    for (let t = 0; t < 40 && driver.vehicleId !== null; t++) {
+      world.applyInput(0, { updateId: (41 + t) & 0x3f, yaw: 0.8, pitch: 0, controlFlags: 0 });
+      world.stepPlayer(0);
+      world.stepVehicles();
+      assert.equal(hog.atRest, true, `Warthog must stay atRest=true during 0x1b exit (tick ${t})`);
+    }
+    assert.equal(driver.vehicleId, null, "driver must detach after 0x1b exit animation");
+    assert.equal(hog.atRest, true, "Warthog must remain atRest=true after exit");
+
+    const deltaPos = Math.hypot(
+      hog.position.x - parkedPos.x,
+      hog.position.y - parkedPos.y,
+      hog.position.z - parkedPos.z,
+    );
+    assert.equal(deltaPos, 0, `expected zero position creep (|Δpos| === 0), got ${deltaPos}`);
+    assert.equal(
+      hog.forceImmediateSync05,
+      false,
+      "already-synced atRest Warthog with zero movement must not emit a redundant 0x05 on exit",
+    );
+
+    // Re-enter and apply forward throttle -> must wake via flags & 0x01
+    driver.position = { x: hog.position.x, y: hog.position.y, z: hog.position.z };
+    world.applyInput(0, { updateId: 10, controlFlags: 0 });
+    world.stepPlayer(0);
+    world.applyInput(0, { updateId: 11, controlFlags: CONTROL_FLAG_ACTION });
+    world.stepPlayer(0);
+    assert.equal(driver.vehicleId, hog.id);
+    world.applyInput(0, {
+      updateId: 12,
+      controlFlags: 0,
+      digitalThrottle: { forward: true, back: false, left: false, right: false },
+    });
+    world.stepPlayer(0);
+    world.stepVehicles();
+    assert.equal(hog.atRest, false, "non-zero throttle must wake Warthog via vehi.flags & 0x01");
+  });
+
+  it("entering a parked Ghost or Banshee (flags & 0x04) still wakes it via hoverPower > 0", () => {
+    const buf = loadBloodgulchBuffer();
+    const data = parseMapVehicles(buf);
+    const ghostDef = data.palette.find((v) => v.name.includes("ghost_mp"))!;
+    const bansheeDef = data.palette.find((v) => v.name.includes("banshee_mp"))!;
+    assert.ok((ghostDef.flags & 0x04) !== 0, "Ghost must have vehi.flags & 0x04");
+    assert.ok((bansheeDef.flags & 0x04) !== 0, "Banshee must have vehi.flags & 0x04");
+
+    for (const [label, def] of [
+      ["Ghost", ghostDef],
+      ["Banshee", bansheeDef],
+    ] as const) {
+      const world = new WorldState(null);
+      const veh = world.spawnVehicle({
+        index: 0,
+        typeIndex: 0,
+        notPlacedFlags: 0,
+        position: { x: 0, y: 0, z: 0.4 },
+        rotation: { yaw: 0, pitch: 0, roll: 0 },
+        vehicleDatum: def.datum,
+        def,
+      });
+      veh.atRest = true;
+      veh.sleepTimer = 0;
+      veh.hoverPower = 0;
+
+      const driver = world.spawnPlayer(0, `${label}Pilot`, 0);
+      driver.position = { x: veh.position.x, y: veh.position.y, z: veh.position.z };
+
+      // Enter driver seat with thr = 0
+      world.applyInput(0, { updateId: 1, controlFlags: CONTROL_FLAG_ACTION });
+      world.stepPlayer(0);
+      world.stepVehicles();
+
+      assert.equal(driver.vehicleId, veh.id, `${label} pilot must be seated`);
+      assert.ok(veh.hoverPower > 0, `${label} hoverPower must ramp > 0 on seat entry`);
+      assert.equal(
+        veh.atRest,
+        false,
+        `${label} (flags & 0x04) must wake via hoverPower > 0 even with thr=0`,
+      );
+    }
   });
 });

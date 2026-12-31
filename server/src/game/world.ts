@@ -417,6 +417,7 @@ export interface VehicleWorldState {
   slide: number;
   steer: number;
   hoverPower: number; // vehi+0x338 (0.0 unoccupied -> 1.0 occupied)
+  gunnerPower?: number; // vehi+0x33c (powered_seats[1])
   hoverFrac: number; // obj+0x4ec Ghost antigrav hit fraction
   atRest: boolean; // obj+0x10 & 0x20 (at-rest sleep bit)
   sleepTimer: number; // obj+0x4ce (15-tick 0.835x settle decay)
@@ -5186,10 +5187,17 @@ export class WorldState {
       if (!this.getVehicleDriver(veh)) {
         veh.driverInputDriven = false;
         // Emit an immediate authoritative 0x05 on the next tick once the driver
-        // detaches so observers/exiting player sync post-exit pose immediately
-        // instead of waiting up to VEHICLE_INCREMENTAL_RATE (4) ticks or stalling
-        // if the vehicle went to sleep while parked with a driver.
-        veh.forceImmediateSync05 = true;
+        // detaches if the vehicle is awake, still settling, or has unsynced state
+        // since the last 0x05/spawn. If it remained atRest=true with zero movement,
+        // skip the redundant 0x05 (haloceded.exe:0x00524430 delta-skip at rest).
+        const alreadySyncedAtRest =
+          veh.atRest &&
+          veh.sleepTimer === 0 &&
+          !veh.pendingSleepSync05 &&
+          veh.lastSync05AtRest === true;
+        if (!alreadySyncedAtRest) {
+          veh.forceImmediateSync05 = true;
+        }
       }
       p.position = this.computeSafeVehicleExitPosition(p, veh, prevSeatIndex);
       p.vx = Math.fround(veh.velocity.x);
@@ -5338,11 +5346,10 @@ export class WorldState {
     if (!bestVeh || bestSeat < 0) return false;
 
     bestVeh.occupants[bestSeat] = p.playerIndex;
-    if (this.isVehicleDriverSeat(bestVeh, bestSeat)) {
-      bestVeh.atRest = false;
-      bestVeh.sleepTimer = 0;
-      bestVeh.pendingSleepSync05 = false;
-    }
+    // Do NOT unconditionally clear atRest on driver seat entry (haloceded.exe:0x00522e40):
+    // sleep/wake is gated solely by non-zero controls matching vehi.flags & 0x2f
+    // (Warthog/Scorpion 0x0cd1/0x08d1 stay asleep at thr=0; Ghost/Banshee 0x29c5/0x1984
+    // wake via hoverPower > 0).
     bestVeh.prevPosition = { x: bestVeh.position.x, y: bestVeh.position.y, z: bestVeh.position.z };
     bestVeh.prevVelocity = { x: bestVeh.velocity.x, y: bestVeh.velocity.y, z: bestVeh.velocity.z };
     bestVeh.prevAngularVelocity = {
@@ -5619,14 +5626,12 @@ export class WorldState {
             : 0.1;
       const powerupStep = Math.fround(1.0 / (powerupTime * 30.0));
       const powerdownStep = Math.fround(1.0 / (powerdownTime * 30.0));
-      const prevHoverPower = v.hoverPower;
       const seat0Powered = !!(driver && !driver.dead);
       if (seat0Powered) {
         v.hoverPower = Math.fround(Math.min(1.0, v.hoverPower + powerupStep));
       } else {
         v.hoverPower = Math.fround(Math.max(0.0, v.hoverPower - powerdownStep));
       }
-      const hoverPowerChanging = Math.abs(v.hoverPower - prevHoverPower) > 1e-6;
 
       // Driver input routing & control smoothing (haloceded.exe:0x00522e40 / 0x004f4da0 / 0x004f4c30)
       let desiredThrottle = 0;
@@ -5744,8 +5749,10 @@ export class WorldState {
         }
       }
 
-      // Sleep-wake gate (`haloceded.exe:0x00522e40`):
-      // Wake on flip, driver controls matching vehi+0x2f0 mask, hover power active/ramping, or ext collision force
+      // Sleep-wake gate (`haloceded.exe:0x00522e40` / `haloce.exe:0x005745f0`):
+      // Only clear atRest (wake) on active flip, external collision force, or non-zero
+      // controls matching `vehi.flags & 0x2f` (&0x01 throttle, &0x02 steer, &0x04 hoverPower,
+      // &0x08 gunnerPower, &0x20 slide).
       const hasExtForce =
         Math.abs(v.extForce.x) > 1e-6 ||
         Math.abs(v.extForce.y) > 1e-6 ||
@@ -5753,11 +5760,13 @@ export class WorldState {
         Math.abs(v.extTorque.x) > 1e-6 ||
         Math.abs(v.extTorque.y) > 1e-6 ||
         Math.abs(v.extTorque.z) > 1e-6;
+      const wakeMask = def.flags & 0x2f;
       const hasDriverControlWake =
-        Math.abs(v.throttle) > 1e-6 ||
-        Math.abs(v.slide) > 1e-6 ||
-        (hasActiveDriver && Math.abs(v.steer) > 1e-6) ||
-        (isHoverVehicle && (v.hoverPower > 1e-6 || hoverPowerChanging));
+        ((wakeMask & 0x01) !== 0 && Math.abs(v.throttle) > 1e-6) ||
+        ((wakeMask & 0x02) !== 0 && Math.abs(v.steer) > 1e-6) ||
+        ((wakeMask & 0x04) !== 0 && Math.abs(v.hoverPower) > 1e-6) ||
+        ((wakeMask & 0x08) !== 0 && Math.abs(v.gunnerPower ?? 0) > 1e-6) ||
+        ((wakeMask & 0x20) !== 0 && Math.abs(v.slide) > 1e-6);
 
       if (flipping || hasDriverControlWake || hasExtForce) {
         v.atRest = false;
@@ -6458,7 +6467,6 @@ export class WorldState {
           !flipping &&
           !hasDriverControlWake &&
           !hasExtForce &&
-          !hoverPowerChanging &&
           allMpSlow &&
           groundContactCount >= 3 &&
           dynamicOrBreakableCount === 0 &&
@@ -6827,7 +6835,6 @@ export class WorldState {
           !flipping &&
           !hasDriverControlWake &&
           !hasExtForce &&
-          !hoverPowerChanging &&
           hadGroundContact &&
           velSq < VEHICLE_SLEEP_VEL_SQ &&
           angVelSq < VEHICLE_SLEEP_ANG_VEL_SQ

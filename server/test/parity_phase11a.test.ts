@@ -30,7 +30,7 @@ function makeVehicleDef(overrides: Partial<VehicleDef> = {}): VehicleDef {
     datum: 0xe2290100,
     tagIndex: 100,
     name: "vehicles\\warthog\\mp_warthog",
-    flags: 0,
+    flags: 0x0cd1,
     type: VEHICLE_TYPE_JEEP,
     maxForwardSpeed: 0.4,
     maxReverseSpeed: 0.2,
