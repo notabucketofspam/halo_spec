@@ -785,4 +785,61 @@ describe("WorldState Vehicle Lifecycle Events, Splatter Attribution & Sync Caden
     assert.ok(afterExit23);
     assert.equal(afterExit23.localSeq, 3);
   });
+
+  it("arms forceImmediateSync05 when the driver detaches via forceEjectFromVehicle or animated exit completion", () => {
+    const world = new WorldState(null);
+    const veh = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 20.0, y: -10.0, z: 1.5 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: 0xe3d40260,
+      def: makeVehicleDef(),
+    });
+    const driver = world.spawnPlayer(0, "Driver", 0);
+    driver.position = { x: 20.0, y: -10.0, z: 1.5 };
+
+    // Enter driver seat
+    world.applyInput(0, { updateId: 1, controlFlags: CONTROL_FLAG_ACTION });
+    world.stepPlayer(0);
+    assert.equal(driver.vehicleId, veh.id);
+    assert.equal(world.shouldSuppressDeltaVehicleUpdate05(veh), true);
+
+    // Clear flag while driven, then force-eject -> must arm forceImmediateSync05
+    veh.forceImmediateSync05 = false;
+    world.forceEjectFromVehicle(driver);
+    assert.equal(driver.vehicleId, null);
+    assert.equal(world.shouldSuppressDeltaVehicleUpdate05(veh), false);
+    assert.equal(
+      veh.forceImmediateSync05,
+      true,
+      "driver detach must arm forceImmediateSync05 for immediate post-exit 0x05 sync",
+    );
+
+    // Re-enter and exit voluntarily via animated exit (0x1b)
+    driver.position = { x: 20.0, y: -10.0, z: 1.5 };
+    world.applyInput(0, { updateId: 2, controlFlags: 0 });
+    world.stepPlayer(0);
+    world.applyInput(0, { updateId: 3, controlFlags: CONTROL_FLAG_ACTION });
+    world.stepPlayer(0);
+    assert.equal(driver.vehicleId, veh.id);
+
+    veh.forceImmediateSync05 = false;
+    world.applyInput(0, { updateId: 4, controlFlags: 0 });
+    world.stepPlayer(0);
+    world.applyInput(0, { updateId: 5, controlFlags: CONTROL_FLAG_ACTION });
+    world.stepPlayer(0);
+    assert.ok(driver.vehicleExitAnimTicks > 0, "voluntary exit starts exit animation");
+    for (let t = 0; t < 40 && driver.vehicleId !== null; t++) {
+      world.applyInput(0, { updateId: (6 + t) & 0x3f, controlFlags: 0 });
+      world.stepPlayer(0);
+    }
+    assert.equal(driver.vehicleId, null);
+    assert.equal(
+      veh.forceImmediateSync05,
+      true,
+      "animated driver exit completion must arm forceImmediateSync05",
+    );
+  });
 });

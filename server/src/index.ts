@@ -1752,21 +1752,26 @@ function runOneSimTick(): void {
       if (world.shouldSuppressDeltaVehicleUpdate05(veh)) {
         continue;
       }
-      // haloceded.exe:0x00524990 / 0x00524430:
-      // Emit unreliable delta 0x05 on initial sync (lastSync05Tick < 0, including
-      // parked atRest=true vehicles), for unoccupied awake vehicles every 4 ticks
-      // (7.5 Hz), immediately on the next tick when forceImmediateSync05 == true
-      // (jpt! / veh-veh wake), and one final atRest = true 0x05 on sleep/settle.
-      const isInitialSync = veh.lastSync05Tick < 0;
+      // haloceded.exe:0x00458980 / 0x004deee0 / 0x00524990 / 0x00524430:
+      // - Do NOT send a redundant initial 0x05 for already-parked (atRest=true)
+      //   vehicles: 0x1c already created them and initialized baseline vehi+0x528,
+      //   and ApplyVehicleNetworkUpdate05 with atRest=true snaps pos without
+      //   setting vehi+0x10 |= 0x20, fighting client-side BSP settling.
+      // - Send state-transition 0x05 (wake, forceImmediateSync05, final sleep)
+      //   RELIABLY so hf=0 (which bypasses haloce.exe:0x00575e1e seq checks)
+      //   never drops wake-up (atRest=false) or final settled (atRest=true) poses.
+      // - Send periodic 7.5 Hz awake cadence (every 4 ticks) UNRELIABLY.
       const isImmediate = veh.forceImmediateSync05;
       const isWakeTransition = !veh.atRest && veh.lastSync05AtRest === true;
       const isFinalSleep = veh.pendingSleepSync05;
       const isAwakeCadence =
         !veh.atRest &&
-        simTickCount >= veh.lastSync05Tick + VEHICLE_INCREMENTAL_RATE;
-      if (!isInitialSync && !isImmediate && !isWakeTransition && !isFinalSleep && !isAwakeCadence) {
+        (veh.lastSync05Tick < 0 ||
+          simTickCount >= veh.lastSync05Tick + VEHICLE_INCREMENTAL_RATE);
+      if (!isImmediate && !isWakeTransition && !isFinalSleep && !isAwakeCadence) {
         continue;
       }
+      const isReliableTransition = isImmediate || isWakeTransition || isFinalSleep;
       veh.sync05Seq = (veh.sync05Seq + 1) % 255;
       veh.forceImmediateSync05 = false;
       veh.pendingSleepSync05 = false;
@@ -1791,11 +1796,15 @@ function runOneSimTick(): void {
         if (logger.isEnabled("debug", "vehicle")) {
           logger.debug(
             "vehicle",
-            `[0x05 ->] ${observerPeer.id} vehObj=${veh.objectIndex} seq=${veh.sync05Seq} time=${nowMs} atRest=${veh.atRest ? 1 : 0} pos=(${veh.position.x.toFixed(3)},${veh.position.y.toFixed(3)},${veh.position.z.toFixed(3)}) vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)})`,
+            `[0x05 ->] ${observerPeer.id} ${isReliableTransition ? "rel" : "unrel"} vehObj=${veh.objectIndex} seq=${veh.sync05Seq} time=${nowMs} atRest=${veh.atRest ? 1 : 0} pos=(${veh.position.x.toFixed(3)},${veh.position.y.toFixed(3)},${veh.position.z.toFixed(3)}) vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)})`,
           );
         }
-        logUnreliableTx(0x05, observerPeer.id, pkt05, veh.objectIndex);
-        observerPeer.sendUnreliablePayload(pkt05);
+        if (isReliableTransition) {
+          observerPeer.sendReliablePayload(pkt05);
+        } else {
+          logUnreliableTx(0x05, observerPeer.id, pkt05, veh.objectIndex);
+          observerPeer.sendUnreliablePayload(pkt05);
+        }
       }
     }
   }

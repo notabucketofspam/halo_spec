@@ -5185,6 +5185,11 @@ export class WorldState {
       }
       if (!this.getVehicleDriver(veh)) {
         veh.driverInputDriven = false;
+        // Emit an immediate authoritative 0x05 on the next tick once the driver
+        // detaches so observers/exiting player sync post-exit pose immediately
+        // instead of waiting up to VEHICLE_INCREMENTAL_RATE (4) ticks or stalling
+        // if the vehicle went to sleep while parked with a driver.
+        veh.forceImmediateSync05 = true;
       }
       p.position = this.computeSafeVehicleExitPosition(p, veh, prevSeatIndex);
       p.vx = Math.fround(veh.velocity.x);
