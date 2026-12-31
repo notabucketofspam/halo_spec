@@ -230,7 +230,10 @@ export interface WeaponDef {
   magMax: number;
   magSize: number;
   roundsReloaded?: number; // mag+0x18 int16
+  reloadTimeSec?: number; // mag+0x14 float32 (reload_time in seconds)
+  magChamberTimeSec?: number; // mag+0x1c float32 (chamber_time in seconds)
   chamberTimeSec: number; // mag+0x14 (reload_time) or mag+0x1c (chamber_time) when reload_time == 0
+  fpAnimDatum?: number; // weap+0x478 (0xffffffff = no FP animations)
   triggerFlags?: number; // trg[0]+0x00 uint32
   rpsMin: number; // trg+0x04
   rpsMax: number; // trg+0x08
@@ -3612,6 +3615,8 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
     let magMax = 0;
     let magSize = 0;
     let roundsReloaded = 0;
+    let reloadTimeSec = 0;
+    let magChamberTimeSec = 0;
     let chamberTimeSec = 0;
     const magCount = buf.readUInt32LE(metaOff + 0x4f0);
     const magPtr = buf.readUInt32LE(metaOff + 0x4f4);
@@ -3621,10 +3626,10 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
         magInitial = buf.readInt16LE(magOff + 0x06);
         magMax = buf.readInt16LE(magOff + 0x08);
         magSize = buf.readInt16LE(magOff + 0x0a);
-        const reloadTimeSec = readFinite(magOff + 0x14, 0);
+        reloadTimeSec = readFinite(magOff + 0x14, 0);
         roundsReloaded = magOff + 0x1a <= buf.length ? buf.readInt16LE(magOff + 0x18) : magSize;
-        const chamberSec = magOff + 0x20 <= buf.length ? readFinite(magOff + 0x1c, 0) : 0;
-        chamberTimeSec = reloadTimeSec > 0 ? reloadTimeSec : chamberSec;
+        magChamberTimeSec = magOff + 0x20 <= buf.length ? readFinite(magOff + 0x1c, 0) : 0;
+        chamberTimeSec = reloadTimeSec > 0 ? reloadTimeSec : magChamberTimeSec;
       }
     }
 
@@ -3679,6 +3684,7 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
     }
 
     const meleeDamageDatum = readTagRefDatum(metaOff + 0x394);
+    const fpAnimDatum = readTagRefDatum(metaOff + 0x46c); // weap+0x478 datum (0xffffffff = no FP anims)
     const def: WeaponDef = {
       datum,
       tagIndex: i,
@@ -3687,7 +3693,10 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
       magMax,
       magSize,
       roundsReloaded: roundsReloaded > 0 ? roundsReloaded : magSize,
+      reloadTimeSec,
+      magChamberTimeSec,
       chamberTimeSec,
+      fpAnimDatum,
       triggerFlags,
       rpsMin,
       rpsMax,

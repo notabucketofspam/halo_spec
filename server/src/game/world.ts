@@ -111,6 +111,9 @@ export const GRENADE_THROW_SPEED = Math.fround(10.0 / 30.0); // bipd+0x2c0 (10.0
 export const GRENADE_BOUNCE_RESTITUTION = Math.fround(0.5);
 export const GRENADE_SPAWN_FORWARD_CLEARANCE = Math.fround(0.05); // spawn outside thrower's pill (bipedRadius + 0.05 = 0.30 wu)
 export const GRENADE_SELF_COLLISION_GRACE_TICKS = 6; // ~200 ms grace period ignoring thrower self-collision
+export const FRAG_GRENADE_REST_SPEED_SQ = 0.0001; // haloceded.exe:0x004ac180 |v_post|^2 < 0.0001 (|v_post| < 0.01 wu/tick)
+export const FRAG_GRENADE_REST_NORMAL_Z = 0.3; // haloceded.exe:0x004ac180 sets obj+0x10 |= 0x20 when normal.z > 0.3
+export const VEHICLE_AUTO_RELOAD_DELAY_TICKS = 11; // haloceded.exe:0x004ae320 trig_state+0x24 > 10 before weapon_start_reload
 export const PLASMA_GRENADE_ARM_SPEED = Math.fround(0.08); // low-speed ground contact fuse arm threshold (wu/tick)
 export const PLASMA_GRENADE_MAX_UNARMED_TICKS = 90; // 3.0s guaranteed fallback fuse arm/settle cap (prevents slope duds)
 export const GRENADE_FLIGHT_SYNC_INTERVAL_TICKS = 5; // 6 Hz lightweight 0x01 trajectory sync in flight
@@ -454,6 +457,9 @@ export interface WeaponRuntimeState {
   age: number; // 0..1
   reloadTimer: number; // ticks remaining
   reloadTicksTotal?: number; // total ticks for current reload (for >50% interrupt check)
+  magState?: number; // haloceded.exe:0x004ae320: 0=idle, 1=reloading, 2=pending_chamber, 3=chambering
+  autoReloadDelayTicks?: number; // ticks elapsed since empty shot (triggers auto-reload when > 10, i.e. 11 ticks)
+  chamberTimer?: number; // ticks remaining in chamber state (mag_state=3, Math.round(chamber_time * 30))
   fireCooldown: number; // ticks remaining (trigger 0)
   secondaryFireCooldown?: number; // ticks remaining (trigger 1, e.g. Banshee Fuel Rod / Scorpion MG)
   chargeTicks?: number; // ticks holding primary_trigger on multi-trigger plasma weapons (e.g. Plasma Pistol trg[1])
@@ -469,6 +475,7 @@ export interface ActiveProjectile {
   fuseTicks: number; // -1 if fuse not started
   bounced: boolean;
   bounceCount?: number;
+  atRest?: boolean; // haloceded.exe:0x004ac180 obj+0x10 & 0x20 (frag grenade resting on normal.z > 0.3)
   baselineId?: number;
   updateSeq?: number;
   stuckToPlayerIndex: number | null;
@@ -2996,11 +3003,26 @@ export class WorldState {
     w: WeaponRuntimeState,
     playerIndex: number,
   ): void {
-    if (w.def.isBattery || w.def.magSize <= 0 || w.reloadTimer > 0 || w.roundsReserve <= 0) {
+    if (
+      w.def.isBattery ||
+      w.def.magSize <= 0 ||
+      w.reloadTimer > 0 ||
+      (w.magState ?? 0) !== 0 ||
+      w.roundsReserve <= 0
+    ) {
       return;
     }
-    const reloadSec = w.def.chamberTimeSec > 0 ? w.def.chamberTimeSec : 4.0;
-    const totalTicks = Math.max(1, Math.round(reloadSec * 30));
+    // haloceded.exe:0x004b03a0: weapon_get_fp_anim_ticks(7, 0, -1) == 0 when fp_anim == -1 or reload_time == 0
+    const reloadSec =
+      w.def.reloadTimeSec !== undefined
+        ? w.def.reloadTimeSec
+        : (w.def.magChamberTimeSec ?? 0) > 0
+          ? 0
+          : w.def.chamberTimeSec;
+    const noFpAnims = w.def.fpAnimDatum === 0xffffffff;
+    const totalTicks = noFpAnims || reloadSec <= 0 ? 0 : Math.max(1, Math.round(reloadSec * 30));
+    w.magState = 1;
+    w.autoReloadDelayTicks = 0;
     w.reloadTicksTotal = totalTicks;
     w.reloadTimer = totalTicks;
     this.pendingEvents.push({
@@ -3022,9 +3044,18 @@ export class WorldState {
       }
       if (vw.heat > 0) vw.heat = Math.max(0, vw.heat - 0.02);
 
-      if (vw.reloadTimer > 0) {
-        vw.reloadTimer -= 1;
-        if (vw.reloadTimer === 0 && !vw.def.isBattery && vw.def.magSize > 0) {
+      if (vw.def.isBattery || vw.def.magSize <= 0) {
+        continue;
+      }
+
+      const magState = vw.magState ?? (vw.reloadTimer > 0 ? 1 : 0);
+      if (magState === 1) {
+        // Reloading (haloceded.exe:0x004b06f0 weapon_finish_reload when timer reaches 0)
+        if (vw.reloadTimer > 0) {
+          vw.reloadTimer -= 1;
+        }
+        if (vw.reloadTimer <= 0) {
+          vw.reloadTimer = 0;
           vw.reloadTicksTotal = 0;
           const maxReload =
             vw.def.roundsReloaded && vw.def.roundsReloaded > 0
@@ -3034,6 +3065,8 @@ export class WorldState {
           const take = Math.min(needed, maxReload, vw.roundsReserve);
           vw.roundsLoaded += take;
           vw.roundsReserve -= take;
+          const chamberSec = vw.def.magChamberTimeSec ?? 0;
+          vw.magState = chamberSec > 0 ? 2 : 0;
           this.pendingEvents.push({
             type: "weapon_reloaded",
             playerIndex,
@@ -3045,13 +3078,25 @@ export class WorldState {
             age: vw.age,
           });
         }
-      } else if (
-        !vw.def.isBattery &&
-        vw.def.magSize > 0 &&
-        vw.roundsLoaded <= 0 &&
-        vw.roundsReserve > 0
-      ) {
-        this.startVehicleWeaponReload(veh, vw, playerIndex);
+      } else if (magState === 2) {
+        // Following tick after reload complete: enter chamber state (haloceded.exe:0x004b08f0)
+        const chamberSec = vw.def.magChamberTimeSec ?? 0;
+        const chamberTicks = Math.max(1, Math.round(chamberSec * 30));
+        vw.magState = 3;
+        vw.chamberTimer = chamberTicks;
+      } else if (magState === 3) {
+        // Chambering: blocks firing until chamberTimer reaches 0
+        vw.chamberTimer = Math.max(0, (vw.chamberTimer ?? 0) - 1);
+        if (vw.chamberTimer <= 0) {
+          vw.chamberTimer = 0;
+          vw.magState = 0;
+        }
+      } else if (vw.roundsLoaded <= 0 && vw.roundsReserve > 0) {
+        // Idle & empty: wait 11 ticks (trig_state+0x24 > 10) before starting reload (haloceded.exe:0x004ae320)
+        vw.autoReloadDelayTicks = (vw.autoReloadDelayTicks ?? 0) + 1;
+        if (vw.autoReloadDelayTicks >= VEHICLE_AUTO_RELOAD_DELAY_TICKS) {
+          this.startVehicleWeaponReload(veh, vw, playerIndex);
+        }
       }
     }
   }
@@ -3122,10 +3167,12 @@ export class WorldState {
     const usesMagazine = !def.isBattery && def.magSize > 0 && magIdx >= 0;
     const roundsPerShot = Math.max(1, trg?.roundsPerShot ?? 1);
     if (usesMagazine) {
-      if (w.reloadTimer > 0 || w.roundsLoaded < roundsPerShot) {
-        if (w.reloadTimer <= 0 && w.roundsLoaded < roundsPerShot && w.roundsReserve > 0) {
-          this.startVehicleWeaponReload(veh, w, p.playerIndex);
-        }
+      if (
+        w.reloadTimer > 0 ||
+        (w.magState ?? 0) !== 0 ||
+        (w.chamberTimer ?? 0) > 0 ||
+        w.roundsLoaded < roundsPerShot
+      ) {
         return false;
       }
     }
@@ -3142,9 +3189,7 @@ export class WorldState {
 
     if (usesMagazine) {
       w.roundsLoaded = Math.max(0, w.roundsLoaded - roundsPerShot);
-      if (w.roundsLoaded <= 0 && w.roundsReserve > 0) {
-        this.startVehicleWeaponReload(veh, w, p.playerIndex);
-      }
+      w.autoReloadDelayTicks = 0;
     }
 
     const count = Math.max(1, trg ? trg.projectilesPerShot : def.projectilesPerShot);
@@ -3916,6 +3961,12 @@ export class WorldState {
         proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
       }
 
+      // Frag grenade resting on a surface (obj+0x10 & 0x20): skip integration while fuse counts down
+      if (proj.atRest) {
+        proj.ageTicks += 1;
+        continue;
+      }
+
       const prevPos: Vec3 = { x: proj.position.x, y: proj.position.y, z: proj.position.z };
 
       // Plasma Pistol / homing projectile steering (FUN_004aa9f0)
@@ -4065,8 +4116,12 @@ export class WorldState {
             y: Math.fround(-proj.velocity.y * GRENADE_BOUNCE_RESTITUTION),
             z: Math.fround(proj.velocity.z * GRENADE_BOUNCE_RESTITUTION),
           };
-          if (!proj.bounced) {
-            proj.bounced = true;
+          proj.bounced = true;
+          const vPostSq =
+            proj.velocity.x * proj.velocity.x +
+            proj.velocity.y * proj.velocity.y +
+            proj.velocity.z * proj.velocity.z;
+          if (vPostSq < FRAG_GRENADE_REST_SPEED_SQ && proj.fuseTicks < 0) {
             const fuseSec = proj.def.fuseTimerMin > 0 ? proj.def.fuseTimerMin : 0.5;
             proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
           }
@@ -4118,11 +4173,23 @@ export class WorldState {
             z: Math.fround((proj.velocity.z - 2 * dot * worldHit.nz) * GRENADE_BOUNCE_RESTITUTION),
           };
           proj.bounceCount = (proj.bounceCount ?? 0) + 1;
-          if (!proj.bounced) {
-            proj.bounced = true;
-            if (isFrag) {
-              const fuseSec = proj.def.fuseTimerMin > 0 ? proj.def.fuseTimerMin : 0.5;
-              proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
+          proj.bounced = true;
+          if (isFrag) {
+            // haloceded.exe:0x004aa9f0 / 0x004ac180: only arm 15-tick fuse once post-bounce
+            // |v_post|^2 < 0.0001 (|v_post| < 0.01 wu/tick); also mark atRest when normal.z > 0.3.
+            const vPostSq =
+              proj.velocity.x * proj.velocity.x +
+              proj.velocity.y * proj.velocity.y +
+              proj.velocity.z * proj.velocity.z;
+            if (vPostSq < FRAG_GRENADE_REST_SPEED_SQ) {
+              if (worldHit.nz > FRAG_GRENADE_REST_NORMAL_Z) {
+                proj.atRest = true;
+                proj.velocity = { x: 0, y: 0, z: 0 };
+              }
+              if (proj.fuseTicks < 0) {
+                const fuseSec = proj.def.fuseTimerMin > 0 ? proj.def.fuseTimerMin : 0.5;
+                proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
+              }
             }
           }
           if (isPlasma && proj.fuseTicks < 0) {
@@ -4182,8 +4249,12 @@ export class WorldState {
             y: Math.fround(-proj.velocity.y * GRENADE_BOUNCE_RESTITUTION),
             z: Math.fround(proj.velocity.z * GRENADE_BOUNCE_RESTITUTION),
           };
-          if (!proj.bounced) {
-            proj.bounced = true;
+          proj.bounced = true;
+          const vPostSq =
+            proj.velocity.x * proj.velocity.x +
+            proj.velocity.y * proj.velocity.y +
+            proj.velocity.z * proj.velocity.z;
+          if (vPostSq < FRAG_GRENADE_REST_SPEED_SQ && proj.fuseTicks < 0) {
             const fuseSec = proj.def.fuseTimerMin > 0 ? proj.def.fuseTimerMin : 0.5;
             proj.fuseTicks = Math.max(1, Math.round(fuseSec * 30));
           }
@@ -5663,6 +5734,9 @@ export class WorldState {
         const hasPendingWeaponTimer = v.weapons.some(
           (vw) =>
             vw.reloadTimer > 0 ||
+            (vw.magState ?? 0) > 0 ||
+            (vw.chamberTimer ?? 0) > 0 ||
+            (!vw.def.isBattery && vw.def.magSize > 0 && vw.roundsLoaded <= 0 && vw.roundsReserve > 0) ||
             vw.fireCooldown > 0 ||
             (vw.secondaryFireCooldown ?? 0) > 0 ||
             vw.heat > 0,

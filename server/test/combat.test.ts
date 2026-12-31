@@ -236,7 +236,7 @@ describe("Melee & back-smack", () => {
 });
 
 describe("Frag & Plasma grenades", () => {
-  it("Frag grenade bounces, starts fuse on bounce, and deals splash damage", () => {
+  it("Frag grenade waits for rest (|v_post|^2 < 0.0001) before starting 15-tick fuse and deals splash damage", () => {
     const wall = makeWallTri(
       1.0, -5, -1,
       1.0, 5, -1,
@@ -244,8 +244,26 @@ describe("Frag & Plasma grenades", () => {
       -1, 0, 0,
       "bounce-wall",
     );
+    const floorA = {
+      minX: -20, maxX: 20, minY: -20, maxY: 20,
+      nx: 0, ny: 0, nz: 1,
+      ax: -20, ay: -20, az: 0,
+      bx: 20, by: -20, bz: 0,
+      cx: 20, cy: 20, cz: 0,
+      source: "floor",
+      surfaceFlags: 0,
+    };
+    const floorB = {
+      minX: -20, maxX: 20, minY: -20, maxY: 20,
+      nx: 0, ny: 0, nz: 1,
+      ax: -20, ay: -20, az: 0,
+      bx: 20, by: 20, bz: 0,
+      cx: -20, cy: 20, cz: 0,
+      source: "floor",
+      surfaceFlags: 0,
+    };
     assert.ok(wall);
-    const sampler = new SbspFloorSampler([], [wall]);
+    const sampler = new SbspFloorSampler([floorA, floorB], [wall]);
     const world = new WorldState(sampler, { combatConfig: DEFAULT_COMBAT_CONFIG });
     const thrower = world.spawnPlayer(0, "Thrower", 0);
     const victim = world.spawnPlayer(1, "Victim", 1);
@@ -262,29 +280,39 @@ describe("Frag & Plasma grenades", () => {
     thrower.controlFlags = 0;
     assert.equal(thrower.grenadeCounts.frag, 1);
     assert.equal(world.activeProjectiles.length, 1);
+    assert.equal(world.activeProjectiles[0].fuseTicks, -1, "fuse must not start on throw");
 
-    // Step until bounce occurs
-    let bounced = false;
-    for (let t = 0; t < 15; t++) {
+    // Step until first high-speed bounce off wall: fuse must NOT start while |v_post| >= 0.01 wu/tick
+    let sawHighSpeedBounce = false;
+    let restTick = -1;
+    let detonateTick = -1;
+    for (let t = 1; t <= 120; t++) {
       world.tick();
       const g = world.activeProjectiles[0];
-      if (g && g.bounced) {
-        bounced = true;
-        assert.ok(g.fuseTicks > 0, "fuse should start on first bounce");
-        // Move victim near the grenade's bounce resting area to verify splash damage
-        victim.position = { x: g.position.x, y: g.position.y, z: 0 };
+      if (!g) {
+        detonateTick = t;
         break;
       }
+      if (g.bounced && !sawHighSpeedBounce) {
+        const speedSq = g.velocity.x ** 2 + g.velocity.y ** 2 + g.velocity.z ** 2;
+        assert.ok(speedSq >= 0.0001, `first bounce should be high-speed, got speedSq=${speedSq}`);
+        assert.equal(g.fuseTicks, -1, "frag fuse must NOT start on high-speed bounce (|v_post|^2 >= 0.0001)");
+        assert.ok(!g.atRest, "frag must not be marked atRest on high-speed bounce");
+        sawHighSpeedBounce = true;
+      }
+      if (g.atRest && restTick < 0) {
+        restTick = t;
+        assert.equal(g.fuseTicks, 15, "frag must start 15-tick (0.5s) fuse upon coming to rest");
+        victim.position = { x: g.position.x, y: g.position.y, z: g.position.z };
+      }
     }
-    assert.ok(bounced, "frag grenade should bounce off wall");
-
-    // Step until detonation
-    for (let t = 0; t < 60; t++) {
-      world.tick();
-      const g = world.activeProjectiles[0];
-      if (!g) break;
-      victim.position = { x: g.position.x, y: g.position.y, z: g.position.z };
-    }
+    assert.ok(sawHighSpeedBounce, "frag grenade should bounce at high speed first");
+    assert.ok(restTick > 0, "frag grenade should come to rest on floor");
+    assert.equal(
+      detonateTick - restTick,
+      15,
+      `frag grenade must detonate exactly 15 ticks after coming to rest (rest=${restTick}, det=${detonateTick})`,
+    );
     assert.equal(world.activeProjectiles.length, 0);
     assert.ok(victim.shieldVitality < 1.0 || victim.dead, "frag grenade should deal splash damage");
   });

@@ -1298,7 +1298,7 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     assert.ok(ghost.position.x > 3.0, `Ghost must climb hill continuously (got x=${ghost.position.x})`);
   });
 
-  it("Fix #4: Blood Gulch Banshee alt-fire (Fuel Rod Cannon) reloads via 0x2b -> timer -> 0x2d and fires a second Fuel Rod", () => {
+  it("Fix #4: Blood Gulch Banshee alt-fire (Fuel Rod Cannon) waits 11 ticks -> 0x2b -> next tick 0x2d -> 120-tick chamber -> fires at tick 133", () => {
     const mapPath = path.resolve(import.meta.dirname, "../../maps/bloodgulch.map");
     if (!fs.existsSync(mapPath)) return;
     const sampler = SbspFloorSampler.fromMapFile(mapPath);
@@ -1325,11 +1325,16 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     assert.equal(banshee.weapons.length, 1);
     const gun = banshee.weapons[0];
     assert.equal(gun.def.magSize, 1);
-    assert.ok(gun.def.chamberTimeSec >= 3.9, `expected 4.0s Fuel Rod chamberTimeSec, got ${gun.def.chamberTimeSec}`);
+    assert.equal(gun.def.reloadTimeSec, 0, "expected reload_time == 0.0 on mp_banshee gun");
+    assert.ok(
+      (gun.def.magChamberTimeSec ?? 0) >= 3.9,
+      `expected 4.0s Fuel Rod magChamberTimeSec (mag+0x1c), got ${gun.def.magChamberTimeSec}`,
+    );
+    assert.equal(gun.def.fpAnimDatum, 0xffffffff, "expected fpAnimDatum == 0xffffffff (no FP anims)");
     assert.equal(gun.def.triggers?.[0]?.magazineIndex, -1);
     assert.equal(gun.def.triggers?.[1]?.magazineIndex, 0);
 
-    // 1. Fire first Fuel Rod via secondary trigger
+    // Tick 0: Fire first Fuel Rod via secondary trigger (roundsLoaded: 1 -> 0, no 0x2b yet)
     world.drainEvents();
     world.applyInput(pilot.playerIndex, {
       updateId: 1,
@@ -1338,57 +1343,115 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
       controlFlags: CONTROL_FLAG_SECONDARY_TRIGGER,
     });
     world.stepPlayer(pilot.playerIndex);
-    const eventsAfterShot1 = world.drainEvents();
-    const reloadStartEv = eventsAfterShot1.find(
-      (e) => e.type === "weapon_reload_started" && e.weaponObjectId === gun.objectIndex,
-    );
-    assert.ok(reloadStartEv, "expected 0x2b weapon_reload_started after first Fuel Rod shot");
+    const eventsTick0 = world.drainEvents();
     assert.equal(gun.roundsLoaded, 0);
-    assert.equal(gun.reloadTimer, Math.round(gun.def.chamberTimeSec * 30));
+    assert.equal(
+      eventsTick0.some((e) => e.type === "weapon_reload_started"),
+      false,
+      "0x2b must wait 11 ticks (trig_state+0x24 > 10) after firing",
+    );
 
-    // Verify firing again mid-reload is blocked while primary bolts (trg[0], mag=-1) still fire
-    world.applyInput(pilot.playerIndex, {
-      updateId: 2,
-      yaw: 0,
-      pitch: 0,
-      controlFlags: CONTROL_FLAG_PRIMARY_TRIGGER | CONTROL_FLAG_SECONDARY_TRIGGER,
-    });
-    world.stepPlayer(pilot.playerIndex);
-    assert.equal(gun.roundsLoaded, 0, "Fuel Rod must not fire while reloading");
-
-    // 2. Advance through the 4.0s (120-tick) reload cycle with triggers released
-    let sawReloaded = false;
-    for (let t = 3; t <= 130; t++) {
+    // Ticks 1..10: waiting for 11-tick server auto-reload delay; trg[1] blocked, trg[0] still fires
+    for (let t = 1; t <= 10; t++) {
       world.applyInput(pilot.playerIndex, {
-        updateId: t & 0x3f,
+        updateId: (t + 1) & 0x3f,
         yaw: 0,
         pitch: 0,
-        controlFlags: 0,
+        controlFlags: t === 1 ? (CONTROL_FLAG_PRIMARY_TRIGGER | CONTROL_FLAG_SECONDARY_TRIGGER) : 0,
       });
       world.stepPlayer(pilot.playerIndex);
       const evs = world.drainEvents();
-      if (evs.some((e) => e.type === "weapon_reloaded" && e.weaponObjectId === gun.objectIndex && e.roundsLoaded === 1)) {
-        sawReloaded = true;
-        break;
-      }
+      assert.equal(
+        evs.some((e) => e.type === "weapon_reload_started" || e.type === "weapon_reloaded"),
+        false,
+        `must not emit 0x2b/0x2d at tick ${t} (< 11 ticks after shot)`,
+      );
+      assert.equal(gun.roundsLoaded, 0);
     }
-    assert.equal(sawReloaded, true, "expected 0x2d weapon_reloaded with roundsLoaded=1 after 4.0s");
-    assert.equal(gun.roundsLoaded, 1);
-    assert.equal(gun.reloadTimer, 0);
 
-    // 3. Fire a second Fuel Rod cleanly and verify reload restarts
+    // Tick 11: emits 0x2b weapon_reload_started with 0-tick reload (fp_anim == -1 / reload_time == 0)
     world.applyInput(pilot.playerIndex, {
-      updateId: 10,
+      updateId: 12,
       yaw: 0,
       pitch: 0,
       controlFlags: CONTROL_FLAG_SECONDARY_TRIGGER,
     });
     world.stepPlayer(pilot.playerIndex);
-    const eventsAfterShot2 = world.drainEvents();
-    const reloadStartEv2 = eventsAfterShot2.find(
+    const eventsTick11 = world.drainEvents();
+    const reloadStartEv = eventsTick11.find(
       (e) => e.type === "weapon_reload_started" && e.weaponObjectId === gun.objectIndex,
     );
-    assert.ok(reloadStartEv2, "expected second Fuel Rod shot to fire and restart 0x2b reload cycle");
+    assert.ok(reloadStartEv, "expected 0x2b weapon_reload_started at tick 11");
+    assert.equal(gun.magState, 1);
+    assert.equal(gun.reloadTimer, 0);
+    assert.equal(gun.roundsLoaded, 0);
+
+    // Tick 12: next tick completes reload (roundsLoaded = 1) and emits 0x2d immediately
+    world.applyInput(pilot.playerIndex, {
+      updateId: 13,
+      yaw: 0,
+      pitch: 0,
+      controlFlags: CONTROL_FLAG_SECONDARY_TRIGGER,
+    });
+    world.stepPlayer(pilot.playerIndex);
+    const eventsTick12 = world.drainEvents();
+    const reloadedEv = eventsTick12.find(
+      (e) => e.type === "weapon_reloaded" && e.weaponObjectId === gun.objectIndex && e.roundsLoaded === 1,
+    );
+    assert.ok(reloadedEv, "expected 0x2d weapon_reloaded at tick 12");
+    assert.equal(gun.roundsLoaded, 1);
+    assert.equal(gun.magState, 2);
+
+    // Tick 13: following tick enters chamber state for 120 ticks (4.0s), blocking trg[1]
+    world.applyInput(pilot.playerIndex, {
+      updateId: 14,
+      yaw: 0,
+      pitch: 0,
+      controlFlags: CONTROL_FLAG_SECONDARY_TRIGGER,
+    });
+    world.stepPlayer(pilot.playerIndex);
+    world.drainEvents();
+    assert.equal(gun.magState, 3);
+    assert.equal(gun.chamberTimer, 120);
+    assert.equal(gun.roundsLoaded, 1, "trg[1] must be blocked at start of 120-tick chamber window");
+
+    // Ticks 14..132: chamber timer counts down 119..1, blocking trg[1] firing the entire window
+    const projCountBeforeChamber = world.activeProjectiles.length;
+    for (let t = 14; t <= 132; t++) {
+      world.applyInput(pilot.playerIndex, {
+        updateId: (t + 1) & 0x3f,
+        yaw: 0,
+        pitch: 0,
+        controlFlags: CONTROL_FLAG_SECONDARY_TRIGGER,
+      });
+      world.stepPlayer(pilot.playerIndex);
+      world.drainEvents();
+      assert.equal(
+        world.activeProjectiles.length,
+        projCountBeforeChamber,
+        `Fuel Rod must stay blocked during chamber window at tick ${t}`,
+      );
+      assert.equal(gun.roundsLoaded, 1);
+    }
+    assert.equal(gun.chamberTimer, 1);
+    assert.equal(gun.magState, 3);
+
+    // Tick 133 (4.43s): chamberTimer reaches 0, magState returns to 0, and trg[1] fires Shot #2 cleanly
+    world.applyInput(pilot.playerIndex, {
+      updateId: 134 & 0x3f,
+      yaw: 0,
+      pitch: 0,
+      controlFlags: CONTROL_FLAG_SECONDARY_TRIGGER,
+    });
+    world.stepPlayer(pilot.playerIndex);
+    world.drainEvents();
+    assert.equal(
+      world.activeProjectiles.length,
+      projCountBeforeChamber + 1,
+      "expected second Fuel Rod shot to spawn a projectile cleanly at tick 133 (4.43s)",
+    );
+    assert.equal(gun.chamberTimer, 0);
+    assert.equal(gun.magState, 0);
     assert.equal(gun.roundsLoaded, 0);
   });
 });
