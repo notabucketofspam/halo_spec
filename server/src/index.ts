@@ -149,6 +149,10 @@ const serverInfo = {
 };
 
 let simTickCount = 0;
+
+function getServerTimeMs(): number {
+  return Math.floor(performance.now()) >>> 0;
+}
 const logger = createLogger({
   level: cli.logLevel,
   topics: cli.logTopics,
@@ -670,10 +674,15 @@ function flushWorldEvents(): void {
     if (ev.type === "vehicle_reset") {
       const v = world.getVehicle(ev.vehicleId);
       if (v) {
+        v.sync05Seq = (v.sync05Seq + 1) % 255;
         broadcastReliable(
           encodeVehicleUpdate05({
             objectIndex: v.objectIndex,
-            flag: v.atRest,
+            sequenceNumber: v.sync05Seq,
+            baselineId: 0,
+            updateBaseline: true,
+            time: getServerTimeMs(),
+            atRest: v.atRest,
             position: v.position,
             velocity: v.velocity,
             angularVelocity: v.angularVelocity,
@@ -1247,7 +1256,7 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       logPacket("net", "<-", peer.id, payload.length, "CH0", "parse_error=invalid_client_ping_01");
       return;
     }
-    const serverTime = Math.floor(performance.now()) >>> 0;
+    const serverTime = getServerTimeMs();
     const pong = encodeServerPong03(ping.clientTime, serverTime);
     logger.debug(
       "net",
@@ -1764,11 +1773,14 @@ function runOneSimTick(): void {
       veh.lastSync05Tick = simTickCount;
       veh.lastSync05AtRest = veh.atRest;
 
+      const nowMs = getServerTimeMs();
       const pkt05 = encodeVehicleUpdate05({
         objectIndex: veh.objectIndex,
-        headerField2: veh.sync05Seq,
-        time: simTickCount,
-        flag: veh.atRest,
+        sequenceNumber: veh.sync05Seq,
+        baselineId: 0,
+        updateBaseline: true,
+        time: nowMs,
+        atRest: veh.atRest,
         position: veh.position,
         velocity: veh.velocity,
         angularVelocity: veh.angularVelocity,
@@ -1779,7 +1791,7 @@ function runOneSimTick(): void {
         if (logger.isEnabled("debug", "vehicle")) {
           logger.debug(
             "vehicle",
-            `[0x05 ->] ${observerPeer.id} vehObj=${veh.objectIndex} atRest=${veh.atRest ? 1 : 0} pos=(${veh.position.x.toFixed(3)},${veh.position.y.toFixed(3)},${veh.position.z.toFixed(3)}) vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)})`,
+            `[0x05 ->] ${observerPeer.id} vehObj=${veh.objectIndex} seq=${veh.sync05Seq} time=${nowMs} atRest=${veh.atRest ? 1 : 0} pos=(${veh.position.x.toFixed(3)},${veh.position.y.toFixed(3)},${veh.position.z.toFixed(3)}) vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)})`,
           );
         }
         logUnreliableTx(0x05, observerPeer.id, pkt05, veh.objectIndex);

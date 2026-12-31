@@ -124,6 +124,10 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     assert.equal(dec.headerFlag, true);
     assert.equal(dec.time, 0x12345678);
     assert.equal(dec.flag, true);
+    assert.equal(dec.atRest, true);
+    assert.equal(dec.sequenceNumber, 3);
+    assert.equal(dec.baselineId, 9);
+    assert.equal(dec.updateBaseline, true);
     assertClose(dec.position.x, 100.5, 1e-3);
     assertClose(dec.position.y, -150.25, 1e-3);
     assertClose(dec.position.z, 2.5, 1e-3);
@@ -437,6 +441,49 @@ describe("Vehicle Bitstream Codecs (0x05, 0x09, 0x1e, 0x24, 0x28, 0x2a)", () => 
     assertClose(dec.velocity.x, 0.4);
     assert.ok(dec.angularVelocity);
     assertClose(dec.angularVelocity.z, 0.5);
+  });
+
+  it("0x05 packs H_VEH sequenceNumber (+0x05), baselineId (+0x04), ms time (+0x08), updateBaseline=true (+0x06), and atRest=0 wake bit", () => {
+    const pktWake = encodeVehicleUpdate05({
+      objectIndex: 35,
+      sequenceNumber: 17,
+      baselineId: 0,
+      time: 987654,
+      atRest: false,
+      position: { x: 80.25, y: -120.5, z: 3.125 },
+      velocity: { x: 0.35, y: -0.15, z: 0.08 },
+      angularVelocity: { x: 0.02, y: 0.01, z: 0.12 },
+      forward: { x: 1, y: 0, z: 0 },
+      up: { x: 0, y: 0, z: 1 },
+    });
+
+    const hdr = parseBitstreamHeader(pktWake);
+    assert.ok(hdr);
+    assert.equal(hdr.messageType, MSG_VEHICLE_UPDATE);
+    assert.equal(hdr.headerFlag, 0, "0x05 full sync must set hf=0");
+
+    // Exact haloce.exe:0x00636050 / haloceded.exe:0x005aba28 H_VEH wire order:
+    // [seq (+0x05, 8b), baseline_id (+0x04, 8b), object_index (+0x00, 9b), time_ms (+0x08, 32b), update_baseline (+0x06, 1b)]
+    assert.equal(hdr.reader.readUint8(), 17, "H_VEH[0] (+0x05) must carry sequenceNumber");
+    assert.equal(hdr.reader.readUint8(), 0, "H_VEH[1] (+0x04) must carry baselineId");
+    assert.equal(hdr.reader.readBits(9), 35, "H_VEH[2] (+0x00) must carry 9-bit objectIndex");
+    assert.equal(hdr.reader.readUint32(), 987654, "H_VEH[3] (+0x08) must carry 32-bit ms timestamp");
+    assert.equal(
+      hdr.reader.readBoolean(),
+      true,
+      "H_VEH[4] (+0x06) update_baseline must default to true on hf=0 full sync",
+    );
+    // Body[0] (+0x00): at_rest boolean (0 clears vehi+0x10 & 0x20 in haloce.exe:0x00575f86)
+    assert.equal(hdr.reader.readBoolean(), false, "Body[0] at_rest must be false (0) to wake vehicle");
+
+    const dec = decodeVehicleUpdate05(pktWake);
+    assert.ok(dec);
+    assert.equal(dec.objectIndex, 35);
+    assert.equal(dec.sequenceNumber, 17);
+    assert.equal(dec.baselineId, 0);
+    assert.equal(dec.time, 987654);
+    assert.equal(dec.updateBaseline, true);
+    assert.equal(dec.atRest, false);
   });
 
   it("0x1e thrown grenade encodes proj datum and non-zero throw velocity", () => {

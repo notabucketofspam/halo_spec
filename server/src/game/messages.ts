@@ -1710,14 +1710,28 @@ export function decodeProjectileDetonate30(buf: Uint8Array): ProjectileDetonate3
 // ---------------------------------------------------------------------------
 
 export interface VehicleUpdate05 {
-  // H_VEH header (0x005aba28): integer_small, integer_small, object_index, time, boolean (58b)
-  headerField1?: number; // 8b (struct +0x05)
-  headerField2?: number; // 8b (struct +0x04)
+  // H_VEH header (haloce.exe:0x00636050 / haloceded.exe:0x005aba28, 58b):
+  // [seq (+0x05, 8b), baseline_id (+0x04, 8b), object_index (+0x00, 9b), time (+0x08, 32b), update_baseline (+0x06, 1b)]
+  /** 8b (`H_VEH+0x05` -> `vehi+0x527`, wraps 0..254 skipping 0xff). Preferred alias for `headerField1`. */
+  sequenceNumber?: number;
+  /** @deprecated Use `sequenceNumber` (`H_VEH+0x05` -> `vehi+0x527`). */
+  headerField1?: number;
+  /** 8b (`H_VEH+0x04` -> `vehi+0x526`). Preferred alias for `headerField2`. */
+  baselineId?: number;
+  /** @deprecated Use `baselineId` (`H_VEH+0x04` -> `vehi+0x526`). */
+  headerField2?: number;
   objectIndex: number; // 9b (struct +0x00)
-  time?: number; // 32b (struct +0x08)
-  headerFlag?: boolean; // 1b (struct +0x06)
-  // Body (6 fields)
-  flag?: boolean; // 1b
+  /** 32b QPC milliseconds (`H_VEH+0x08`, same clock domain as CH0 `0x03` pong `serverTime`). */
+  time?: number;
+  /** 1b (`H_VEH+0x06`: `true` on `hf=0` full sync so `haloce.exe` updates `vehi+0x526` and baseline `vehi+0x528..0x567`). Defaults to `true`. */
+  updateBaseline?: boolean;
+  /** @deprecated Use `updateBaseline` (`H_VEH+0x06`). */
+  headerFlag?: boolean;
+  // Body (6 fields, haloce.exe:0x006360b8 / haloceded.exe:0x005aba90)
+  /** 1b (`body+0x00`: `false` clears `vehi+0x10 & 0x20` in `haloce.exe:0x00575f86` to wake a sleeping vehicle). Preferred alias for `flag`. */
+  atRest?: boolean;
+  /** @deprecated Use `atRest` (`body+0x00`). */
+  flag?: boolean;
   position: Vec3; // locality_reference_position (93b abs PC)
   velocity?: Vec3; // translational_velocity (1b zero / 94b PC)
   angularVelocity?: Vec3; // angular_velocity (1b zero / 94b PC)
@@ -1726,20 +1740,27 @@ export interface VehicleUpdate05 {
 }
 
 /**
- * `0x05` (Headered Vehicle / Physics Update): `H_VEH` (58b) + 6 body fields.
- * Header (`0x005aba28`): `[integer_small (8b), integer_small (8b), object_index (9b), time (32b), boolean (1b)]`.
- * Body (`0x005aba90`): `[boolean, locality_reference_position, translational_velocity, angular_velocity, normal8 × 2]`.
+ * `0x05` (Headered Vehicle / Physics Update, `hf = 0` full sync): `H_VEH` (58b) + 6 body fields.
+ * Header (`0x00636050` / `0x005aba28`):
+ * `[sequence_number (8b, +0x05), baseline_id (8b, +0x04), object_index (9b, +0x00), time_ms (32b, +0x08), update_baseline (1b, +0x06)]`.
+ * Body (`0x006360b8` / `0x005aba90`):
+ * `[at_rest (1b), locality_reference_position, translational_velocity, angular_velocity, normal8 × 2]`.
+ * Verified against `haloce.exe:0x00575de0` (`ApplyVehicleNetworkUpdate05`) and `haloceded.exe:0x00524430`.
  */
 export function encodeVehicleUpdate05(v: VehicleUpdate05): Buffer {
   const forward: Vec3 = v.forward ?? { x: 1, y: 0, z: 0 };
   const up: Vec3 = v.up ?? { x: 0, y: 0, z: 1 };
+  const seq = (v.sequenceNumber ?? v.headerField1 ?? 0) & 0xff;
+  const baselineId = (v.baselineId ?? v.headerField2 ?? 0) & 0xff;
+  const updateBaseline = v.updateBaseline ?? v.headerFlag ?? true;
+  const atRest = v.atRest ?? v.flag ?? false;
   return frameBitstreamPacket(MSG_VEHICLE_UPDATE, 0, (w) => {
-    w.writeUint8((v.headerField1 ?? 0) & 0xff);
-    w.writeUint8((v.headerField2 ?? 0) & 0xff);
+    w.writeUint8(seq);
+    w.writeUint8(baselineId);
     w.writeBits(v.objectIndex & 0x1ff, 9);
     w.writeUint32((v.time ?? 0) >>> 0);
-    w.writeBoolean(v.headerFlag ?? false);
-    w.writeBoolean(v.flag ?? false);
+    w.writeBoolean(updateBaseline);
+    w.writeBoolean(atRest);
     writeLocalityPosition(w, v.position, null);
     writeTranslationalVelocity(w, v.velocity ?? { x: 0, y: 0, z: 0 });
     writeAngularVelocity(w, v.angularVelocity ?? { x: 0, y: 0, z: 0 });
@@ -1754,13 +1775,23 @@ export function decodeVehicleUpdate05(buf: Uint8Array): VehicleUpdate05 | null {
     return null;
   }
   const r = hdr.reader;
+  const sequenceNumber = r.readUint8();
+  const baselineId = r.readUint8();
+  const objectIndex = r.readBits(9);
+  const time = r.readUint32();
+  const updateBaseline = r.readBoolean();
+  const atRest = r.readBoolean();
   return {
-    headerField1: r.readUint8(),
-    headerField2: r.readUint8(),
-    objectIndex: r.readBits(9),
-    time: r.readUint32(),
-    headerFlag: r.readBoolean(),
-    flag: r.readBoolean(),
+    sequenceNumber,
+    headerField1: sequenceNumber,
+    baselineId,
+    headerField2: baselineId,
+    objectIndex,
+    time,
+    updateBaseline,
+    headerFlag: updateBaseline,
+    atRest,
+    flag: atRest,
     position: readLocalityPosition(r, null),
     velocity: readTranslationalVelocity(r),
     angularVelocity: readAngularVelocity(r),
