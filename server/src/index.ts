@@ -673,6 +673,7 @@ function flushWorldEvents(): void {
         broadcastReliable(
           encodeVehicleUpdate05({
             objectIndex: v.objectIndex,
+            flag: v.atRest,
             position: v.position,
             velocity: v.velocity,
             angularVelocity: v.angularVelocity,
@@ -1729,54 +1730,61 @@ function runOneSimTick(): void {
     }
   }
 
-  for (const veh of allVehicles) {
-    if (world.shouldSuppressDeltaVehicleUpdate05(veh)) {
-      continue;
+  const syncedObserverPeers: Gt2PeerSession[] = [];
+  for (const observer of ready) {
+    const observerPeer = peers.get(observer.peerId);
+    if (observerPeer && isPeerSnapshotSynced(observer, observerPeer)) {
+      syncedObserverPeers.push(observerPeer);
     }
-    // haloceded.exe:0x00524990 / 0x00524430:
-    // Emit unreliable delta 0x05 for unoccupied awake vehicles every 4 ticks (7.5 Hz),
-    // immediately on the next tick when forceImmediateSync05 == true (jpt! / veh-veh wake),
-    // and one final atRest = true 0x05 on sleep transition.
-    const isImmediate = veh.forceImmediateSync05;
-    const isWakeTransition = !veh.atRest && veh.lastSync05AtRest === true;
-    const isFinalSleep = veh.pendingSleepSync05;
-    const isAwakeCadence =
-      !veh.atRest &&
-      (veh.lastSync05Tick < 0 ||
-        simTickCount >= veh.lastSync05Tick + VEHICLE_INCREMENTAL_RATE);
-    if (!isImmediate && !isWakeTransition && !isFinalSleep && !isAwakeCadence) {
-      continue;
-    }
-    veh.sync05Seq = (veh.sync05Seq + 1) % 255;
-    veh.forceImmediateSync05 = false;
-    veh.pendingSleepSync05 = false;
-    veh.lastSync05Tick = simTickCount;
-    veh.lastSync05AtRest = veh.atRest;
+  }
 
-    const pkt05 = encodeVehicleUpdate05({
-      objectIndex: veh.objectIndex,
-      headerField2: veh.sync05Seq,
-      time: simTickCount,
-      flag: veh.atRest,
-      position: veh.position,
-      velocity: veh.velocity,
-      angularVelocity: veh.angularVelocity,
-      forward: veh.forward,
-      up: veh.up,
-    });
-    for (const observer of ready) {
-      const observerPeer = peers.get(observer.peerId);
-      if (!observerPeer || !isPeerSnapshotSynced(observer, observerPeer)) {
+  if (syncedObserverPeers.length > 0) {
+    for (const veh of allVehicles) {
+      if (world.shouldSuppressDeltaVehicleUpdate05(veh)) {
         continue;
       }
-      if (logger.isEnabled("debug", "vehicle")) {
-        logger.debug(
-          "vehicle",
-          `[0x05 ->] ${observerPeer.id} vehObj=${veh.objectIndex} atRest=${veh.atRest ? 1 : 0} pos=(${veh.position.x.toFixed(3)},${veh.position.y.toFixed(3)},${veh.position.z.toFixed(3)}) vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)})`,
-        );
+      // haloceded.exe:0x00524990 / 0x00524430:
+      // Emit unreliable delta 0x05 on initial sync (lastSync05Tick < 0, including
+      // parked atRest=true vehicles), for unoccupied awake vehicles every 4 ticks
+      // (7.5 Hz), immediately on the next tick when forceImmediateSync05 == true
+      // (jpt! / veh-veh wake), and one final atRest = true 0x05 on sleep/settle.
+      const isInitialSync = veh.lastSync05Tick < 0;
+      const isImmediate = veh.forceImmediateSync05;
+      const isWakeTransition = !veh.atRest && veh.lastSync05AtRest === true;
+      const isFinalSleep = veh.pendingSleepSync05;
+      const isAwakeCadence =
+        !veh.atRest &&
+        simTickCount >= veh.lastSync05Tick + VEHICLE_INCREMENTAL_RATE;
+      if (!isInitialSync && !isImmediate && !isWakeTransition && !isFinalSleep && !isAwakeCadence) {
+        continue;
       }
-      logUnreliableTx(0x05, observerPeer.id, pkt05, veh.objectIndex);
-      observerPeer.sendUnreliablePayload(pkt05);
+      veh.sync05Seq = (veh.sync05Seq + 1) % 255;
+      veh.forceImmediateSync05 = false;
+      veh.pendingSleepSync05 = false;
+      veh.lastSync05Tick = simTickCount;
+      veh.lastSync05AtRest = veh.atRest;
+
+      const pkt05 = encodeVehicleUpdate05({
+        objectIndex: veh.objectIndex,
+        headerField2: veh.sync05Seq,
+        time: simTickCount,
+        flag: veh.atRest,
+        position: veh.position,
+        velocity: veh.velocity,
+        angularVelocity: veh.angularVelocity,
+        forward: veh.forward,
+        up: veh.up,
+      });
+      for (const observerPeer of syncedObserverPeers) {
+        if (logger.isEnabled("debug", "vehicle")) {
+          logger.debug(
+            "vehicle",
+            `[0x05 ->] ${observerPeer.id} vehObj=${veh.objectIndex} atRest=${veh.atRest ? 1 : 0} pos=(${veh.position.x.toFixed(3)},${veh.position.y.toFixed(3)},${veh.position.z.toFixed(3)}) vel=(${veh.velocity.x.toFixed(3)},${veh.velocity.y.toFixed(3)},${veh.velocity.z.toFixed(3)}) angVel=(${veh.angularVelocity.x.toFixed(3)},${veh.angularVelocity.y.toFixed(3)},${veh.angularVelocity.z.toFixed(3)})`,
+          );
+        }
+        logUnreliableTx(0x05, observerPeer.id, pkt05, veh.objectIndex);
+        observerPeer.sendUnreliablePayload(pkt05);
+      }
     }
   }
 }

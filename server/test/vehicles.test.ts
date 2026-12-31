@@ -1657,4 +1657,204 @@ describe("Mass-point rigid-body vehicle solver (haloceded.exe 30 Hz parity)", ()
     assert.deepEqual(upd24.forward, postFwd);
     assert.deepEqual(upd24.up, postUp);
   });
+
+  it("0x004f2a00 side-swipe between two Blood Gulch Warthogs at 1.31 wu lateral offset produces symmetric linear forces and exact roll/yaw torques around p_contact", () => {
+    const buf = loadBloodgulchBuffer();
+    const data = parseMapVehicles(buf);
+    const warthogDef = data.palette.find((v) => v.name.includes("mp_warthog"))!;
+    const phys = warthogDef.physics!;
+    const com = phys.centerOfMass!;
+    const m = phys.mass;
+    const im = phys.inertialMatrixAndInverse!;
+    const g = Math.fround(0.0035651773);
+
+    const world = new WorldState(null);
+    // Glancing side-swipe at 1.31 wu lateral offset (+Y): hog1 approaches at slight
+    // yaw (0.25 rad) so its front-left tire/fender grazes parked hog2's right side
+    // in free air (z = 10), testing non-identity R_veh, p_contact, linear symmetry,
+    // and roll/yaw torque signs.
+    const pos1 = { x: 0.0, y: 0.0, z: 10.0 };
+    const pos2 = { x: 0.0, y: 1.31, z: 10.0 };
+    const yaw1 = 0.25;
+
+    const hog1 = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: pos1,
+      rotation: { yaw: yaw1, pitch: 0, roll: 0 },
+      vehicleDatum: warthogDef.datum,
+      def: warthogDef,
+    });
+    const hog2 = world.spawnVehicle({
+      index: 1,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: pos2,
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: warthogDef.datum,
+      def: warthogDef,
+    });
+    hog1.atRest = false;
+    hog2.atRest = true; // sleeping parked Warthog grazed by awake hog1
+
+    // Reference 0x004f2a00 calculation using R_veh = [forward | cross(up, forward) | up]
+    const f1x = hog1.forward.x, f1y = hog1.forward.y, f1z = hog1.forward.z;
+    const u1x = hog1.up.x, u1y = hog1.up.y, u1z = hog1.up.z;
+    const l1x = u1y * f1z - u1z * f1y;
+    const l1y = u1z * f1x - u1x * f1z;
+    const l1z = u1x * f1y - u1y * f1x;
+
+    let expF1x = 0, expF1y = 0, expF1z = 0;
+    let expT1x = 0, expT1y = 0, expT1z = 0;
+    let expF2x = 0, expF2y = 0, expF2z = 0;
+    let expT2x = 0, expT2y = 0, expT2z = 0;
+    let hitPairs = 0;
+
+    for (const mp1 of phys.massPoints) {
+      const r1 = mp1.radius > 0 ? mp1.radius : 0.3;
+      const mx1 = mp1.position.x - com.x;
+      const my1 = mp1.position.y - com.y;
+      const mz1 = mp1.position.z - com.z;
+      const p1x = pos1.x + f1x * mx1 + l1x * my1 + u1x * mz1;
+      const p1y = pos1.y + f1y * mx1 + l1y * my1 + u1y * mz1;
+      const p1z = pos1.z + f1z * mx1 + l1z * my1 + u1z * mz1;
+      for (const mp2 of phys.massPoints) {
+        const r2 = mp2.radius > 0 ? mp2.radius : 0.3;
+        const p2x = pos2.x + (mp2.position.x - com.x);
+        const p2y = pos2.y + (mp2.position.y - com.y);
+        const p2z = pos2.z + (mp2.position.z - com.z);
+        const dx = p2x - p1x;
+        const dy = p2y - p1y;
+        const dz = p2z - p1z;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist < 0.0001 || dist >= r1 + r2) continue;
+        hitPairs += 1;
+
+        const dirX = dx / dist;
+        const dirY = dy / dist;
+        const dirZ = dz / dist;
+        const penHalf = (r1 + r2 - dist) * 0.5;
+        const pcx = p1x + dirX * (r1 - penHalf);
+        const pcy = p1y + dirY * (r1 - penHalf);
+        const pcz = p1z + dirZ * (r1 - penHalf);
+        const fMag = 2.0 * (g / 0.2) * penHalf * Math.sqrt(m * m);
+
+        // veh1 pushed along -dir, veh2 pushed along +dir
+        const cf1x = -dirX * fMag, cf1y = -dirY * fMag, cf1z = -dirZ * fMag;
+        const cf2x = +dirX * fMag, cf2y = +dirY * fMag, cf2z = +dirZ * fMag;
+
+        const r1x = pcx - pos1.x, r1y = pcy - pos1.y, r1z = pcz - pos1.z;
+        const r2x = pcx - pos2.x, r2y = pcy - pos2.y, r2z = pcz - pos2.z;
+
+        expF1x = Math.fround(expF1x + cf1x);
+        expF1y = Math.fround(expF1y + cf1y);
+        expF1z = Math.fround(expF1z + cf1z);
+        expT1x = Math.fround(expT1x + (r1y * cf1z - r1z * cf1y));
+        expT1y = Math.fround(expT1y + (r1z * cf1x - r1x * cf1z));
+        expT1z = Math.fround(expT1z + (r1x * cf1y - r1y * cf1x));
+
+        expF2x = Math.fround(expF2x + cf2x);
+        expF2y = Math.fround(expF2y + cf2y);
+        expF2z = Math.fround(expF2z + cf2z);
+        expT2x = Math.fround(expT2x + (r2y * cf2z - r2z * cf2y));
+        expT2y = Math.fround(expT2y + (r2z * cf2x - r2x * cf2z));
+        expT2z = Math.fround(expT2z + (r2x * cf2y - r2y * cf2x));
+      }
+    }
+    assert.ok(hitPairs > 0, "expected overlapping mass-point pairs at 1.31 wu lateral offset");
+
+    world.stepVehicles();
+
+    // Woken sleeping Warthog must stay awake and flag immediate 0x05
+    assert.equal(hog2.atRest, false);
+    assert.equal(hog2.forceImmediateSync05, true);
+    assert.equal(hog1.extForce.x, 0);
+    assert.equal(hog2.extForce.x, 0);
+
+    // Equal-and-opposite linear forces (hog1 pushed -Y, hog2 pushed +Y)
+    assert.ok(hog1.velocity.y < 0, `hog1 must be pushed in -Y, got vy=${hog1.velocity.y}`);
+    assert.ok(hog2.velocity.y > 0, `hog2 must be pushed in +Y, got vy=${hog2.velocity.y}`);
+    assertClose(hog1.velocity.x, -hog2.velocity.x, 1e-6);
+    assertClose(hog1.velocity.y, -hog2.velocity.y, 1e-6);
+    assertClose(hog1.velocity.z + g, -(hog2.velocity.z + g), 1e-6);
+    assertClose(hog1.velocity.x, expF1x / m, 1e-5);
+    assertClose(hog1.velocity.y, expF1y / m, 1e-5);
+    assertClose(hog2.velocity.x, expF2x / m, 1e-5);
+    assertClose(hog2.velocity.y, expF2y / m, 1e-5);
+
+    // Roll (angVel.x), pitch (angVel.y), and yaw (angVel.z) must match R * I_local^-1 * R^T * tau
+    const t1LocX = f1x * expT1x + f1y * expT1y + f1z * expT1z;
+    const t1LocY = l1x * expT1x + l1y * expT1y + l1z * expT1z;
+    const t1LocZ = u1x * expT1x + u1y * expT1y + u1z * expT1z;
+    const a1LocX = im[9] * t1LocX + im[10] * t1LocY + im[11] * t1LocZ;
+    const a1LocY = im[12] * t1LocX + im[13] * t1LocY + im[14] * t1LocZ;
+    const a1LocZ = im[15] * t1LocX + im[16] * t1LocY + im[17] * t1LocZ;
+    const expW1x = f1x * a1LocX + l1x * a1LocY + u1x * a1LocZ;
+    const expW1y = f1y * a1LocX + l1y * a1LocY + u1y * a1LocZ;
+    const expW1z = f1z * a1LocX + l1z * a1LocY + u1z * a1LocZ;
+
+    const expW2x = im[9] * expT2x + im[10] * expT2y + im[11] * expT2z;
+    const expW2y = im[12] * expT2x + im[13] * expT2y + im[14] * expT2z;
+    const expW2z = im[15] * expT2x + im[16] * expT2y + im[17] * expT2z;
+
+    assertClose(hog1.angularVelocity.x, expW1x, 1e-5);
+    assertClose(hog1.angularVelocity.y, expW1y, 1e-5);
+    assertClose(hog1.angularVelocity.z, expW1z, 1e-5);
+    assertClose(hog2.angularVelocity.x, expW2x, 1e-5);
+    assertClose(hog2.angularVelocity.y, expW2y, 1e-5);
+    assertClose(hog2.angularVelocity.z, expW2z, 1e-5);
+    // Physically correct roll (below-COM tire contact) and yaw torques must be non-zero
+    assert.ok(Math.abs(hog1.angularVelocity.x) > 1e-4, "expected non-zero roll torque on hog1");
+    assert.ok(Math.abs(hog1.angularVelocity.z) > 1e-4, "expected non-zero yaw torque on hog1");
+    assert.ok(Math.abs(hog2.angularVelocity.x) > 1e-4, "expected non-zero roll torque on hog2");
+    assert.ok(Math.abs(hog2.angularVelocity.z) > 1e-4, "expected non-zero yaw torque on hog2");
+  });
+
+  it("parked Warthog re-arms pendingSleepSync05 after 15-tick settle decay completes so final 0x05 carries exact settled pose", () => {
+    const buf = loadBloodgulchBuffer();
+    const data = parseMapVehicles(buf);
+    const warthogDef = data.palette.find((v) => v.name.includes("mp_warthog"))!;
+
+    const world = new WorldState(null);
+    const hog = world.spawnVehicle({
+      index: 0,
+      typeIndex: 0,
+      notPlacedFlags: 0,
+      position: { x: 0, y: 0, z: 0.7 },
+      rotation: { yaw: 0, pitch: 0, roll: 0 },
+      vehicleDatum: warthogDef.datum,
+      def: warthogDef,
+    });
+    hog.atRest = false;
+
+    let sawInitialSleep = false;
+    let sawFinalSettledSync = false;
+    for (let t = 0; t < 400; t++) {
+      const prevAtRest = hog.atRest;
+      const prevTimer = hog.sleepTimer;
+      world.stepVehicles();
+      if (!prevAtRest && hog.atRest) {
+        sawInitialSleep = true;
+        assert.equal(hog.pendingSleepSync05, true);
+        // Simulate index.ts consuming the initial sleep-entry 0x05
+        hog.pendingSleepSync05 = false;
+      } else if (prevAtRest && prevTimer === 1 && hog.sleepTimer === 0) {
+        sawFinalSettledSync = hog.pendingSleepSync05;
+        assert.equal(hog.velocity.x, 0);
+        assert.equal(hog.velocity.y, 0);
+        assert.equal(hog.velocity.z, 0);
+        assert.equal(hog.angularVelocity.x, 0);
+        assert.equal(hog.angularVelocity.y, 0);
+        assert.equal(hog.angularVelocity.z, 0);
+        break;
+      }
+    }
+    assert.equal(sawInitialSleep, true, "Warthog must enter atRest = true");
+    assert.equal(
+      sawFinalSettledSync,
+      true,
+      "completion of 15-tick sleepTimer decay must re-arm pendingSleepSync05 for final settled 0x05",
+    );
+  });
 });

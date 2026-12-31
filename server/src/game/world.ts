@@ -5802,6 +5802,10 @@ export class WorldState {
           if (v.sleepTimer === 0) {
             v.velocity = { x: 0, y: 0, z: 0 };
             v.angularVelocity = { x: 0, y: 0, z: 0 };
+            // Emit one final atRest=true 0x05 with the exact post-decay settled
+            // (pos, forward, up) and zeroed vel/angVel so client & server agree
+            // on parked vehicle positions before any collision occurs.
+            v.pendingSleepSync05 = true;
           }
         }
       } else {
