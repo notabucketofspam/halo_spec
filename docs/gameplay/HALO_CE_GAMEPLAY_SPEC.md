@@ -177,6 +177,7 @@ if (overflow > 0.0f && !(obj->damage_flags_hi & 0x08 /* cannot_die */)) {
   - **Plasma heat & cooling (`bloodgulch.map` `weap`):** `weap+0x34c` `heat_recovery_threshold` = `0.25` (PR & PP); `weap+0x350` `overheat_threshold` = `1.0` (PR & PP); `weap+0x354` `heat_loss_per_second` (overheated/active) = `1.0` (`1/30` per tick, PR & PP); `weap+0x35c` `heat_loss_per_second` (passive) = `0.30` (Plasma Rifle, `0x3e99999a`) / `0.65` (Plasma Pistol, `0x3f266666`); `weap+0x360` `heat_illumination` = `1.0`.
   - **Trigger spread error (`trg`, stride `0x114`):** `trg+0x04..0x08` `rounds_per_second` min..max; `trg+0x10` `acceleration_time` (`0.1` s AR, `0.25` s PR); `trg+0x7c` `minimum_error` (rad) and `trg+0x80` `error_angle` lo (rad) — see §2.1 table.
 - **Plasma Pistol `trg[1]` charge:** Holding `primary_trigger` (`0x0800`) charges the overcharge projectile (`0xe77c0608`, `70.0` dmg, `jpt!+0x1c4 = 0x000a0003`, homing `proj+0x1ec = 0.575959` rad/s — see §2.5).
+- **Banshee Alt-Fire (`vehicles\banshee\mp_banshee gun`, `0xe55803e4`, `[Verified: haloceded.exe:0x004ae320, 0x004b03a0, 0x004b06f0, 0x004b08f0, 0x004b05a0; haloce.exe:0x004c48f0, 0x004c6970]`):** `trg[1]` uses `mag[0]` (`loaded_max = 1`, `reload_time = 0.0`, `fp_anim = -1`, **`chamber_time = 4.0` s at `mag_def+0x1c`**). Cycle: `11`-tick server auto-reload delay → `0x004b03a0` (`0x2b`, `0`-tick reload) → `0x004b06f0` (`rounds_loaded = 1`, sends **`0x2d`**) → `0x004b08f0` (`mag_state = 3`, **`120`-tick / `4.0 s` chamber timer** driving the 4-dot reticle recharge and blocking firing; `133` ticks / `4.43 s` total).
 - **`0x0d` wire `control_flags`:** `0x0040` (`action` / swap), `0x0080` (`melee`), `0x0400` (`reload`), `0x0800` (`primary_trigger`), `0x1000` (`secondary_trigger` / throw grenade), `0x2000` (`grenade`), `0x4000` (`exchange_weapon`).
 
 ### 2.5 Headshots (`coll+0x234`), Melee (`FUN_00521210` / `FUN_0051dc10`) & Grenade Fuses
@@ -202,7 +203,7 @@ if (overflow > 0.0f && !(obj->damage_flags_hi & 0x08 /* cannot_die */)) {
   is_back_smack = (dot > 0.0f) || (anim_state == "asleep"); // 0x00000000, 90° rear hemisphere
   ```
 - **Grenade fuses & chain detonation:**
-  - **Frag (`0xe7aa0636`):** `+0x1bc/+0x1c0` = **`0.5` s (`15` ticks, `0x3f000000`)** after first bounce.
+  - **Frag (`0xe7aa0636`, `[Verified: haloceded.exe:0x004aa9f0, 0x004ac180]`):** `detonation_timer_starts` (`+0x180`) = `1`, `timer` (`+0x1bc/+0x1c0`) = **`0.5` s (`15` ticks, `0x3f000000`)**, `minimum_velocity` (`+0x1c4`) = `0.0`, `arming_time` (`+0x1a0`) = `0.0`. Both `detonation_timer_starts == 1` and `2` wait for **`proj+0x22c & 0x10`**, which `0x004ac180` only sets once post-bounce **`|v_post|² < 0.0001`** (`|v_post| < 0.01 wu/tick` = `0.3 wu/s`, at rest), adding ~`1.0 s` of flight/bounce deceleration before the `15`-tick fuse starts.
   - **Plasma (`0xe7b70643`):** Sticky attachment (`FUN_00521e90`) on `bipd`/`vehi`; `+0x1bc/+0x1c0` = **`2.0` s (`60` ticks, `0x40000000`)**.
   - **Chain detonation:** Explosion damage (`FUN_004db080`) applied to nearby un-detonated grenade projectiles reduces their fuse/vitality (`obj+0xe0 < 0.0f`), triggering immediate detonation via `FUN_004ad460` / `FUN_004e0200` on the same or next tick.
   - *(For throw velocity & swept ballistics, see [HALO_CE_PHYSICS_SPEC.md](../physics/HALO_CE_PHYSICS_SPEC.md) §7.)*
