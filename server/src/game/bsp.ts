@@ -1236,6 +1236,7 @@ interface FloorTri {
   source?: string;
   surfaceFlags?: number;
   isTwoSidedBackface?: boolean;
+  boundaryEdgeMask?: number;
 }
 
 export interface MassPointSphereContact {
@@ -1281,6 +1282,7 @@ export interface WallTri {
   source?: string;
   surfaceFlags?: number;
   isTwoSidedBackface?: boolean;
+  boundaryEdgeMask?: number;
 }
 
 export interface WallNormal {
@@ -1310,6 +1312,7 @@ export interface CeilingTri {
   source?: string;
   surfaceFlags?: number;
   isTwoSidedBackface?: boolean;
+  boundaryEdgeMask?: number;
 }
 
 export interface CeilingNormal {
@@ -1884,6 +1887,7 @@ export function makeCeilingTri(
   source?: string,
   surfaceFlags = 0,
   isTwoSidedBackface = false,
+  boundaryEdgeMask?: number,
 ): CeilingTri | null {
   const nLen = Math.hypot(nx, ny, nz);
   if (nLen > 1e-6) {
@@ -1916,6 +1920,7 @@ export function makeCeilingTri(
     source,
     surfaceFlags,
     isTwoSidedBackface,
+    boundaryEdgeMask,
   };
 }
 
@@ -1943,6 +1948,7 @@ export function makeWallTri(
   source?: string,
   surfaceFlags = 0,
   isTwoSidedBackface = false,
+  boundaryEdgeMask?: number,
 ): WallTri | null {
   const nLen = Math.hypot(nx, ny, nz);
   if (nLen > 1e-6) {
@@ -1978,6 +1984,7 @@ export function makeWallTri(
     source,
     surfaceFlags,
     isTwoSidedBackface,
+    boundaryEdgeMask,
   };
 }
 
@@ -4227,6 +4234,14 @@ function extractCollisionBsp(
       if (!Number.isFinite(area2) || area2 <= 1e-8) {
         continue;
       }
+      // Mark real polygon boundary edges vs. synthetic fan-triangulation diagonals on `scen` `coll`
+      // surfaces so sliding across a flat multi-vertex boulder face never catches on a fake diagonal.
+      // Edge 0 (a->b) is real iff i === 1; edge 1 (b->c) is always real; edge 2 (c->a) is real iff i === loop.length - 2.
+      const boundaryEdgeMask =
+        source?.startsWith("scen:") && loop.length > 3
+          ? (i === 1 ? 1 : 0) | 2 | (i === loop.length - 2 ? 4 : 0)
+          : undefined;
+
       const emitTri = (
         tax: number, tay: number, taz: number,
         tbx: number, tby: number, tbz: number,
@@ -4255,11 +4270,12 @@ function extractCollisionBsp(
             source,
             surfaceFlags,
             isTwoSidedBackface,
+            boundaryEdgeMask,
           });
         }
         if (tnz < DEFAULT_MAX_WALKABLE_NORMAL_Z && tnz > DEFAULT_CEILING_MAX_NORMAL_Z) {
           const wt = makeWallTri(
-            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags, isTwoSidedBackface,
+            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags, isTwoSidedBackface, boundaryEdgeMask,
           );
           if (wt) {
             wallTriangles.push(wt);
@@ -4267,7 +4283,7 @@ function extractCollisionBsp(
         }
         if (tnz < -1e-4) {
           const ct = makeCeilingTri(
-            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags, isTwoSidedBackface,
+            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags, isTwoSidedBackface, boundaryEdgeMask,
           );
           if (ct) {
             ceilingTriangles.push(ct);
@@ -5688,6 +5704,7 @@ export class SbspFloorSampler {
     let remX = sweepDisp.x;
     let remY = sweepDisp.y;
     let remZ = sweepDisp.z;
+    let remFraction = 1.0;
 
     let hitAny = false;
     let hitCeiling = false;
@@ -5699,7 +5716,7 @@ export class SbspFloorSampler {
     const testCapsuleAgainstTri = (
       pLow: Vec3,
       disp: Vec3,
-      t: Tri3Like & { isTwoSidedBackface?: boolean },
+      t: Tri3Like & { isTwoSidedBackface?: boolean; boundaryEdgeMask?: number },
     ): { hit: SweptToiHit; isInterior: boolean } | null => {
       if (t.isTwoSidedBackface) {
         return null;
@@ -5766,9 +5783,10 @@ export class SbspFloorSampler {
           consider(testSweptVerticalEdgeQuad(pLow, disp, e0, e1, segLen, radius), false);
         }
       };
-      testEdgeMinkowski(va, vb);
-      testEdgeMinkowski(vb, vc);
-      testEdgeMinkowski(vc, va);
+      const edgeMask = t.boundaryEdgeMask ?? 0x7;
+      if ((edgeMask & 1) !== 0) testEdgeMinkowski(va, vb);
+      if ((edgeMask & 2) !== 0) testEdgeMinkowski(vb, vc);
+      if ((edgeMask & 4) !== 0) testEdgeMinkowski(vc, va);
 
       // 3. Vertices (`0x004ed3a0` -> `0x004ecca0`):
       //    Lower sphere `(v, r)`, upper sphere `(v - (0,0,L), r)`, and vertical shaft cylinder.
@@ -5845,7 +5863,12 @@ export class SbspFloorSampler {
       };
 
       const testCapsuleTri = (
-        t: Tri3Like & { source?: string; surfaceFlags?: number; isTwoSidedBackface?: boolean },
+        t: Tri3Like & {
+          source?: string;
+          surfaceFlags?: number;
+          isTwoSidedBackface?: boolean;
+          boundaryEdgeMask?: number;
+        },
         isCeiling: boolean,
       ) => {
         if (
@@ -5982,6 +6005,7 @@ export class SbspFloorSampler {
                   cz: t.cz,
                   source: t.source,
                   surfaceFlags: t.surfaceFlags,
+                  boundaryEdgeMask: t.boundaryEdgeMask,
                 },
                 false,
               );
@@ -6087,22 +6111,25 @@ export class SbspFloorSampler {
       posY -= planeDist * wHit.ny;
       posZ -= planeDist * wHit.nz;
 
-      // Scale remaining displacement by (1 - t)
-      const scale = 1 - wHit.t;
-      remX *= scale;
-      remY *= scale;
-      remZ *= scale;
+      // Scale remaining tick fraction by (1 - t) (matching FUN_004f00f0 primal-velocity slide)
+      remFraction *= 1 - wHit.t;
 
-      // Update active plane set (max 3 planes, deduplicate near-parallel normals)
-      let isDup = false;
+      // Update active plane set (up to MAX_SLIDE_ITERATIONS planes, matching FUN_004f00f0).
+      // Use a tight exact-duplicate threshold (0.999999, ~0.08 deg) so curved/faceted edges
+      // whose normals differ by 0.1..2.5 deg are never dropped while still opposing `rem`
+      // (which previously caused t=0 infinite-loop freezes). If an exact duplicate still
+      // opposes `rem`, update it in place so `clipVelocityAgainstPlanes` always clears it.
+      let dupIdx = -1;
       for (let hIdx = 0; hIdx < normals.length; hIdx++) {
         const ex = normals[hIdx];
-        if (ex.nx * wHit.nx + ex.ny * wHit.ny + ex.nz * wHit.nz > 0.999) {
-          isDup = true;
+        if (ex.nx * wHit.nx + ex.ny * wHit.ny + ex.nz * wHit.nz > 0.999999) {
+          dupIdx = hIdx;
           break;
         }
       }
-      if (!isDup && normals.length < 3) {
+      if (dupIdx >= 0) {
+        normals[dupIdx] = { nx: wHit.nx, ny: wHit.ny, nz: wHit.nz };
+      } else if (normals.length < MAX_SLIDE_ITERATIONS) {
         normals.push({ nx: wHit.nx, ny: wHit.ny, nz: wHit.nz });
         hits.push({
           nx: wHit.nx,
@@ -6114,11 +6141,12 @@ export class SbspFloorSampler {
         });
       }
 
-      // Project remaining displacement against the active plane set
-      const remClip = clipVelocityAgainstPlanes({ x: remX, y: remY, z: remZ }, normals);
-      remX = remClip.vx;
-      remY = remClip.vy;
-      remZ = remClip.vz;
+      // Project the ORIGINAL `sweepDisp` against the active plane set and scale by `remFraction`
+      // so ground-stick bias (-1/128 * n_ground) is preserved for 2-plane ground+boulder creases.
+      const remClip = clipVelocityAgainstPlanes(sweepDisp, normals);
+      remX = remClip.vx * remFraction;
+      remY = remClip.vy * remFraction;
+      remZ = remClip.vz * remFraction;
     }
 
     if (!hitAny) {
@@ -6138,8 +6166,12 @@ export class SbspFloorSampler {
       };
     }
 
+    // Velocity-vs-displacement separation: project the ORIGINAL full-tick sweepDisp
+    // against the final active plane set so (1 - t) scaling does not attenuate outVel.
+    const outClip = clipVelocityAgainstPlanes(sweepDisp, normals);
+
     // Synthetic extra contact when active plane count >= 2 (FUN_004f00f0)
-    if (normals.length >= 2 && hits.length < MAX_SLIDE_ITERATIONS) {
+    if (outClip.activePlaneCount >= 2 && hits.length < MAX_SLIDE_ITERATIONS) {
       hits.push({
         nx: 0,
         ny: 0,
@@ -6150,9 +6182,6 @@ export class SbspFloorSampler {
       });
     }
 
-    // Velocity-vs-displacement separation: project the ORIGINAL full-tick sweepDisp
-    // against the final active plane set so (1 - t) scaling does not attenuate outVel.
-    const outClip = clipVelocityAgainstPlanes(sweepDisp, normals);
     return {
       x: posX,
       y: posY,

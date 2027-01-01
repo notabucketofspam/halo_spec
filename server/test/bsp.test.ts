@@ -862,4 +862,225 @@ describe("Coll BSP transforms, two_sided culling & world-space Minkowski swept p
     assert.equal(stalledTicks, 0, `snagged along tilted boulder side for ${stalledTicks} ticks`);
     assert.ok(totalYSlide > 1.5, `expected smooth monotonic +Y slide (got ${totalYSlide.toFixed(3)} wu)`);
   });
+
+  it("skips synthetic internal fan-triangulation diagonals and slides smoothly across near-parallel (<2.5 deg) convex seams", () => {
+    // 1. Flat 4-vertex quad wall at x = 1.0 tilted slightly (nz = 0.2), split into 2 fan triangles
+    //    with boundaryEdgeMask = 3 (edges ab, bc real; ca internal diagonal) and 6 (edges bc, ca real; ab internal diagonal).
+    const invLen = 1 / Math.hypot(-0.98, 0.2);
+    const nx = -0.98 * invLen;
+    const nz = 0.2 * invLen;
+    // Plane: nx * (x - 1) + nz * z = 0 => x = 1 - (nz / nx) * z
+    const xAtZ = (z: number) => 1.0 - (nz / nx) * z;
+    const v0 = { x: xAtZ(0.0), y: -2.0, z: 0.0 };
+    const v1 = { x: xAtZ(0.0), y: 2.0, z: 0.0 };
+    const v2 = { x: xAtZ(1.0), y: 2.0, z: 1.0 };
+    const v3 = { x: xAtZ(1.0), y: -2.0, z: 1.0 };
+
+    const q1 = makeWallTri(v0.x, v0.y, v0.z, v1.x, v1.y, v1.z, v2.x, v2.y, v2.z, nx, 0, nz, "scen:quad", 0, false, 0x3);
+    const q2 = makeWallTri(v0.x, v0.y, v0.z, v2.x, v2.y, v2.z, v3.x, v3.y, v3.z, nx, 0, nz, "scen:quad", 0, false, 0x6);
+    assert.ok(q1 && q2);
+    const quadSampler = new SbspFloorSampler([], [q1, q2]);
+
+    // Slide diagonally across the internal diagonal (v0 -> v2) while touching the quad face.
+    // Position lower sphere right on the face plane at y = -0.05, z = 0.2 (so pos.z = 0.0).
+    const pLowZ = 0.2;
+    const faceX = xAtZ(pLowZ) + nx * DEFAULT_BIPED_RADIUS;
+    const slideRes = quadSampler.resolvePillCollisionSwept(
+      { x: faceX + 0.005, y: -0.1, z: 0.0 },
+      { x: 0.05, y: 0.25, z: 0.0 },
+      DEFAULT_BIPED_RADIUS,
+      DEFAULT_STANDING_HEIGHT,
+    );
+    assert.equal(slideRes.hit, true);
+    assert.ok(slideRes.y > 0.1, `expected smooth slide across internal diagonal, got y=${slideRes.y.toFixed(4)}`);
+    assert.ok(
+      slideRes.hits.every((h) => h.isInterior),
+      `expected only face interior hits across internal diagonal, got ${JSON.stringify(slideRes.hits)}`,
+    );
+
+    // 2. Near-parallel convex seam (1.5 deg apart, dot ≈ 0.99966 > 0.999):
+    //    Previously caused a t=0 infinite-loop freeze because dot > 0.999 dropped the 2nd normal.
+    const a1 = 0;
+    const a2 = (1.5 * Math.PI) / 180;
+    const n1x = -Math.cos(a1);
+    const n1y = Math.sin(a1);
+    const n2x = -Math.cos(a2);
+    const n2y = Math.sin(a2);
+    // Seam line at (x = 1.0, y = 0.0)
+    const w1a = makeWallTri(1.0, -2.0, 0, 1.0, 0.0, 0, 1.0, 0.0, 2, n1x, n1y, 0, "scen:seam");
+    const w1b = makeWallTri(1.0, -2.0, 0, 1.0, 0.0, 2, 1.0, -2.0, 2, n1x, n1y, 0, "scen:seam");
+    // Second facet starts at (1.0, 0.0) and extends along tangent (-n2y, n2x) = (-sin a2, -cos a2) -> +Y direction is (sin a2, cos a2)
+    const ex2 = 1.0 + Math.sin(a2) * 2.0;
+    const ey2 = Math.cos(a2) * 2.0;
+    const w2a = makeWallTri(1.0, 0.0, 0, ex2, ey2, 0, ex2, ey2, 2, n2x, n2y, 0, "scen:seam");
+    const w2b = makeWallTri(1.0, 0.0, 0, ex2, ey2, 2, 1.0, 0.0, 2, n2x, n2y, 0, "scen:seam");
+    assert.ok(w1a && w1b && w2a && w2b);
+    const seamSampler = new SbspFloorSampler([], [w1a, w1b, w2a, w2b]);
+
+    // Start right on facet 1 at the seam (x = 0.8, y = -0.001) and push +X/+Y across the 1.5-deg convex seam
+    const seamRes = seamSampler.resolvePillCollisionSwept(
+      { x: 0.8, y: -0.001, z: 0.0 },
+      { x: 0.04, y: 0.075, z: 0.0 },
+      DEFAULT_BIPED_RADIUS,
+      DEFAULT_STANDING_HEIGHT,
+    );
+    assert.equal(seamRes.hit, true);
+    assert.ok(
+      seamRes.y > 0.06,
+      `expected smooth progress across 1.5-deg convex seam (no t=0 freeze), got dy=${(seamRes.y + 0.001).toFixed(5)}`,
+    );
+    assert.ok(seamRes.activePlaneCount < 3, `expected no 3-plane stop, got activePlaneCount=${seamRes.activePlaneCount}`);
+  });
+
+  it("blocks chest-height protruding boulder edge and vertex (z + 0.35) via the capsule shaft", () => {
+    const r = DEFAULT_BIPED_RADIUS; // 0.2
+    const h = DEFAULT_STANDING_HEIGHT; // 0.7 (lower sphere at z+0.2, upper sphere at z+0.5, shaft [0.2, 0.5])
+
+    // 1. Protruding horizontal chest-height edge at x = 1.0, z = 0.35 (triangle extends away in +X)
+    const edgeTri = makeWallTri(
+      1.0, -1.0, 0.35,
+      1.0, 1.0, 0.35,
+      1.5, 0.0, 0.40,
+      -0.1, 0.0, 0.995, // sloped top face facing slightly toward -X
+      "scen:protruding_edge",
+    );
+    // Use FloorTri or WallTri: nz=0.5 puts it in wallGrid
+    const edgeWall = makeWallTri(
+      1.0, -1.0, 0.35,
+      1.0, 1.0, 0.35,
+      1.5, 0.0, 0.65,
+      -0.5145, 0.0, 0.8575,
+      "scen:protruding_edge",
+    );
+    // Make nz = 0.5 (< 0.7071) so it sits cleanly in wallGrid
+    const edgeWall2 = makeWallTri(
+      1.0, -1.0, 0.35,
+      1.0, 1.0, 0.35,
+      1.5, 0.0, 0.35 + 0.5 * Math.sqrt(3),
+      -0.8660254, 0.0, 0.5,
+      "scen:protruding_edge",
+    );
+    assert.ok(edgeTri && edgeWall && edgeWall2);
+    const edgeSampler = new SbspFloorSampler([], [edgeWall2]);
+    const edgeRes = edgeSampler.resolvePillCollisionSwept(
+      { x: 0.6, y: 0.0, z: 0.0 },
+      { x: 0.5, y: 0.0, z: 0.0 },
+      r,
+      h,
+    );
+    assert.equal(edgeRes.hit, true, "expected capsule shaft to block chest-height protruding edge at z=0.35");
+    assert.ok(
+      edgeRes.x <= 1.0 - r + 1e-4,
+      `clipped through chest-height protruding edge: x=${edgeRes.x.toFixed(4)} > ${(1.0 - r).toFixed(4)}`,
+    );
+    assert.ok(Math.abs(edgeRes.normals[0].nx - -1) < 1e-3 && Math.abs(edgeRes.normals[0].nz) < 1e-3);
+
+    // 2. Protruding chest-height vertex at (1.0, 0.0, 0.35) (spike pointing in -X)
+    const vtxTri = makeWallTri(
+      1.0, 0.0, 0.35,
+      1.6, 0.6, 0.35,
+      1.6, -0.6, 0.35,
+      -0.8660254, 0.0, 0.5,
+      "scen:protruding_vertex",
+    );
+    assert.ok(vtxTri);
+    const vtxSampler = new SbspFloorSampler([], [vtxTri]);
+    const vtxRes = vtxSampler.resolvePillCollisionSwept(
+      { x: 0.6, y: 0.0, z: 0.0 },
+      { x: 0.5, y: 0.0, z: 0.0 },
+      r,
+      h,
+    );
+    assert.equal(vtxRes.hit, true, "expected capsule shaft to block chest-height protruding vertex at z=0.35");
+    assert.ok(
+      vtxRes.x <= 1.0 - r + 1e-4,
+      `clipped through chest-height protruding vertex: x=${vtxRes.x.toFixed(4)} > ${(1.0 - r).toFixed(4)}`,
+    );
+  });
+
+  it("slides smoothly along Blood Gulch boulders (boulder[0], boulder_doublewide[2], boulder_crouch[7]) at head-on and 30/45/60 deg angles", () => {
+    const mapPath = path.resolve(process.cwd(), "../maps/bloodgulch.map");
+    if (!fs.existsSync(mapPath)) return;
+    const sampler = SbspFloorSampler.fromMapFile(mapPath);
+
+    const boulders = [
+      { name: "boulder[0]", cx: 37.93, cy: -88.69, sx: 37.93, sy: -87.75, baseYaw: -Math.PI / 2, minSafeDist: 0.5 },
+      { name: "boulder_doublewide[2]", cx: 44.18, cy: -69.71, sx: 44.21, sy: -70.22, baseYaw: Math.PI / 2, minSafeDist: 0.3 },
+      { name: "boulder_crouch[7]", cx: 85.80, cy: -150.08, sx: 85.12, sy: -150.07, baseYaw: 0, minSafeDist: 0.45 },
+    ];
+
+    for (const b of boulders) {
+      const fl = sampler.sampleFloor(b.sx, b.sy, 3.0);
+      assert.ok(fl, `expected floor at ${b.name} start`);
+
+      for (const angDeg of [0, 30, 45, 60]) {
+        const world = new WorldState(sampler);
+        const p = world.spawnPlayer(0, `BoulderSlide_${b.name}_${angDeg}`, 0);
+        p.position = { x: Math.fround(b.sx), y: Math.fround(b.sy), z: Math.fround(fl.z) };
+        p.prevPosition = { ...p.position };
+        p.floorZ = fl.z;
+        p.groundNx = fl.nx;
+        p.groundNy = fl.ny;
+        p.groundNz = fl.nz;
+        p.airborne = false;
+        p.yaw = b.baseYaw + (angDeg * Math.PI) / 180;
+        p.digitalThrottle = { forward: true, back: false, left: false, right: false };
+
+        let stop3Ticks = 0;
+        let airFlickers = 0;
+        let prevAir = false;
+        let totalMove = 0;
+        let minDist = Infinity;
+        let hitBoulderThisTick = false;
+
+        const origSweep = sampler.resolvePillCollisionSwept.bind(sampler);
+        sampler.resolvePillCollisionSwept = (...args) => {
+          const res = origSweep(...args);
+          hitBoulderThisTick = res.hits.some((h) => h.source === `scen:${b.name}`);
+          if (hitBoulderThisTick && res.activePlaneCount >= 3) {
+            stop3Ticks++;
+          }
+          return res;
+        };
+
+        try {
+          for (let t = 0; t < 35; t++) {
+            const prevX = p.position.x;
+            const prevY = p.position.y;
+            hitBoulderThisTick = false;
+            world.stepPlayer(0);
+            totalMove += Math.hypot(p.position.x - prevX, p.position.y - prevY);
+            const d = Math.hypot(p.position.x - b.cx, p.position.y - b.cy);
+            if (d < minDist) minDist = d;
+            // After initial ramp-contact settle (first 6 ticks), must remain grounded while sliding on boulder
+            if (t >= 6 && hitBoulderThisTick && p.airborne) {
+              airFlickers++;
+            }
+            prevAir = p.airborne;
+          }
+        } finally {
+          sampler.resolvePillCollisionSwept = origSweep;
+        }
+
+        assert.equal(
+          stop3Ticks,
+          0,
+          `${b.name} ang=${angDeg}: unexpected 3-plane full stops (${stop3Ticks} ticks)`,
+        );
+        assert.equal(
+          airFlickers,
+          0,
+          `${b.name} ang=${angDeg}: airborne flicker during steady boulder slide (${airFlickers} ticks, last=${prevAir})`,
+        );
+        assert.ok(
+          minDist >= b.minSafeDist,
+          `${b.name} ang=${angDeg}: penetrated boulder (minDist=${minDist.toFixed(3)} < ${b.minSafeDist})`,
+        );
+        assert.ok(
+          totalMove > 0.25,
+          `${b.name} ang=${angDeg}: stalled on boulder (totalMove=${totalMove.toFixed(3)})`,
+        );
+      }
+    }
+  });
 });
