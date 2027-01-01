@@ -53,7 +53,9 @@ Tag index base is read from `buf.readUInt32LE(0x10)` (`indexOffset`), `baseAddr 
 
 #### `weap` Magazine Reflexive (`+0x4f0`) & Trigger Reflexive (`+0x4fc`, stride `0x114`)
 
-| Weapon | Mag Init / Max / Size | `chamber_time` (`+0x14`) | `rps` min..max (`+0x04..+0x08`) | `min_err` (`+0x7c`) | `err` lo (`+0x80`) | `proj` Reference (`+0x94`) |
+*(Note: `mag+0x14` is `reload_time` in seconds; `mag+0x1c` is `chamber_time` in seconds — e.g., Banshee Fuel Rod Cannon `mag+0x14 = 0.0`, `mag+0x1c = 4.0` s.)*
+
+| Weapon | Mag Init / Max / Size | `reload_time` (`mag+0x14`) | `rps` min..max (`+0x04..+0x08`) | `min_err` (`+0x7c`) | `err` lo (`+0x80`) | `proj` Reference (`+0x94`) |
 | --- | --- | --- | --- | --- | --- | --- |
 | Pistol | `60` / `120` / `12` | `2.17` (`0x400ae148`) | `3.5` (`0x40600000`) .. `3.5` (`0x40600000`) | `0.00349066` (`0x3b64c388`) | `0.0349066` (`0x3d0efa35`) | `0xe3750201` (`weapons\pistol\bullet`) |
 | Assault Rifle | `240` / `600` / `60` | `3.4` (`0x4059999a`) | `15.0` (`0x41700000`) .. `15.0` (`0x41700000`) | `0.0349066` (`0x3d0efa35`) | `0.113446` (`0x3de85696`) | `0xe29f012b` (`weapons\assault rifle\bullet`) |
@@ -68,20 +70,20 @@ Tag index base is read from `buf.readUInt32LE(0x10)` (`indexOffset`), `baseAddr 
 
 ### 2.2 Core `proj` Tags (`maps/bloodgulch.map`)
 
-> **Per-Tick Units:** Halo CE's compiled `.map` cache stores projectile `initial_velocity` (`proj+0x1e4`) and `final_velocity` (`proj+0x1e8`) **already converted to world units per tick** (wu/s ÷ 30).
+> **Per-Tick Units & Gravity Offset:** Halo CE's compiled `.map` cache stores projectile `initial_velocity` (`proj+0x1e4`) and `final_velocity` (`proj+0x1e8`) **already converted to world units per tick** (wu/s ÷ 30). `air_gravity_scale` lives at **`proj+0x1cc`** (values `1.0` / `0.1` / `0.0` in `bloodgulch.map`) — **NOT** `proj+0x1e0` (which is `air_damage_range.max`).
 
-| Projectile | Tag Index | Datum | File Offset | `flags` (`+0x17c`) | `air_gravity_scale` (`+0x1e0`) | `initial_velocity` (`+0x1e4`, wu/tick) | `final_velocity` (`+0x1e8`, wu/tick) | `mat_resp` count (`+0x240`) |
+| Projectile | Tag Index | Datum | File Offset | `flags` (`+0x17c`) | `air_gravity_scale` (`+0x1cc`) | `initial_velocity` (`+0x1e4`, wu/tick) | `final_velocity` (`+0x1e8`, wu/tick) | `mat_resp` count (`+0x240`) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Pistol bullet | `513` | `0xe3750201` | `0x00a8fe80` | `0x00000000` | `10.0` (`0x41200000`) | `10.0` (`0x41200001`) | `10.0` (`0x41200001`) | `33` |
-| AR bullet | `299` | `0xe29f012b` | `0x00a51da0` | `0x00000000` | `5.0` (`0x40a00000`) | `10.8` (`0x412ccccd`) | `10.8` (`0x412ccccd`) | `33` |
-| Sniper bullet | `1299` | `0xe6870513` | `0x00bd35d0` | `0x00000000` | `10.0` (`0x41200000`) | `33.3333` (`0x42055556`) | `33.3333` (`0x42055556`) | `33` |
+| Pistol bullet | `513` | `0xe3750201` | `0x00a8fe80` | `0x00000000` | `1.0` (`0x3f800000`) | `10.0` (`0x41200001`) | `10.0` (`0x41200001`) | `33` |
+| AR bullet | `299` | `0xe29f012b` | `0x00a51da0` | `0x00000000` | `1.0` (`0x3f800000`) | `10.8` (`0x412ccccd`) | `10.8` (`0x412ccccd`) | `33` |
+| Sniper bullet | `1299` | `0xe6870513` | `0x00bd35d0` | `0x00000000` | `0.0` (`0x00000000`) | `33.3333` (`0x42055556`) | `33.3333` (`0x42055556`) | `33` |
 | Shotgun pellet | `1088` | `0xe5b40440` | `0x00b51ae4` | `0x00000000` | `1.0` (`0x3f800000`) | `4.66667` (`0x40955556`) | `3.33333` (`0x40555556`) | `33` |
-| Rocket | `933` | `0xe51903a5` | `0x00b1b994` | `0x00000000` | `10.0` (`0x41200000`) | `0.4` (`0x3eccccce`) | `0.333333` (`0x3eaaaaab`) | `33` |
-| Plasma Rifle bolt | `1166` | `0xe602048e` | `0x00b844c8` | `0x00000000` | `50.0` (`0x42480000`) | `1.66667` (`0x3fd55556`) | `0.833333` (`0x3f555556`) | `33` |
-| Plasma Pistol bolt | `1522` | `0xe76605f2` | `0x00c43bb8` | `0x00000000` | `0.0` (`0x00000000`) | `0.833333` (`0x3f555556`) | `0.5` (`0x3f000000`) | `33` |
+| Rocket | `933` | `0xe51903a5` | `0x00b1b994` | `0x00000000` | `0.0` (`0x00000000`) | `0.4` (`0x3eccccce`) | `0.333333` (`0x3eaaaaab`) | `33` |
+| Plasma Rifle bolt | `1166` | `0xe602048e` | `0x00b844c8` | `0x00000000` | `0.0` (`0x00000000`) | `1.66667` (`0x3fd55556`) | `0.833333` (`0x3f555556`) | `33` |
+| Plasma Pistol bolt | `1522` | `0xe76605f2` | `0x00c43bb8` | `0x00000000` | `0.1` (`0x3dcccccd`) | `0.833333` (`0x3f555556`) | `0.5` (`0x3f000000`) | `33` |
 | Plasma Pistol charged | `1544` | `0xe77c0608` | `0x00c4d084` | `0x00000001` | `0.0` (`0x00000000`) | `0.5` (`0x3f000000`) | `0.333333` (`0x3eaaaaab`) | `33` |
-| Frag grenade | `1590` | `0xe7aa0636` | `0x00c622a4` | `0x00000002` | `10.0` (`0x41200000`) | `0.0` (`0x00000000`) | `0.0` (`0x00000000`) | `33` |
-| Plasma grenade | `1603` | `0xe7b70643` | `0x00c656e0` | `0x00000006` | `10.0` (`0x41200000`) | `0.0` (`0x00000000`) | `0.0` (`0x00000000`) | `33` |
+| Frag grenade | `1590` | `0xe7aa0636` | `0x00c622a4` | `0x00000002` | `1.0` (`0x3f800000`) | `0.0` (`0x00000000`) | `0.0` (`0x00000000`) | `33` |
+| Plasma grenade | `1603` | `0xe7b70643` | `0x00c656e0` | `0x00000006` | `1.0` (`0x3f800000`) | `0.0` (`0x00000000`) | `0.0` (`0x00000000`) | `33` |
 
 > **Grenade Fuse/Detonation Timers (`proj` tag):**
 > - **Frag grenade (`0xe7aa0636`):** `+0x1a4 = 1.5` (`0x3fc00000`), `+0x1a8 = 2.25` (`0x40100000`), `+0x1bc..+0x1c0 = 0.5` (`0x3f000000`) s.
@@ -122,8 +124,8 @@ From [HALO_CE_NETWORK_SPEC.md](../network/HALO_CE_NETWORK_SPEC.md) §4.2, the 10
 | `7` | `0x0080` | `melee` | Trigger melee lunge/attack on active weapon. |
 | `10` | `0x0400` | `reload` | Begin reload cycle if `rounds_loaded < mag_size` and reserve ammo `> 0`. |
 | `11` | `0x0800` | `primary_trigger` | Fire active trigger (or charge Plasma Pistol). |
-| `12` | `0x1000` | `secondary_trigger` | Throw active grenade (`frag` or `plasma`). |
-| `13` | `0x2000` | `grenade` | Alternate/secondary grenade trigger. |
+| `12` | `0x1000` | `secondary_trigger` | Secondary weapon trigger (maps to weapon control bit `0x0004`, e.g. Banshee Fuel Rod / Tank coaxial; **not** grenade throw). |
+| `13` | `0x2000` | `grenade` (`throw_grenade`) | Throw active grenade (`frag` or `plasma`; drives `unit+0x28d` grenade throw state machine). |
 | `14` | `0x4000` | `exchange_weapon` | Cycle to next held weapon slot. |
 
 ### 3.2 Runtime Unit & Weapon State Model
@@ -213,14 +215,24 @@ Mapped from [HALO_CE_NETWORK_SPEC.md](../network/HALO_CE_NETWORK_SPEC.md) §5.1 
 
 | Wire Message | Size / Fields | Direction | Combat Purpose |
 | --- | --- | --- | --- |
-| `0x00` | `9`b (`1` field) | S → C | Object deletion (detonated projectile/grenade, destroyed item). |
-| `0x03` | `H_OBJ` (`26`b) + `5` fields | S → C | Headered weapon / item position & state update. |
+| `0x00` | `9`b (`1` field) | S → C | Object deletion (despawned/destroyed items; **not** detonated projectiles — use `0x30` — and **not** dead bipeds — `0x0c` unregisters them). |
+| `0x01` | `H_OBJ` (`26`b) + `2` fields | S → C | Headered in-flight projectile / thrown grenade position & velocity update. |
+| `0x03` | `H_OBJ` (`26`b) + `5` fields | S → C | Headered weapon / item position, reserve ammo & battery age update (`hf = 0` required to update `age`). |
+| `0x04` | `H_UNIT` (`27`b) + `4` fields | S → C | Headered live unit state update (grenade counts, health, live shields via `apply_shield`, shield stun). |
 | `0x06` | `3` fields | S → C | HUD item / pickup notification (unicast). |
-| `0x0a` | `87`b (`6` fields) | S → C | Player / unit action event (weapon swap, pickup, use, grenade/melee). |
-| `0x0b` | `209`b (`6` fields) | S → C | Damage / hit event (`FUN_004db080`). |
-| `0x0c` | `160`b (`12` fields) | S → C | Unit / biped health, shield & state update. |
-| `0x0d` | `H_0D` + `9` fields | C → S | Client input update (`control_flags`: fire, reload, melee, grenade, swap). |
-| `0x18` | `69`b (`3` fields) | S → C | Multiplayer kill / death / betrayal / suicide HUD event. |
-| `0x1b` | `19`b (`3` fields) | S → C | Unit active-weapon / boolean state update. |
+| `0x0a` | `87`b (`6` fields) | S → C | Player / unit action event (weapon swap/pickup, equipment pickup, vehicle enter/flip). |
+| `0x0b` | `209`b (`6` fields) | S → C | Local player damage feedback / HUD indicator (`FUN_004db080`, unicast). |
+| `0x0c` | `160`b (`12` fields) | S → C | Unit kill / death event & respawn timer (broadcast; unregisters dead unit). |
+| `0x0d` | `H_0D` (`6`b) + `9` fields | C → S | Client input update (`control_flags`: fire, secondary trigger, reload, melee, throw grenade, swap). |
+| `0x18` | `69`b (`3` fields) | S → C | Multiplayer kill / death / betrayal / suicide HUD event (unicast). |
+| `0x1b` | `19`b (`3` fields) | S → C | Unit **drop weapon** (`[unit, weapon, force_drop]`; equips if needed and drops into world). |
+| `0x1e` | `11` fields | S → C | Server-replicated projectile & thrown grenade creation (`FUN_004c4060`). |
 | `0x1f` | `12` fields | S → C | Item / equipment creation (dropped grenades/powerups). |
 | `0x20` | `16` fields | S → C | Weapon creation (map spawns, dropped weapons). |
+| `0x2b` | `57`b (`4` fields) | S → C | Weapon reload start (`[weapon, mag_idx, rounds_unloaded, rounds_loaded]`). |
+| `0x2c` | `41`b (`3` fields) | S → C | Weapon mid-reload reserve ammo pickup delta (`[weapon, mag_idx, rounds_added]`). |
+| `0x2d` | `57`b (`4` fields) | S → C | Weapon reload complete (`[weapon, mag_idx, new_rounds_unloaded, new_rounds_loaded]`; sole mid-game updater of `rounds_loaded`). |
+| `0x2e` | `57`b (`4` fields) | S → C | Weapon reload interrupt / cancel (`[weapon, mag_idx, rounds_unloaded, rounds_loaded]`). |
+| `0x30` | `105`b (`2` fields) | S → C | Projectile / grenade detonation & destroy (`[object_index, point3d]`; unregisters network index and plays detonation effect). |
+| `0x32` | `16`b (`3` fields) | S → C | Unit hit confirmation & shield damage flash (unicast to attacker). |
+| `0x33` | `34`b (`3` fields) | S → C | Projectile attach to object node (sticky plasma grenade / needler). |

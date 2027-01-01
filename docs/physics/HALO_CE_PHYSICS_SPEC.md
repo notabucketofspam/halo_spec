@@ -194,17 +194,18 @@ Verified against `haloceded.exe` (`FUN_0050eff0` → `FUN_00510ff0` → `FUN_004
 1. **Start-of-Tick Snapshot (`FUN_0050eff0`):**
    - Store `prevPosition = position` (tick `N - 1`) and `onGroundBefore = !airborne`.
    - Snapshot `startCrouchScale = crouchScale` (`float32`) and compute the sweep `pillHeight = STANDING_HEIGHT + (CROUCH_HEIGHT - STANDING_HEIGHT) * startCrouchScale` **before** ramping `crouchScale`.
-2. **Digital Throttle Unpacking (`FUN_004d7b60`):**
+2. **Digital Throttle Unpacking (`FUN_004d7b60` / `FUN_0055c560`):**
    - 4-bit wire mask: bit 3 (`0x8`) forward, bit 2 (`0x4`) back, bit 1 (`0x2`) left, bit 0 (`0x1`) right.
    - `fwd = (+forward) - (-back)`, `strafe = (+left) - (-right)`.
-   - Normalize `(fwd, strafe)` onto the unit circle if `hypot(fwd, strafe) >= 0.0001`; otherwise zero both. Diagonal inputs therefore have component magnitude `1/√2 ≈ 0.7071`.
-3. **Desired Velocity & Yaw Basis (`FUN_0050eff0` + `FUN_00510ff0`):**
-   - Using **start-of-tick** `c = startCrouchScale` (`invC = 1 - c`) and `TICK_DT = 1/30` (`0.033333335f`):
+   - Normalize `(fwd, strafe)` onto the unit circle if `fwd² + strafe² >= THROTTLE_DEADZONE_SQ` (`0.010000001f`, i.e., `|t| >= 0.1`, matching `haloce.exe:0x0055c560`); otherwise zero both. Diagonal inputs therefore have component magnitude `1/√2 ≈ 0.7071`.
+3. **Desired Velocity, `speedMultiplier`, Yaw Basis & Hard-Landing Lock (`FUN_0050eff0` + `FUN_00510ff0`):**
+   - Using **start-of-tick** `c = startCrouchScale` (`invC = 1 - c`), `player+0x6c` `speedMultiplier` (default `1.0f`), and `TICK_DT = 1/30` (`0.033333335f`):
      - `fwdMax = (fwd > 0) ? (0.9 * c + 2.25 * invC) : (0.65 * c + 2.0 * invC)`
      - `strafeMax = 0.6 * c + 2.0 * invC`
-     - `localFwd = fwd * fwdMax * TICK_DT`, `localStrafe = strafe * strafeMax * TICK_DT`.
+     - `localFwd = fwd * fwdMax * speedMultiplier * TICK_DT`, `localStrafe = strafe * strafeMax * speedMultiplier * TICK_DT`.
    - World-space horizontal basis: forward along `(cos yaw, sin yaw)`, left strafe along `(-sin yaw, cos yaw)`.
    - `horizVx = cosY * localFwd - sinY * localStrafe`, `horizVy = sinY * localFwd + cosY * localStrafe`.
+   - **Hard-landing movement lock (`FUN_0050eff0`):** When `landingType == 1` (`obj+0x508`, active during hard-landing recovery), zero desired horizontal velocity (`desiredVx = desiredVy = 0`, `desiredLocalFwd = desiredLocalStrafe = 0`) so grounded acceleration decelerates the biped toward `0` while crouch ramping continues normally.
    - Because forward (`2.25`) and strafe (`2.0`) scale independently after unit-circle normalization, diagonal `W+A` speed is strictly less than cardinal forward speed `0.075` wu/tick.
 4. **Acceleration Ramp & Pre-Sweep Gravity (`FUN_00510ff0`):**
    - `maxAccel = onGroundBefore ? ((0.16 * TICK_DT) * c + (0.32 * TICK_DT) * invC) : (0.035 * TICK_DT)`.
@@ -223,17 +224,24 @@ Verified against `haloceded.exe` (`FUN_0050eff0` → `FUN_00510ff0` → `FUN_004
    - Step `crouchScale` linearly toward `1.0` (if `CONTROL_FLAG_CROUCH` held) or `0.0` (released) by `1/6` (`0x3e2aaaab`) per tick, snapping cleanly at the bounds (`6` ticks full transition).
    - Compute `deltaCrouch = crouchScale - startCrouchScale`.
    - Compute `local614 = (airborne && Math.abs(deltaCrouch) > 0.01) ? (STANDING_HEIGHT - CROUCH_HEIGHT) * deltaCrouch : 0`.
-6. **Unified Analytical Swept Pill Collision, Velocity-vs-Displacement Separation & `local_614` Subtraction (`FUN_004ee4f0` + `FUN_004f00f0`):**
+6. **Unified Analytical Swept Pill Collision, Velocity-vs-Displacement Separation, `local_614` Subtraction & Post-Sweep Landing Recovery (`FUN_004ee4f0` + `FUN_004f00f0` + `FUN_00510ac0`/`FUN_00510bb0`):**
    - Form `sweepDisp = (vx, vy, vz + local614)`. When `onGroundBefore` is true, subtract `DAT_0056b088` (`0.0078125f` = `1/128`) along `n_ground` **before** calling `resolvePillCollisionSwept` (matching `haloceded.exe` `FUN_00510ff0` `0x00511681`). This presses the capsule into walkable floors/slopes on downhill ticks so it reliably maintains contact without `air=0 / air=1` oscillation, while naturally carrying `-0.0078125 * n_ground` into `outVel`/`outPos` if the biped walks off a ledge and hits nothing.
-   - Run `resolvePillCollisionSwept(prevPos, sweepDisp, 0.2, pillHeight, dynamicObstacles)` (up to `16` analytical TOI iterations) using **start-of-tick** `pillHeight`, with velocity-vs-displacement separation matching `FUN_004ee4f0` + `FUN_004f00f0`:
-     - Resolves closed-form sphere/capsule vs. vertex, edge, and convex polygon TOI across `ceilingGrid` (`nz < 0`), `wallGrid` (`nz >= 0`, `nz < cos 45°`), walkable `floorGrid` (`nz >= cos 45°`), and `DynamicCapsuleObstacle` entries (Minkowski-summed live non-self biped capsules).
-     - Enforces up to 3 active planes with `dot(n, disp) < -0.0001f`, 1-plane slide `v - (v·n)n`, 2-plane crease projection along `cross(n0, n1)`, and 3-plane complete stop `(0, 0, 0)` only in genuine concave corners.
+   - Run `resolvePillCollisionSwept(prevPos, sweepDisp, 0.2, pillHeight, dynamicObstacles, dynamicVehicles)` (up to `MAX_SLIDE_ITERATIONS = 16` analytical TOI iterations) using **start-of-tick** `pillHeight`, with velocity-vs-displacement separation matching `FUN_004ee4f0` + `FUN_004f00f0`:
+     - Resolves closed-form sphere/capsule vs. vertex, edge, and convex polygon TOI across `ceilingGrid` (`nz < 0`), `wallGrid` (`nz >= 0`, `nz < cos 45°`), walkable `floorGrid` (`nz >= cos 45°`), `DynamicCapsuleObstacle` entries (Minkowski-summed live non-self biped capsules), and `dynamicVehicles` (`DynamicVehicleCollObstacle` transformed `coll` BSP meshes), capping tested primitives per grid/type at `MAX_PRIMS_PER_TYPE = 256` (matching `FUN_004ee4f0`'s per-type primitive buffer cap).
+     - Maintains up to `MAX_SLIDE_ITERATIONS` (`16`) active planes with `dot(n, disp) < -0.0001f`, deduplicating near-identical normals at `dot > 0.999999` (~0.08°) with **in-place replacement** (so curved/faceted edges differing by `0.1..2.5°` are never dropped and exact duplicates always clear `rem`). After each hit, scales `remFraction *= (1 - t)` and projects the **original primal `sweepDisp`** against the active plane set scaled by `remFraction` (`clipVelocityAgainstPlanes(sweepDisp, normals) * remFraction`) so the `-1/128 * n_ground` stickiness bias is preserved in 2-plane ground+scenery creases; enforces 1-plane slide `v - (v·n)n`, 2-plane crease projection along `cross(n0, n1)`, and 3-plane complete stop `(0, 0, 0)` only in genuine concave corners.
+     - Appends a `synthetic_up` `(0, 0, 1)` fallback contact when `activePlaneCount >= 2` (and `hits.length < MAX_SLIDE_ITERATIONS`), matching `FUN_004f00f0`.
      - Propagates `surfaceFlags` (such as `0x04` `climbable` and `0x08` `breakable`); note that `0x01` `two_sided` is **never** flipped in swept pill collision (`0x0044d920` flips `(n, d)` only on `surface.plane` bit 31 `0x80000000`, and `0x004ee4f0` strictly rejects back-faces with `dot(n, disp) >= -0.0001f`).
    - Subtract `local614` back out of persistent vertical velocity: `vz = outVel.z - local614`. When `resolvePillCollisionSwept` returns zero hits, `sweepDisp` carries directly into `vx, vy, vz + local614` so `-0.0078125 * n_ground` carries into ledge step-off naturally.
    - **Grounded contact selection (`FUN_00510ff0` `0x00511e65..0x005120a8`):**
      - No `stepUpHeight = 0.25` riser-ignore filter, no pre-sweep `clampedToWalkableFloor` raycast clamp, no post-sweep `sampleFloor` Z-clamping, no `sampleWalkableFloorSupport` ledge-edge hack, and no sloped-wall floor-clamp re-embedding push-out are used in `stepPlayer`.
      - **Walkable / climbable contact:** any contact with `n.z >= MAX_WALKABLE_NORMAL_Z` (`cos 45°`) or a climbable contact (`surfaceFlags & 0x04`, `pushDot <= 0.5`) sets `airborne = false`, updates `groundNx/Ny/Nz` from the contact normal, and retains the clipped tangent velocity (keeping `nextZ` from the 3D capsule sweep). Climbable vertical planes (`groundNz <= 0.0001`) dispatch the vertical-plane climbing branch in step 4.
      - **Zero-contact lift-off / ledge step-off:** when `resolvePillCollisionSwept` returns zero contacts, the biped transitions to `airborne = true` preserving post-sweep position and velocity (gravity `-_DAT_005ad5bc` resumes on the next tick).
+   - **Post-sweep landing recovery & fall damage (`FUN_00510ac0` / `FUN_00510bb0` / `FUN_00510510`):**
+     - On airborne→grounded transition (`!onGroundBefore && !airborne`), computes `impactSpeed = max(0, -dot(preSweepVel, n_ground))`:
+       - `softLandingVelocity <= impactSpeed < hardLandingVelocity` (`0.05..0.16666667` wu/tick): sets `landingType = 0` (`obj+0x508`), `landingTimer = 0`, `landingDuration = trunc(18.0 * t)`.
+       - `impactSpeed >= hardLandingVelocity` (`0.16666667` wu/tick): sets `landingType = 1` (activating the step 3 horizontal movement lock), `landingTimer = 0`, `landingDuration = trunc(30.0 * t)` interpolated up to `maximum_fall_velocity` (`0.26666667` wu/tick).
+       - Evaluates `FUN_00510510` fall/distance damage (`globals\falling` when `impactSpeed > 0.1462569`, else `globals\distance` when `preSweepVz < -0.3430028`).
+     - On subsequent grounded ticks while `landingType != -1`, increments `landingTimer` (`obj+0x4d0`) and clears `landingType = -1` once `landingTimer >= landingDuration` (or `landingDuration <= 0`).
 7. **Uncrouch Headroom Check (`outputFlags & 4` in `FUN_00510ff0`):**
    - When `crouchScale !== 0` and crouch is released, call `hasStandingHeadroom(position, 0.2, STANDING_HEIGHT)` against all `nz < 0` ceiling/underside triangles.
    - If blocked: keep crouched (`crouchScale = startCrouchScale`), set `crouchBlocked = true`, and **skip** step 8 (jump timer & takeoff).
@@ -248,7 +256,7 @@ Verified against `haloceded.exe` (`FUN_0050eff0` → `FUN_00510ff0` → `FUN_004
      - Tick `T + 1`: `vz = 0.07 - g = 0.0664348208f`, `z = floorZ + vz`.
      - Apex: tick `T + 19` (`sum_{k=1}^{19} (v0 - k·g) ≈ 0.652616` wu).
      - Landing: ticks `T + 38..41` on flat ground (grounded tick `1` sets `jumpTimer = 1`).
-9. **Counters:** Increment `inputTickCounter` and advance 4-bit `remoteSeq`.
+9. **Counters:** Increment `inputTickCounter` and advance 3-bit `remoteSeq` (`(remoteSeq + 1) & 0x07`, matching 3-bit `remote_player_update_sequence_number`).
 
 > **Validated Baseline (`captures/halo_move.pcap`):** Ground acceleration matches `haloceded.exe` over 9 ticks (`0.44867` vs `0.44838` wu) and steady-state forward speed (`0.075` wu/tick).
 
@@ -267,7 +275,7 @@ Verified against `haloceded.exe` (`FUN_0050eff0` → `FUN_00510ff0` → `FUN_004
   - Index `5`: surfaces (stride `12 B`: `rawPlane` with bit 31 = `flipped`, `firstEdge`, `+0x08` `surfaceFlags` uint8 bitmask: `0x01` `two_sided`, `0x02` `invisible`, `0x04` `climbable`, `0x08` `breakable`).
   - Index `6`: edges (stride `24 B`: `startVert, endVert, fwdEdge, revEdge, leftSurf, rightSurf`).
   - Index `7`: vertices (stride `16 B`: float32 `x, y, z`).
-  - Surface loops walk up to 64 half-edges, reverse if `flipped`, and fan-triangulate from `loop[0]`.
+  - Surface loops walk up to 64 half-edges, reverse if `flipped`, and fan-triangulate from `loop[0]`. For `scen:*` `coll` polygons with `loop.length > 3`, each fan triangle `(loop[0], loop[i], loop[i+1])` records a 3-bit `boundaryEdgeMask` (`(i === 1 ? 1 : 0) | 2 | (i === loop.length - 2 ? 4 : 0)`) distinguishing real polygon boundary edges from synthetic interior fan-triangulation diagonals so swept pill queries never snag on fake diagonals across flat multi-vertex boulder faces.
 
 ### 5.2 `scnr` Scenery Placement → `scen` → `coll` Transforms
 
@@ -278,7 +286,7 @@ Verified against `haloceded.exe` (`FUN_0050eff0` → `FUN_00510ff0` → `FUN_004
 - `scnr+0x21c`: scenery palette reflexive (stride `0x30`, `+0x0c` = `scenDatum`).
 - `scen+0x70`: tag ID `"coll"`, `scen+0x7c`: `collDatum` (`model_collision_geometry`).
 - `coll+0x28c`: nodes reflexive (stride `0x40`, `+0x34` = `bsps` count/ptr, BSP stride `0x60`; selects `desiredPerm < count ? desiredPerm : 0`).
-- **`mod2` Default Node Transforms & Conjugate Quaternion Convention (`[Verified: haloceded.exe:0x004e2aa0, 0x004c26a0, 0x004b7e50; haloce.exe:0x004fbc20, 0x004daa10, 0x004ceed0]`):** `scen+0x28` tag ID `"mod2"`, `scen+0x34` `mod2Datum`, `mod2+0xb8` nodes reflexive (stride `0x9c`: `+0x20` `int16 firstChild`, `+0x22` `int16 nextSibling`, `+0x24` `int16 parentIndex`, `+0x28..0x30` default translation `(tx, ty, tz)`, `+0x34..0x40` default rotation quaternion `(i, j, k, w)`).
+- **`mod2` Default Node Transforms, `obje.origin_offset` & Conjugate Quaternion Convention (`[Verified: haloceded.exe:0x004e2aa0, 0x004c26a0, 0x004b7e50; haloce.exe:0x004fbc20, 0x004daa10, 0x004ceed0]`):** `scen+0x28` tag ID `"mod2"`, `scen+0x34` `mod2Datum`, `scen+0x14..+0x1c` `obje.origin_offset` (`float32[3]`, applied as a root translation `T(+obje.origin_offset)` before `M_anim[0]` for root nodes with `parentIndex < 0`), `mod2+0xb8` nodes reflexive (stride `0x9c`: `+0x20` `int16 firstChild`, `+0x22` `int16 nextSibling`, `+0x24` `int16 parentIndex`, `+0x28..0x30` default translation `(tx, ty, tz)`, `+0x34..0x40` default rotation quaternion `(i, j, k, w)`).
   - **Conjugate `mod2` Quaternion-to-Matrix (`0x004b7e50` / `0x004ceed0`):** Halo CE `mod2` / `antr` tags store **conjugate** quaternions (`v' = q* v q`, i.e., the **transpose** of standard Hamilton `v' = q v q*`). With `s = 2.0f / (i² + j² + k² + w²)`, `0x004b7e50` writes `real_matrix4x3` (`scale = 1.0f` at `m[0]`, columns `forward = m[1..3]`, `left = m[4..6]`, `up = m[7..9]`, translation `m[10..12]`):
     - `col 0` (`m[1..3]`): `(1 - s*(j² + k²),  s*(i*j - k*w),  s*(i*k + j*w))`
     - `col 1` (`m[4..6]`): `(s*(i*j + k*w),  1 - s*(i² + k²),  s*(j*k - i*w))`
@@ -309,10 +317,10 @@ Verified against `haloceded.exe` (`FUN_0050eff0` → `FUN_00510ff0` → `FUN_004
 Biped collision volume: radius `r = 0.2` (`bipd+0x42c`), height `h = 0.7 * (1 - crouchScale) + 0.5 * crouchScale`.
 
 - **Analytical Swept Capsule Resolution (`resolvePillCollisionSwept`, active path):**
-  - Invoked every tick during biped simulation with start-of-tick `pillHeight`, `sweepDisp = (vx, vy, vz + local614)`, and live non-self `DynamicCapsuleObstacle` entries (matching `haloceded.exe` `FUN_004ee4f0` + `FUN_004f00f0`).
+  - Invoked every tick during biped simulation with start-of-tick `pillHeight`, `sweepDisp = (vx, vy, vz + local614)`, live non-self `DynamicCapsuleObstacle` entries, and live `dynamicVehicles` (`DynamicVehicleCollObstacle` transformed `coll` BSP meshes) (matching `haloceded.exe` `FUN_004ee4f0` + `FUN_004f00f0`).
   - Represents the biped strictly as the 3D capsule segment `A = (x, y, z + r)` to `B = (x, y, z + pillHeight - r)` with `r = 0.2` (matching `haloceded.exe` `FUN_0050c300`: lower sphere at `z + 0.2`, upper sphere at `z + 0.5` standing / `z + 0.3` crouched).
-  - Queries **`ceilingGrid` (`nz < 0`), `wallGrid` (`nz >= 0`, `nz < cos 45°`), walkable `floorGrid` (`nz >= cos 45°`), and `DynamicCapsuleObstacle` biped-vs-biped capsules** (`combinedRadius = r_self + r_other`, `combinedSegLen = segLen_self + segLen_other`, `surfaceFlags = 0`) using closed-form analytical sphere/capsule vs. vertex, edge, and convex polygon TOI (up to `16` iterations).
-  - Separates velocity and displacement clipping with up to 3 active planes (`dot(n, disp) < -0.0001f`), near-parallel normal deduplication (`dot > 0.999`), 1-plane slide `v - (v·n)n`, 2-plane crease projection `dot(v, d) * d` (`d = normalize(cross(n_i, n_j))`), and 3-plane complete stop `(0, 0, 0)` only when no 1-plane slide or 2-plane crease satisfies all active halfspaces.
+  - Queries **`ceilingGrid` (`nz < 0`), `wallGrid` (`nz >= 0`, `nz < cos 45°`), walkable `floorGrid` (`nz >= cos 45°`), `DynamicCapsuleObstacle` biped-vs-biped capsules** (`combinedRadius = r_self + r_other`, `combinedSegLen = segLen_self + segLen_other`, `surfaceFlags = 0`), and **`dynamicVehicles`** using closed-form analytical sphere/capsule vs. vertex, edge (respecting `boundaryEdgeMask` on fan-triangulated `scen:*` `coll` polygons with `loop.length > 3` so interior diagonals are skipped), and convex polygon TOI (up to `MAX_SLIDE_ITERATIONS = 16` iterations, capped at `MAX_PRIMS_PER_TYPE = 256` per grid/type).
+  - Separates velocity and displacement clipping with up to `MAX_SLIDE_ITERATIONS` (`16`) active planes (`dot(n, disp) < -0.0001f`), exact-duplicate normal deduplication (`dot > 0.999999` with in-place replacement), primal-velocity `clipVelocityAgainstPlanes(sweepDisp, normals) * remFraction` projection, 1-plane slide `v - (v·n)n`, 2-plane crease projection `dot(v, d) * d` (`d = normalize(cross(n_i, n_j))`), 3-plane complete stop `(0, 0, 0)` only when no 1-plane slide or 2-plane crease satisfies all active halfspaces, and a `synthetic_up` `(0, 0, 1)` fallback contact when `activePlaneCount >= 2`.
   - Propagates `surfaceFlags` on hits (`0x04` `climbable`, `0x08` `breakable`; `0x01` `two_sided` is **not** flipped — all polygons are one-sided front-facing in `0x004ed590` / `0x004ee4f0`).
 - **Standing Headroom Check (`hasStandingHeadroom`):**
   - Tests the standing pill (`[z + r, z + STANDING_HEIGHT - r]`) against all `nz < 0` triangles in `ceilingGrid` when crouched and crouch is released (`outputFlags & 4`).
@@ -372,13 +380,19 @@ Consolidated from [11_vehicles_physics_and_sync.md](11_vehicles_physics_and_sync
   - **Attribution timer:** `obj+0x4d3` = `60` ticks (`2.0 s`, `FUN_0050eff0`).
 - **Vehicle exit animation & safe-exit wall check (`haloceded.exe:0x0051e400`, `0x005173b0`, `0x0051e5d0`, `0x0050cdf0`, `0x0050c520`; `haloce.exe:0x0056fb00`, `0x0056fb70`, `0x0056fd40`, `0x0055e290`, `0x0055d9c0`):** Voluntary exit sends `0x09` with `immediate_exit = 0` and keeps the biped attached (`obj+0x11c`, `obj+0x2f0`) through the `0x1b` exit animation; detachment and the 2-pass 27-point safe-exit wall check (`0x00557fa8` / `0x005fcc68`, Pass 1 around exit marker at `2*r = 0.4` wu, Pass 2 around vehicle bounding center at `vehicle+0xac`, each with 17-direction nudge `0x005ad4f0` and bidirectional LOS raycasts) execute on `case 0x1b` completion. See [11_vehicles_physics_and_sync.md](11_vehicles_physics_and_sync.md) §2 for full step-by-step details.
 
+> **Intentional Server Improvements vs. Retail (`server/`):**
+> - **Overturned auto-eject hysteresis (`VEHICLE_OVERTURNED_EJECT_TICKS = 4`, ~133 ms):** Requires `4` consecutive ticks of `up.z < 0 && groundContacts > 0` before emitting `0x09` (`immediate_exit = 1`), preventing single-tick grazing/tumble ejections that occur under retail's 0-tick trigger.
+> - **Seat action cooldown / exit grace (`VEHICLE_ACTION_COOLDOWN_TICKS = 15`, 0.5 s):** Applies a 15-tick post-enter / post-exit cooldown on the `E` (`action`) toggle to prevent accidental back-to-back enter/exit bounces across jittery client inputs.
+> - **Anti-cheap-splatter velocity & closing-speed gate (`VEHICLE_SPLATTER_MIN_VEH_SPEED = 0.08` wu/tick ≈ `2.4` wu/s):** In addition to retail's `relSpeedSq > (1/30)²` and `90`-tick cooldown checks, requires `||v_veh|| >= 0.08` wu/tick **and** positive closing speed (`dot(v_veh, normalize(victim - veh)) > 0`) so walking into a parked or barely creeping vehicle never causes a splatter.
+> - **Flip push-impulse cap:** While a vehicle is actively flipping (`VEHICLE_FLAG_FLIPPING`, `0x0010`), caps the victim's velocity along the push direction to `||push||` rather than stacking additive impulses on every overlapping tick, preventing excessive launch velocities during flips.
+
 ---
 
 ## 7. Projectile & Grenade Ballistics
 
 Consolidated from [12_weapons_projectiles_and_melee.md](12_weapons_projectiles_and_melee.md). See [HALO_CE_GAMEPLAY_SPEC.md](../gameplay/HALO_CE_GAMEPLAY_SPEC.md) §2 for weapon/damage/fuse tables.
 
-- **Per-tick integration (`'proj'`, vtable `0x005aca30`, `FUN_004aa9f0`):** Compiled `.map` tags store `proj+0x1e4` (`initial_velocity`) and `proj+0x1e8` (`final_velocity`) already in **wu/tick** (`wu/s ÷ 30`). Each tick applies `vel.z -= GRAVITY_PER_TICK_SQ * proj.air_gravity_scale` (`proj+0x1e0`), sweeps the segment `[prev_pos, prev_pos + vel]` against `sbsp`, `scen` `coll`, and dynamic `bipd`/`vehi` capsules, and decelerates toward `final_velocity` when no hit occurs.
+- **Per-tick integration (`'proj'`, vtable `0x005aca30`, `FUN_004aa9f0`):** Compiled `.map` tags store `proj+0x1e4` (`initial_velocity`) and `proj+0x1e8` (`final_velocity`) already in **wu/tick** (`wu/s ÷ 30`). Each tick applies `vel.z -= GRAVITY_PER_TICK_SQ * proj.air_gravity_scale` (`proj+0x1cc`; **not** `proj+0x1e0`, which is `air_damage_range.max`), sweeps the segment `[prev_pos, prev_pos + vel]` against `sbsp`, `scen` `coll`, and dynamic `bipd`/`vehi` capsules, and decelerates toward `final_velocity` when no hit occurs.
 - **Plasma Pistol charged-bolt homing (`FUN_004aa9f0`, `proj` idx `1544` / `0xe77c0608`):** `proj+0x1ec` (`0x3f137207`) = **`0.575959` rad/s (`33.0°/s`)** = **`0.019199` rad/tick** at 30 Hz. Lead factor ramps linearly from `0.0` at `<= 2.0 wu` to `1.0` at `>= 10.0 wu` (`clamp((d - 2.0) * 0.125, 0.0, 1.0)`), adds a periodic wobble, checks front hemisphere (`dot(to_target, vel) > 0.0f`), and rotates velocity toward the target via `FUN_004b9b30`.
 - **Grenade throw velocity (`FUN_00520380`):** Spawns along unit aiming vector (`obj+0x23c..0x244`) at **`*(float*)(bipd + 0x2c0) * (1/30)`** (`0x3d088889`). For `cyborg_mp` (`bipd+0x2c0 = 10.0f`), base throw speed is **`0.33333334f` wu/tick (`0x3eaaaaab`)** with no `+0.05` Z boost. Partial/dropped throws blend toward `0.02..0.04666667` wu/tick.
 

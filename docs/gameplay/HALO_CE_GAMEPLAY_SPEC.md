@@ -125,7 +125,9 @@ if (overflow > 0.0f && !(obj->damage_flags_hi & 0x08 /* cannot_die */)) {
 
 ### 2.1 Core `weap` Tags (`maps/bloodgulch.map`)
 
-| Weapon | Index | Datum | Mag Init / Max / Size | `chamber_time` (`+0x14`) | `rps` min..max (`+0x04..+0x08`) | `min_err` (`+0x7c`) | `err` lo (`+0x80`) | `proj` Ref (`+0x94`) |
+*(Note: `mag+0x14` is `reload_time` in seconds; `mag+0x1c` is `chamber_time` in seconds.)*
+
+| Weapon | Index | Datum | Mag Init / Max / Size | `reload_time` (`mag+0x14`) | `rps` min..max (`+0x04..+0x08`) | `min_err` (`+0x7c`) | `err` lo (`+0x80`) | `proj` Ref (`+0x94`) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Pistol | `473` | `0xe34d01d9` | `60 / 120 / 12` | `2.17` (`0x400ae148`) | `3.5` (`0x40600000`) | `0.00349066` (`0x3b64c388`) | `0.0349066` (`0x3d0efa35`) | `0xe3750201` |
 | Assault Rifle | `234` | `0xe25e00ea` | `240 / 600 / 60` | `3.4` (`0x4059999a`) | `15.0` (`0x41700000`) | `0.0349066` (`0x3d0efa35`) | `0.113446` (`0x3de85696`) | `0xe29f012b` |
@@ -140,18 +142,20 @@ if (overflow > 0.0f && !(obj->damage_flags_hi & 0x08 /* cannot_die */)) {
 
 ### 2.2 Core `proj` Tags (`maps/bloodgulch.map`)
 
-| Projectile | Index | Datum | `flags` (`+0x17c`) | `air_gravity_scale` (`+0x1e0`) | `initial_velocity` (`+0x1e4`, wu/tick) | `final_velocity` (`+0x1e8`, wu/tick) |
+*(Note: `air_gravity_scale` lives at **`proj+0x1cc`** — **not** `proj+0x1e0`, which is `air_damage_range.max`.)*
+
+| Projectile | Index | Datum | `flags` (`+0x17c`) | `air_gravity_scale` (`+0x1cc`) | `initial_velocity` (`+0x1e4`, wu/tick) | `final_velocity` (`+0x1e8`, wu/tick) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Pistol bullet | `513` | `0xe3750201` | `0x00000000` | `10.0` (`0x41200000`) | `10.0` (`0x41200001`) | `10.0` (`0x41200001`) |
-| AR bullet | `299` | `0xe29f012b` | `0x00000000` | `5.0` (`0x40a00000`) | `10.8` (`0x412ccccd`) | `10.8` (`0x412ccccd`) |
-| Sniper bullet | `1299` | `0xe6870513` | `0x00000000` | `10.0` (`0x41200000`) | `33.3333` (`0x42055556`) | `33.3333` (`0x42055556`) |
+| Pistol bullet | `513` | `0xe3750201` | `0x00000000` | `1.0` (`0x3f800000`) | `10.0` (`0x41200001`) | `10.0` (`0x41200001`) |
+| AR bullet | `299` | `0xe29f012b` | `0x00000000` | `1.0` (`0x3f800000`) | `10.8` (`0x412ccccd`) | `10.8` (`0x412ccccd`) |
+| Sniper bullet | `1299` | `0xe6870513` | `0x00000000` | `0.0` (`0x00000000`) | `33.3333` (`0x42055556`) | `33.3333` (`0x42055556`) |
 | Shotgun pellet | `1088` | `0xe5b40440` | `0x00000000` | `1.0` (`0x3f800000`) | `4.66667` (`0x40955556`) | `3.33333` (`0x40555556`) |
-| Rocket | `933` | `0xe51903a5` | `0x00000000` | `10.0` (`0x41200000`) | `0.4` (`0x3eccccce`) | `0.333333` (`0x3eaaaaab`) |
-| Plasma Rifle bolt | `1166` | `0xe602048e` | `0x00000000` | `50.0` (`0x42480000`) | `1.66667` (`0x3fd55556`) | `0.833333` (`0x3f555556`) |
-| Plasma Pistol bolt | `1522` | `0xe76605f2` | `0x00000000` | `0.0` (`0x00000000`) | `0.833333` (`0x3f555556`) | `0.5` (`0x3f000000`) |
+| Rocket | `933` | `0xe51903a5` | `0x00000000` | `0.0` (`0x00000000`) | `0.4` (`0x3eccccce`) | `0.333333` (`0x3eaaaaab`) |
+| Plasma Rifle bolt | `1166` | `0xe602048e` | `0x00000000` | `0.0` (`0x00000000`) | `1.66667` (`0x3fd55556`) | `0.833333` (`0x3f555556`) |
+| Plasma Pistol bolt | `1522` | `0xe76605f2` | `0x00000000` | `0.1` (`0x3dcccccd`) | `0.833333` (`0x3f555556`) | `0.5` (`0x3f000000`) |
 | Plasma Pistol charged | `1544` | `0xe77c0608` | `0x00000001` | `0.0` (`0x00000000`) | `0.5` (`0x3f000000`) | `0.333333` (`0x3eaaaaab`) |
-| Frag grenade | `1590` | `0xe7aa0636` | `0x00000002` | `10.0` (`0x41200000`) | `0.0` (`0x00000000`) | `0.0` (`0x00000000`) |
-| Plasma grenade | `1603` | `0xe7b70643` | `0x00000006` | `10.0` (`0x41200000`) | `0.0` (`0x00000000`) | `0.0` (`0x00000000`) |
+| Frag grenade | `1590` | `0xe7aa0636` | `0x00000002` | `1.0` (`0x3f800000`) | `0.0` (`0x00000000`) | `0.0` (`0x00000000`) |
+| Plasma grenade | `1603` | `0xe7b70643` | `0x00000006` | `1.0` (`0x3f800000`) | `0.0` (`0x00000000`) | `0.0` (`0x00000000`) |
 
 ### 2.3 Weapon, Projectile & Grenade `jpt!` Damage Table (`maps/bloodgulch.map`)
 
@@ -178,7 +182,7 @@ if (overflow > 0.0f && !(obj->damage_flags_hi & 0x08 /* cannot_die */)) {
   - **Trigger spread error (`trg`, stride `0x114`):** `trg+0x04..0x08` `rounds_per_second` min..max; `trg+0x10` `acceleration_time` (`0.1` s AR, `0.25` s PR); `trg+0x7c` `minimum_error` (rad) and `trg+0x80` `error_angle` lo (rad) — see §2.1 table.
 - **Plasma Pistol `trg[1]` charge:** Holding `primary_trigger` (`0x0800`) charges the overcharge projectile (`0xe77c0608`, `70.0` dmg, `jpt!+0x1c4 = 0x000a0003`, homing `proj+0x1ec = 0.575959` rad/s — see §2.5).
 - **Banshee Alt-Fire (`vehicles\banshee\mp_banshee gun`, `0xe55803e4`, `[Verified: haloceded.exe:0x004ae320, 0x004b03a0, 0x004b06f0, 0x004b08f0, 0x004b05a0; haloce.exe:0x004c48f0, 0x004c6970]`):** `trg[1]` uses `mag[0]` (`loaded_max = 1`, `reload_time = 0.0`, `fp_anim = -1`, **`chamber_time = 4.0` s at `mag_def+0x1c`**). Cycle: `11`-tick server auto-reload delay → `0x004b03a0` (`0x2b`, `0`-tick reload) → `0x004b06f0` (`rounds_loaded = 1`, sends **`0x2d`**) → `0x004b08f0` (`mag_state = 3`, **`120`-tick / `4.0 s` chamber timer** driving the 4-dot reticle recharge and blocking firing; `133` ticks / `4.43 s` total).
-- **`0x0d` wire `control_flags`:** `0x0040` (`action` / swap), `0x0080` (`melee`), `0x0400` (`reload`), `0x0800` (`primary_trigger`), `0x1000` (`secondary_trigger` / throw grenade), `0x2000` (`grenade`), `0x4000` (`exchange_weapon`).
+- **`0x0d` wire `control_flags`:** `0x0040` (`action` / swap), `0x0080` (`melee`), `0x0400` (`reload`), `0x0800` (`primary_trigger`), `0x1000` (`secondary_trigger` — weapon alt-fire, **not** grenade throw), `0x2000` (`grenade` / `throw_grenade`), `0x4000` (`exchange_weapon`).
 
 ### 2.5 Headshots (`coll+0x234`), Melee (`FUN_00521210` / `FUN_0051dc10`) & Grenade Fuses
 
@@ -207,6 +211,12 @@ if (overflow > 0.0f && !(obj->damage_flags_hi & 0x08 /* cannot_die */)) {
   - **Plasma (`0xe7b70643`):** Sticky attachment (`FUN_00521e90`) on `bipd`/`vehi`; `+0x1bc/+0x1c0` = **`2.0` s (`60` ticks, `0x40000000`)**.
   - **Chain detonation:** Explosion damage (`FUN_004db080`) applied to nearby un-detonated grenade projectiles reduces their fuse/vitality (`obj+0xe0 < 0.0f`), triggering immediate detonation via `FUN_004ad460` / `FUN_004e0200` on the same or next tick.
   - *(For throw velocity & swept ballistics, see [HALO_CE_PHYSICS_SPEC.md](../physics/HALO_CE_PHYSICS_SPEC.md) §7.)*
+
+> **Intentional Server UX Improvements vs. Retail (`server/`):**
+> - **Grenade forward spawn wall-clamp (`GRENADE_SPAWN_FORWARD_CLEARANCE = 0.05` wu):** Spawns thrown grenades `bipedRadius + 0.05` wu forward of the eye (outside the thrower's capsule), raycasting against world geometry to clamp `spawnOffset` back (`max(0.05, hit.t * desiredOffset - 0.05)`) and above `floorZ + 0.05` so grenades never clip through thin walls or floors when thrown point-blank.
+> - **6-tick thrower self-collision grace (`GRENADE_SELF_COLLISION_GRACE_TICKS = 6`, ~200 ms):** Ignores thrower self-collision for the first `6` ticks after release (instead of `1` tick for bullets) so throwing a grenade while sprinting forward never self-sticks or bounces off the thrower's own pill.
+> - **Plasma grenade ground-arming fallback (`PLASMA_GRENADE_MAX_UNARMED_TICKS = 90`, 3.0 s):** Guarantees that an un-stuck plasma grenade arms its `2.0 s` fuse after `90` ticks of flight/bouncing so a grenade sliding or bouncing endlessly on a steep slope can never become a dud.
+> - **Respawn timer `0x0c` cushion (`RESPAWN_TIMER_0C_CUSHION_TICKS = 2`):** Adds `+2` ticks (clamped to `9000`) to `0x0c` `respawn_timer_ticks` so the client's HUD countdown never hits `0` before the server's respawn packet arrives across minor network jitter.
 
 ---
 

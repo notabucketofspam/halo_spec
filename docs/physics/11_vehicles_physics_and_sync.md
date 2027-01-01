@@ -371,20 +371,20 @@ Confirmed string anchors in `haloceded.exe`:
 
 ---
 
-## 4. Network Synchronization (`0x05`, `0x09`, `0x1e`, `0x24`, `0x28`, `0x2a`)
+## 4. Network Synchronization (`0x05`, `0x09`, `0x1c`, `0x24`, `0x28`, `0x2a`)
 
 From [HALO_CE_NETWORK_SPEC.md](../network/HALO_CE_NETWORK_SPEC.md) §5.1–§5.4 and `haloceded.exe` string anchors:
 
 | ID | Header | Payload Fields | Role |
 | --- | --- | --- | --- |
-| `0x05` | `H_VEH` (`26`b+`time`) | `[boolean, locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2]` | Headered vehicle / physics update |
-| `0x08` | *(empty)* | `[player_index, object_index (biped), integer_large, object_index (parent/vehicle), ...]` | Player → biped / vehicle / weapon bind |
-| `0x09` | *(empty)* | `[object_index, boolean (is_exiting)]` (`10`b) | Unit vehicle enter / exit boolean sync |
+| `0x05` | `H_VEH` (`58`b: `seq`, `baseline_id`, `object_index`, `time`, `update_baseline`) | `[boolean (at_rest), locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2]` | Headered vehicle / physics update (unreliable `hf=1` incremental, upgraded to reliable `hf=0` full sync on baseline-dirty or rest transitions via `0x004deee0`) |
+| `0x08` | *(empty)* | `[player_index, object_index (biped), integer_large, object_index (parent/vehicle), ...]` | Player → biped / vehicle / weapon bind (spawn & late-join only; never sent mid-life) |
+| `0x09` | *(empty)* | `[object_index (biped, 9b), boolean (immediate_exit, 1b)]` (`10`b) | Unit vehicle **exit** (strictly exit — never sent on vehicle enter; `0` = animated `0x1b` exit, `1` = instant detach) |
 | `0x0a` | *(empty)* | `[player_index, sub_param, target, action_type (8/9=enter, 11=flip), seat_param, secondary]` (`87`b) | Player action event (enter / flip) |
-| `0x1e` | *(empty)* | `[definition_index, object_index, integer_medium, player_index, object_index, fixed_width_normal_8bit × 2, angular_velocity, integer_small, locality_reference_position, translational_velocity]` | Vehicle / object creation |
+| `0x1c` | *(empty)* | `[definition_index, object_index, integer_medium, player_index, object_index (parent), object_index × 4 (weapons), integer_small, point3d, fixed_width_normal_8bit × 2, translational_velocity, angular_velocity]` | Vehicle / unit-with-weapons creation (`FUN_00575810`; note **`0x1e`** is projectile/grenade creation, not vehicle creation) |
 | `0x24` | *(empty)* | `[local_player_update_sequence_number, update_id, object_index, locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2]` | Local player vehicle physics update |
-| `0x28` | `H_RPOS` (`15`b) | `[object_index, locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2]` | Remote player vehicle position & physics |
-| `0x2a` | `H_RP` (`18`b) | Same 7 action fields as `0x25` + `[object_index (vehicle), locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2]` | Vehicle-seated remote player update |
+| `0x28` | `H_RPOS` (`14`b) | `[object_index, locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2]` | Remote player vehicle position & physics |
+| `0x2a` | `H_RP` (`15`b) | Same 7 action fields as `0x25` + `[object_index (vehicle), locality_reference_position, translational_velocity, angular_velocity, fixed_width_normal_8bit × 2]` | Vehicle-seated remote player update |
 
 **Verified `haloceded.exe` Vehicle Sync Cadence Defaults (type `8` = `int32` ticks at `30 Hz`):**
 
@@ -397,8 +397,9 @@ From [HALO_CE_NETWORK_SPEC.md](../network/HALO_CE_NETWORK_SPEC.md) §5.1–§5.4
 
 **Verified `0x05` Unoccupied Vehicle Broadcast Scheduling & Delta Encoding (`[Verified: haloceded.exe:0x00524990, 0x00524430, 0x004d93e0]`):**
 - **Cadence & Immediate-Wake Predicate (`0x00524990`):** Returns `1` (send `0x05`) if `obj+0x0c` (`last_update_tick`) `== -1`, OR `game_time_globals->elapsed_ticks >= last_update_tick + vehicle_incremental_rate` (`4` ticks = `7.5 Hz`), OR **`*(uint8*)(obj + 0x524) == 1`** (set by `jpt!` impulse `0x00523c10` and vehicle-vs-vehicle collision `0x004f2a00`, bypassing the 4-tick throttle for an immediate next-tick broadcast).
-- **Packet Packing & Reliability (`0x00524430` → `0x004d93e0`):**
-  - When `use_new_vehicle_update_scheme` (`0x0059a425`) is non-zero and the vehicle has an active driver (`0x0051ec10`), incremental `0x05` (`param_4 == 1`) returns `0` (driven vehicles sync via `0x24`/`0x28`/`0x2a`).
+- **Packet Packing & Reliability (`0x004deee0`, `0x00524430` → `0x004d93e0`):**
+  - **Reliable `hf = 0` Transition Upgrade (`0x004deee0`):** `0x004deee0` upgrades `0x05` from an unreliable delta (`hf = 1`, `update_baseline = 0`) to a **reliable full sync (`hf = 0`, `update_baseline = 1`)** whenever `(vehi+0x10 & 0x04000000) != 0` (`network_baseline_dirty`) or on the first tick `at_rest` (`+0x10 & 0x20`) transitions to `1` (`+0x09 == 0`, setting `+0x09 = 1`). Subsequent parked ticks pack `hf = 1` deltas that emit `0` bits against the matching baseline.
+  - When `use_new_vehicle_update_scheme` (`0x0059a425`) is non-zero and the vehicle has an active driver (`0x0051ec10`), incremental `0x05` (`hf = 1`, `param_4 != 0`) returns `0` (driven vehicles sync via `0x24`/`0x28`/`0x2a`); full/baseline `0x05` (`hf = 0`, `param_4 == 0`) is not suppressed by this check.
   - Packs `at_rest = (uint8)((*(uint32*)(obj + 0x10) >> 5) & 1)` as the leading boolean, followed by `pos` (`+0x5c..0x64`), `vel` (`+0x68..0x70`), `ang_vel` (`+0x8c..0x94`), `forward` (`+0x74..0x7c`), and `up` (`+0x80..0x88`).
   - Delta-encodes against the baseline snapshot at `obj+0x528` via `0x004d93e0` on the **unreliable** incremental update stream (emitting `0` bits when unchanged at rest), clears `*(uint8*)(obj + 0x524) = 0`, and increments the 8-bit sequence counter `obj+0x527` (`0xff → 0`).
 
