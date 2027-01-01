@@ -124,7 +124,7 @@ import {
 const MAX_SLOTS = 16;
 const SLOT_FLAG_CONNECTED = 0x02; // Bit 1: pre-game 0x0e accepted
 const SLOT_FLAG_READY = 0x04; // Bit 2: map loaded / class 5 ready received
-const PEER_INACTIVITY_TIMEOUT_MS = 10_000;
+const PEER_INACTIVITY_TIMEOUT_MS = 15_000; // retail 0x3a98 ms
 
 interface ClientSlot {
   index: number;
@@ -1346,6 +1346,8 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       encodeServerInfo21({
         serverName: serverInfo.hostname,
         mapName: serverInfo.mapname,
+        variantName: world.gameVariant.name ?? world.gametype,
+        gameVariant: world.gameVariant,
         serverState,
         maxPlayers: serverInfo.maxplayers,
         flagsWord: serverInfo.password,

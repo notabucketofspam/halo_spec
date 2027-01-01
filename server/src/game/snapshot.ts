@@ -15,11 +15,15 @@
 
 import {
   NETWORK_OBJECT_INDEX_NONE,
+  encodeCtfScoreboard11,
   encodeItemCreate1f,
+  encodeKothScoreboard13,
   encodeMotd36,
+  encodeOddballScoreboard12,
   encodePlayerAdd07,
   encodePlayerStats15,
   encodePlayerUnitBind08,
+  encodeRaceScoreboard14,
   encodeRemotePlayerActionUpdate26,
   encodeSlayerScoreboard10,
   encodeUnitCreate1d,
@@ -294,13 +298,50 @@ export function buildInitialSnapshotPlan(
     }
   }
 
-  // 5. Gametype scoreboard (`0x10`: field 0 = teamScores, field 1 = playerScores)
+  // 5. Active gametype scoreboard (`0x10`–`0x14`)
   if (snapshotSteps >= 2) {
-    const { teamScores, playerScores } = world.getSlayerScores();
-    unicastPackets.push({
-      msgId: 0x10,
-      payload: encodeSlayerScoreboard10(teamScores, playerScores),
-    });
+    if (world.gametype === "ctf") {
+      unicastPackets.push({
+        msgId: 0x11,
+        payload: encodeCtfScoreboard11({
+          teamScores: [world.teamScores[0] ?? 0, world.teamScores[1] ?? 0],
+          flagState: 0,
+        }),
+      });
+    } else if (world.gametype === "oddball") {
+      const scores = world.getPlayerScoresSnapshot();
+      unicastPackets.push({
+        msgId: 0x12,
+        payload: encodeOddballScoreboard12({
+          scoresA: scores,
+          scoresB: scores,
+          scoresC: scores,
+        }),
+      });
+    } else if (world.gametype === "koth") {
+      unicastPackets.push({
+        msgId: 0x13,
+        payload: encodeKothScoreboard13({
+          scores: world.getPlayerScoresSnapshot(),
+          hillState: world.koth.hillState,
+        }),
+      });
+    } else if (world.gametype === "race") {
+      unicastPackets.push({
+        msgId: 0x14,
+        payload: encodeRaceScoreboard14({
+          laps: Array.from(world.race.laps),
+          bestLapTicks: Array.from(world.race.bestLapTicks),
+          checkpoints: Array.from(world.race.checkpointIndices),
+        }),
+      });
+    } else {
+      const { teamScores, playerScores } = world.getSlayerScores();
+      unicastPackets.push({
+        msgId: 0x10,
+        payload: encodeSlayerScoreboard10(teamScores, playerScores),
+      });
+    }
   }
 
   // 6. New player registration (`0x07` + `0x15`)

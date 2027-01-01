@@ -183,6 +183,7 @@ export const CTF_FLAG_CAPTURE_RADIUS = Math.fround(1.0); // 1.0 wu 3D sphere (`F
 export const CTF_FLAG_AUTO_RESET_TICKS = 511; // 0x1fe < (game_time - drop_tick) (`FUN_00463310`)
 export const KOTH_HILL_RADIUS = Math.fround(3.5);
 export const KOTH_SCORE_INTERVAL_TICKS = 150; // 5.0s at 30 Hz (`FUN_00465100`)
+export const KOTH_WIN_TICKS_PER_POINT = 1800; // 60.0s at 30 Hz per score_to_win point (`FUN_00465100`)
 export const KOTH_SCORE_TICKS_PER_SECOND = 30;
 export const KOTH_MOVING_HILL_INTERVAL_TICKS = 1800; // 0x708 = 60.0s (`0x004654e0`)
 export const KOTH_CONTESTED_STATE = 4;
@@ -2552,10 +2553,10 @@ export class WorldState {
     }
 
     // Step 4: Uncrouch headroom check (outputFlags & 4 in FUN_00510ff0).
-    // When crouchScale != 0 and crouch is released, verify standing-height clearance
-    // against ceiling geometry. If blocked, stay crouched and skip jump step.
+    // When startCrouchScale > 0 and crouch is released (including the final 1/6 -> 0 tick),
+    // verify standing-height clearance against ceiling geometry. If blocked, stay crouched and skip jump step.
     let crouchBlocked = false;
-    if (p.crouchScale !== 0 && !crouching && this.floorSampler) {
+    if (startCrouchScale > 0 && !crouching && this.floorSampler) {
       if (
         !this.floorSampler.hasStandingHeadroom(
           p.position,
@@ -3561,7 +3562,7 @@ export class WorldState {
     end: Vec3,
     victim: PlayerWorldState,
     extraRadius = 0,
-  ): { t: number; point: Vec3; isHead: boolean } | null {
+  ): { t: number; point: Vec3; isHead: boolean; hitRegion: "head" | "body" | "legs" } | null {
     const r = this.physics.bipedRadius + extraRadius;
     const h = this.getPillHeight(victim);
     const z0 = victim.position.z + r; // lower hemisphere center
@@ -3638,9 +3639,12 @@ export class WorldState {
       y: origin.y + dy * bestT,
       z: origin.z + dz * bestT,
     };
-    // Headshot classified against upper-sphere "head" material volume (coll+0x234)
+    // Headshot classified against upper-sphere "head" material volume (coll+0x234);
+    // lower third of biped capsule maps to `legs` material (0.8x body_mult).
     const isHead = hitPoint.z >= z1 - 0.05;
-    return { t: bestT, point: hitPoint, isHead };
+    const isLegs = !isHead && hitPoint.z < victim.position.z + h / 3;
+    const hitRegion: "head" | "body" | "legs" = isHead ? "head" : isLegs ? "legs" : "body";
+    return { t: bestT, point: hitPoint, isHead, hitRegion };
   }
 
   private applySplashDamage(
@@ -4072,6 +4076,7 @@ export class WorldState {
         t: number;
         point: Vec3;
         isHead: boolean;
+        hitRegion: "head" | "body" | "legs";
       } | null = null;
       const selfGraceTicks = isGrenade ? GRENADE_SELF_COLLISION_GRACE_TICKS : 1;
       for (const victim of this.players.values()) {
@@ -4080,7 +4085,7 @@ export class WorldState {
         if (proj.sourceVehicleId != null && victim.vehicleId === proj.sourceVehicleId) continue;
         const hit = this.rayCapsuleHit(prevPos, nextPos, victim);
         if (hit && (!bestUnitHit || hit.t < bestUnitHit.t)) {
-          bestUnitHit = { victim, t: hit.t, point: hit.point, isHead: hit.isHead };
+          bestUnitHit = { victim, t: hit.t, point: hit.point, isHead: hit.isHead, hitRegion: hit.hitRegion };
         }
       }
 
@@ -4258,7 +4263,7 @@ export class WorldState {
       }
 
       if (bestUnitHit) {
-        const { victim, point, isHead } = bestUnitHit;
+        const { victim, point, isHead, hitRegion } = bestUnitHit;
         if (isPlasma) {
           proj.stuckToPlayerIndex = victim.playerIndex;
           proj.stuckOffset = {
@@ -4296,37 +4301,37 @@ export class WorldState {
         }
 
         const dmgDef = proj.def.damageEffect;
-        const baseDmg = dmgDef ? dmgDef.lowerBound : 25.0;
-        const isUnshielded = victim.shieldVitality <= 1e-5;
-        const isLethalHeadshot =
-          isHead &&
-          proj.def.allowHeadshot === true &&
-          (proj.def.instantKillHeadshot === true || isUnshielded);
+        // FUN_004db080 direct-hit damage (scale = 1.0): lerp(upperMin, upperMax, rand01)
+        const baseDmg = dmgDef
+          ? dmgDef.upperMax > dmgDef.upperMin
+            ? dmgDef.upperMin + (dmgDef.upperMax - dmgDef.upperMin) * Math.random()
+            : dmgDef.upperMin > 0
+              ? dmgDef.upperMin
+              : dmgDef.lowerBound
+          : 25.0;
         const pSpeed = Math.hypot(proj.velocity.x, proj.velocity.y, proj.velocity.z) || 1;
         const damageDir: Vec3 = {
           x: proj.velocity.x / pSpeed,
           y: proj.velocity.y / pSpeed,
           z: proj.velocity.z / pSpeed,
         };
+        const isHeadshotEffect =
+          isHead &&
+          dmgDef !== undefined &&
+          (((dmgDef.flagsHi & 0x0002) !== 0 || dmgDef.isHeadshotInstantKill) ||
+            ((dmgDef.flagsHi & 0x0800) !== 0 || dmgDef.isMpDoubleHeadshot));
+        const bodyDamageMultiplier =
+          hitRegion === "legs" ? this.physics.legsBodyDamageMultiplier : 1.0;
 
-        if (isLethalHeadshot) {
-          this.applyDamage(victim, Math.max(baseDmg, 9999), {
-            bypassesShields: dmgDef?.bypassesShields,
-            cause: "headshot",
-            attackerIndex: proj.ownerIndex,
-            instantKill: true,
-            damageEffect: dmgDef,
-            damageDir,
-          });
-        } else {
-          this.applyDamage(victim, baseDmg, {
-            bypassesShields: dmgDef?.bypassesShields,
-            cause: "bullet",
-            attackerIndex: proj.ownerIndex,
-            damageEffect: dmgDef,
-            damageDir,
-          });
-        }
+        this.applyDamage(victim, baseDmg, {
+          bypassesShields: dmgDef?.bypassesShields,
+          cause: isHeadshotEffect ? "headshot" : "bullet",
+          attackerIndex: proj.ownerIndex,
+          damageEffect: dmgDef,
+          damageDir,
+          hitHead: isHead,
+          bodyDamageMultiplier,
+        });
 
         if (dmgDef && dmgDef.radiusMax > 0) {
           proj.dead = true;
@@ -4408,6 +4413,8 @@ export class WorldState {
       upperMin?: number;
       upperMax?: number;
       rng?: () => number;
+      hitHead?: boolean;
+      bodyDamageMultiplier?: number;
     },
   ): void {
     const effectiveDamage =
@@ -4437,7 +4444,8 @@ export class WorldState {
         ffShieldsOnly = true; // shields only
       } else if (ffMode === 3) {
         const isExplosive =
-          ((dmgDef?.flags ?? 0) & 0x20) !== 0 ||
+          ((dmgDef?.flagsHi ?? 0) & 0x20) !== 0 ||
+          dmgDef?.isExplosive === true ||
           cause === "grenade" ||
           cause === "rocket" ||
           cause === "splash";
@@ -4493,7 +4501,18 @@ export class WorldState {
       overflow = 0;
     }
     if (overflow > 0) {
-      p.bodyVitality -= overflow / cfg.maxBodyVitality;
+      const flagsHi = dmgDef?.flagsHi ?? 0;
+      const isHeadshotInstantKill =
+        Boolean(options?.hitHead) && ((flagsHi & 0x0002) !== 0 || dmgDef?.isHeadshotInstantKill === true);
+      if (isHeadshotInstantKill) {
+        // FUN_004dbd40: instant-kill headshot applies only to body damage after shields are depleted
+        p.bodyVitality = p.cannotDie ? 0 : -1;
+      } else {
+        const isMpDoubleHeadshot =
+          Boolean(options?.hitHead) && ((flagsHi & 0x0800) !== 0 || dmgDef?.isMpDoubleHeadshot === true);
+        const bodyMult = (options?.bodyDamageMultiplier ?? 1.0) * (isMpDoubleHeadshot ? 2.0 : 1.0);
+        p.bodyVitality -= (overflow * bodyMult) / cfg.maxBodyVitality;
+      }
       p.ticksSinceBodyDamage = 0;
     }
     // obj+0x107 & 8: cannotDie prevents death when bodyVitality drops below 0
@@ -4616,6 +4635,9 @@ export class WorldState {
           const withinGrace =
             this.svTkGraceTicks > 0 && this.gameTick - p.lastBetrayalTick < this.svTkGraceTicks && attackerObj.lastBetrayalTick >= 0 && this.gameTick - attackerObj.lastBetrayalTick < this.svTkGraceTicks;
           attackerObj.score -= 1;
+          if (isTeamGame && this.gametype === "slayer") {
+            this.teamScores[attackerObj.team] = (this.teamScores[attackerObj.team] ?? 0) - 1;
+          }
           if (!withinGrace) {
             attackerObj.betrayals += 1;
             attackerObj.lastBetrayalTick = this.gameTick;
@@ -4632,6 +4654,9 @@ export class WorldState {
         } else {
           attackerObj.kills += 1;
           attackerObj.score += 1;
+          if (isTeamGame && this.gametype === "slayer") {
+            this.teamScores[attackerObj.team] = (this.teamScores[attackerObj.team] ?? 0) + 1;
+          }
           if (growth > 0) {
             attackerObj.respawnPenaltyGrowth = Math.max(0, attackerObj.respawnPenaltyGrowth - growth);
           }
@@ -4707,6 +4732,9 @@ export class WorldState {
       } else {
         p.suicides += 1;
         p.score -= 1;
+        if (isTeamGame && this.gametype === "slayer") {
+          this.teamScores[p.team] = (this.teamScores[p.team] ?? 0) - 1;
+        }
       }
       p.recentAttackers = [];
 
@@ -4788,10 +4816,44 @@ export class WorldState {
     return weight;
   }
 
+  private spawnMatchesGametype(sp: MapSpawnPoint): boolean {
+    const engineId: Record<GametypeMode, number> = {
+      ctf: 1,
+      slayer: 2,
+      oddball: 3,
+      koth: 4,
+      race: 5,
+    };
+    const target = engineId[this.gametype];
+    const types = [sp.type0, sp.type1, sp.type2, sp.type3];
+    for (const t of types) {
+      if (t === target) return true;
+      if (t === 12) return true; // all_games
+      if (t === 13 && this.gametype !== "ctf") return true; // all_except_ctf
+      if (t === 14 && this.gametype !== "ctf" && this.gametype !== "race") return true; // all_except_race_and_ctf
+    }
+    return false;
+  }
+
   selectWeightedSpawnPoint(playerIndex: number, team: number): MapSpawnPoint {
-    let best: MapSpawnPoint = this.getSpawnPoint(playerIndex);
+    const isTeamGame = this.teamPlay || this.gameVariant.teams;
+    const byGametype = this.spawnPoints.filter((sp) => this.spawnMatchesGametype(sp));
+    let candidates: readonly MapSpawnPoint[];
+    if (isTeamGame) {
+      const byBoth = byGametype.filter((sp) => sp.teamIndex === team);
+      if (byBoth.length > 0) {
+        candidates = byBoth;
+      } else {
+        const byTeam = this.spawnPoints.filter((sp) => sp.teamIndex === team);
+        candidates = byTeam.length > 0 ? byTeam : byGametype.length > 0 ? byGametype : this.spawnPoints;
+      }
+    } else {
+      candidates = byGametype.length > 0 ? byGametype : this.spawnPoints;
+    }
+
+    let best: MapSpawnPoint = candidates[0] ? { ...candidates[0] } : this.getSpawnPoint(playerIndex);
     let bestScore = -1;
-    for (const sp of this.spawnPoints) {
+    for (const sp of candidates) {
       const w = this.scoreSpawnPoint(sp, playerIndex, team);
       const s = w * this.nextSpawnRand();
       if (s > bestScore) {
@@ -7392,7 +7454,25 @@ export class WorldState {
       const scoreToWin = this.gameVariant.scoreToWin;
       let reachedWin = false;
       if (scoreToWin > 0) {
-        if (this.gametype === "ctf" || this.teamPlay || this.gameVariant.teams) {
+        if (this.gametype === "koth") {
+          // FUN_00465100: KOTH win target is scoreToWin * 1800 ticks (1 point = 60s at 30 Hz)
+          const targetTicks = scoreToWin * KOTH_WIN_TICKS_PER_POINT;
+          if (this.teamPlay || this.gameVariant.teams) {
+            if (
+              (this.koth.teamControlTicks[0] ?? 0) >= targetTicks ||
+              (this.koth.teamControlTicks[1] ?? 0) >= targetTicks
+            ) {
+              reachedWin = true;
+            }
+          } else {
+            for (const ticks of this.koth.controlTicks.values()) {
+              if (ticks >= targetTicks) {
+                reachedWin = true;
+                break;
+              }
+            }
+          }
+        } else if (this.gametype === "ctf" || this.teamPlay || this.gameVariant.teams) {
           if ((this.teamScores[0] ?? 0) >= scoreToWin || (this.teamScores[1] ?? 0) >= scoreToWin) {
             reachedWin = true;
           }
@@ -7948,7 +8028,7 @@ export class WorldState {
     }
   }
 
-  private getPlayerScoresSnapshot(): number[] {
+  getPlayerScoresSnapshot(): number[] {
     const scores = new Array<number>(16).fill(0);
     for (const p of this.players.values()) {
       if (p.playerIndex >= 0 && p.playerIndex < 16) {
@@ -8040,6 +8120,9 @@ export class WorldState {
         p.oddballHoldTicks += 1;
         if (p.oddballHoldTicks % ODDBALL_SCORE_INTERVAL_TICKS === 0) {
           p.score += 1;
+          if (this.teamPlay || this.gameVariant.teams) {
+            this.teamScores[p.team] = (this.teamScores[p.team] ?? 0) + 1;
+          }
           this.pendingEvents.push({
             type: "gametype_event",
             gametype: "oddball",
@@ -8198,6 +8281,14 @@ export class WorldState {
         this.koth.hillState = KOTH_CONTESTED_STATE;
       } else if (occupants.length > 0) {
         this.koth.hillState = isTeamGame ? occupants[0].team + 1 : 1;
+        if (isTeamGame) {
+          const controllingTeam = occupants[0].team;
+          const teamTicks = (this.koth.teamControlTicks[controllingTeam] ?? 0) + 1;
+          this.koth.teamControlTicks[controllingTeam] = teamTicks;
+          if (teamTicks % KOTH_SCORE_INTERVAL_TICKS === 0) {
+            this.teamScores[controllingTeam] = (this.teamScores[controllingTeam] ?? 0) + 1;
+          }
+        }
         for (const p of occupants) {
           const ticks = (this.koth.controlTicks.get(p.playerIndex) ?? 0) + 1;
           this.koth.controlTicks.set(p.playerIndex, ticks);
@@ -8219,7 +8310,6 @@ export class WorldState {
               hillState: this.koth.hillState,
             });
           }
-          this.koth.teamControlTicks[p.team] = (this.koth.teamControlTicks[p.team] ?? 0) + 1;
         }
       } else {
         this.koth.hillState = 0;

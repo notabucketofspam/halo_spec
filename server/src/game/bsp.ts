@@ -69,6 +69,7 @@ export interface BipedPhysicsConfig {
   shieldRechargeDamageThreshold: number; // coll+0x108 (min damage to reset recharge delay)
   shieldRechargeDelayTicks: number; // Math.round(coll+0x10c * 30)
   shieldRechargeTimeTicks: number; // Math.round(coll+0x110 * 30)
+  legsBodyDamageMultiplier: number; // coll+0x234 `legs` material body_mult (+0x3c, 0.8)
 
   // bipd (`characters\cyborg_mp\cyborg_mp` or matg+0x164 entry +0x10)
   defaultAccelerationScale: number; // bipd+0x20
@@ -121,6 +122,7 @@ export const DEFAULT_BIPED_PHYSICS_CONFIG: BipedPhysicsConfig = {
   shieldRechargeDamageThreshold: 0.0,
   shieldRechargeDelayTicks: 180, // Math.round(6.0 * 30)
   shieldRechargeTimeTicks: 120, // Math.round(4.0 * 30)
+  legsBodyDamageMultiplier: Math.fround(0.8), // coll+0x234 `legs` material body_mult (+0x3c)
   defaultAccelerationScale: Math.fround(1.0),
   slopeDownScale: Math.fround(1.25),
   slopeUpScale: Math.fround(0.65),
@@ -3678,17 +3680,11 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
         DEFAULT_COMBAT_CONFIG.damageEffects["weapons\\plasma grenade\\explosion"];
     }
 
-    // Drive headshot eligibility from jpt!+0x1c4 category/flags when present
-    // (category 2 = melee, so non-melee high-damage precision effects allow headshots),
-    // retaining safe defaults for fallback configs without parsed flags.
-    const jptCategory = damageEffect?.category ?? 0;
-    const isMeleeEffect = damageEffect?.isMelee ?? false;
+    // Drive headshot flags strictly from jpt!+0x1c8 (`FUN_004dbd40`, HALO_CE_GAMEPLAY_SPEC.md §2.5):
+    // bit 1 (0x0002) = instant-kill headshot on body damage; bit 11 (0x0800) = 2x MP body headshot.
+    const instantKillHeadshot = Boolean(damageEffect?.isHeadshotInstantKill);
     const allowHeadshot =
-      !isMeleeEffect &&
-      (jptCategory === 5 || jptCategory === 6 || name === "weapons\\pistol\\bullet" || name === "weapons\\sniper rifle\\sniper bullet");
-    const instantKillHeadshot =
-      allowHeadshot &&
-      (jptCategory === 6 || (damageEffect !== undefined && damageEffect.upperMin >= 100) || name === "weapons\\sniper rifle\\sniper bullet");
+      instantKillHeadshot || Boolean(damageEffect?.isMpDoubleHeadshot);
 
     const def: ProjectileDef = {
       datum,
@@ -3985,6 +3981,7 @@ export function parseMapPhysicsConfig(buf: Buffer): BipedPhysicsConfig | null {
   let shieldRechargeDamageThreshold = d.shieldRechargeDamageThreshold;
   let shieldRechargeDelayTicks = d.shieldRechargeDelayTicks;
   let shieldRechargeTimeTicks = d.shieldRechargeTimeTicks;
+  let legsBodyDamageMultiplier = d.legsBodyDamageMultiplier;
   const collOff = resolveTagMetaOff(bipdMetaOff + 0x70, "coll", 0x114);
   if (collOff >= 0) {
     maxBodyVitality = readFinite(collOff + 0x08, maxBodyVitality);
@@ -3994,6 +3991,30 @@ export function parseMapPhysicsConfig(buf: Buffer): BipedPhysicsConfig | null {
     const timeSec = readFinite(collOff + 0x110, shieldRechargeTimeTicks / 30);
     shieldRechargeDelayTicks = Math.round(delaySec * 30);
     shieldRechargeTimeTicks = Math.round(timeSec * 30);
+    // Parse coll+0x234 materials reflexive (stride 0x48): +0x00 name[32], +0x3c body_mult
+    if (collOff + 0x23c <= buf.length) {
+      const matCount = buf.readUInt32LE(collOff + 0x234);
+      const matPtr = buf.readUInt32LE(collOff + 0x238);
+      if (matCount > 0 && matCount <= 64 && matPtr !== 0) {
+        const matBase = ctx.tagPtrToOff(matPtr);
+        if (matBase >= 0) {
+          for (let m = 0; m < matCount; m++) {
+            const mo = matBase + m * 0x48;
+            if (mo + 0x48 > buf.length) break;
+            let nameEnd = mo;
+            while (nameEnd < mo + 32 && buf[nameEnd] !== 0) nameEnd++;
+            const matName = buf.toString("ascii", mo, nameEnd).toLowerCase();
+            if (matName === "legs") {
+              const mult = readFinite(mo + 0x3c, legsBodyDamageMultiplier);
+              if (mult > 0) {
+                legsBodyDamageMultiplier = mult;
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
   }
 
   return {
@@ -4020,6 +4041,7 @@ export function parseMapPhysicsConfig(buf: Buffer): BipedPhysicsConfig | null {
     shieldRechargeDamageThreshold,
     shieldRechargeDelayTicks,
     shieldRechargeTimeTicks,
+    legsBodyDamageMultiplier,
     defaultAccelerationScale: readFinite(bipdMetaOff + 0x20, d.defaultAccelerationScale),
     slopeDownScale: readFinite(bipdMetaOff + 0x364, d.slopeDownScale),
     slopeUpScale: readFinite(bipdMetaOff + 0x370, d.slopeUpScale),

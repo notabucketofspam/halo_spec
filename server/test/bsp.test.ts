@@ -54,7 +54,7 @@ describe("Blood Gulch sbsp floor height sampler", () => {
 
   it("updates WorldState floorZ when moving onto lower canyon terrain", () => {
     assert.ok(sampler);
-    const world = new WorldState(sampler);
+    const world = new WorldState(sampler, { debugSpawn: true });
     const p = world.spawnPlayer(0, "Red1", 0);
     assert.ok(
       Math.abs(p.floorZ - 1.70473) < 0.001,

@@ -166,7 +166,7 @@ describe("Phase 11B: game_variant flags & friendlyFire", () => {
     assert.ok(p.camoTimer > 100000);
   });
 
-  it("enforces all 4 friendlyFire modes (0 off, 1 on, 2 shields only, 3 explosives jpt.flags & 0x20 only)", () => {
+  it("enforces all 4 friendlyFire modes (0 off, 1 on, 2 shields only, 3 explosives jpt.flagsHi & 0x20 only)", () => {
     const bulletDmg: DamageEffectDef = {
       datum: 1,
       tagIndex: 1,
@@ -174,15 +174,27 @@ describe("Phase 11B: game_variant flags & friendlyFire", () => {
       radiusMin: 0,
       radiusMax: 0,
       flags: 0x00,
+      category: 0,
+      isMelee: false,
+      flagsHi: 0x00,
+      bypassesShields: false,
+      isHeadshotInstantKill: false,
+      isExplosive: false,
+      isMpDoubleHeadshot: false,
       lowerBound: 50,
       upperMin: 50,
       upperMax: 50,
-      category: 0,
       instantaneousAcceleration: 0,
-      vehiclePassThrough: 0,
+      vehiclePassthrough: 0,
       activeCamoDamage: 0,
     };
-    const explosiveDmg: DamageEffectDef = { ...bulletDmg, datum: 2, name: "rocket", flags: 0x20 };
+    const explosiveDmg: DamageEffectDef = {
+      ...bulletDmg,
+      datum: 2,
+      name: "rocket",
+      flagsHi: 0x20,
+      isExplosive: true,
+    };
 
     // Mode 0: off
     const w0 = new WorldState(null, { teamPlay: true, gameVariant: { teams: true, friendlyFire: 0 } });
@@ -209,7 +221,7 @@ describe("Phase 11B: game_variant flags & friendlyFire", () => {
     assert.equal(b2.bodyVitality, 1.0);
     assert.equal(b2.dead, false);
 
-    // Mode 3: explosives (jpt.flags & 0x20) only
+    // Mode 3: explosives (jpt.flagsHi & 0x20) only
     const w3 = new WorldState(null, { teamPlay: true, gameVariant: { teams: true, friendlyFire: 3 } });
     const a3 = w3.spawnPlayer(0, "A", 0);
     const b3 = w3.spawnPlayer(1, "B", 0);
