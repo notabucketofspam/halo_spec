@@ -2345,7 +2345,12 @@ export class WorldState {
       let bestWalkable: PillHit | null = null;
       let bestScore = -Infinity;
       let bestIsClimbable = false;
+      let syntheticFallback: PillHit | null = null;
       for (const hit of lastHits) {
+        if (hit.source === "synthetic_up") {
+          syntheticFallback = hit;
+          continue;
+        }
         const isClimbable = ((hit.surfaceFlags ?? 0) & SURFACE_FLAG_CLIMBABLE) !== 0;
         if (isClimbable) {
           const pushDot = desiredDirX * hit.nx + desiredDirY * hit.ny;
@@ -2374,6 +2379,9 @@ export class WorldState {
           bestWalkable = hit;
           bestIsClimbable = isClimbable;
         }
+      }
+      if (!bestWalkable && syntheticFallback) {
+        bestWalkable = syntheticFallback;
       }
 
       if (bestWalkable) {

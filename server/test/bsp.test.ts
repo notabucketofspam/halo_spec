@@ -4,6 +4,7 @@ import {
   DEFAULT_BIPED_RADIUS,
   DEFAULT_GROUND_EPSILON,
   DEFAULT_MAX_WALKABLE_NORMAL_Z,
+  DEFAULT_STANDING_HEIGHT,
   SURFACE_FLAG_TWO_SIDED,
   SbspFloorSampler,
   buildSceneryTransform,
@@ -633,5 +634,232 @@ describe("Coll BSP transforms, two_sided culling & world-space Minkowski swept p
         `${label}: snagged instead of sliding around coll hull (totalSlide=${totalSlide.toFixed(3)})`,
       );
     }
+  });
+
+  it("no-phantom-hit guard: walking across open Blood Gulch terrain hits only sbsp (never distant scen or vehi)", () => {
+    const mapPath = path.resolve(process.cwd(), "../maps/bloodgulch.map");
+    if (!fs.existsSync(mapPath)) return;
+    const sampler = SbspFloorSampler.fromMapFile(mapPath);
+    const world = new WorldState(sampler);
+    assert.ok(world.getAllVehicles().length > 0, "expected Blood Gulch vehicles to be spawned");
+
+    const p = world.spawnPlayer(0, "OpenTerrainWalker", 0);
+    // Open valley floor far from any boulder, tree, or parked vehicle
+    const startX = 60.0;
+    const startY = -110.0;
+    const fl = sampler.sampleFloor(startX, startY, 5.0);
+    assert.ok(fl && fl.source === "sbsp");
+    p.position = { x: Math.fround(startX), y: Math.fround(startY), z: Math.fround(fl.z) };
+    p.prevPosition = { ...p.position };
+    p.floorZ = fl.z;
+    p.groundNx = fl.nx;
+    p.groundNy = fl.ny;
+    p.groundNz = fl.nz;
+    p.airborne = false;
+    p.yaw = 0;
+    p.digitalThrottle = { forward: true, back: false, left: false, right: false };
+
+    const dynVehs = world.getAllVehicles().map((v) => {
+      const fx = v.forward.x;
+      const fy = v.forward.y;
+      const fz = v.forward.z;
+      const ux = v.up.x;
+      const uy = v.up.y;
+      const uz = v.up.z;
+      const lx = uy * fz - uz * fy;
+      const ly = uz * fx - ux * fz;
+      const lz = ux * fy - uy * fx;
+      return {
+        objectId: v.objectIndex,
+        position: v.position,
+        forward: v.forward,
+        left: { x: lx, y: ly, z: lz },
+        up: v.up,
+        boundingRadius: v.def.collBoundingRadius ?? 2.5,
+        triangles: v.def.collTriangles ?? [],
+      };
+    });
+
+    let sawSbspHit = false;
+    for (let tick = 0; tick < 60; tick++) {
+      const prev = { ...p.position };
+      const disp = {
+        x: Math.fround(p.vx - Math.fround(p.groundNx * 0.0078125)),
+        y: Math.fround(p.vy - Math.fround(p.groundNy * 0.0078125)),
+        z: Math.fround(p.vz - Math.fround(p.groundNz * 0.0078125)),
+      };
+      const sweep = sampler.resolvePillCollisionSwept(
+        prev,
+        disp,
+        DEFAULT_BIPED_RADIUS,
+        DEFAULT_STANDING_HEIGHT,
+        true,
+        undefined,
+        undefined,
+        dynVehs,
+      );
+      for (const h of sweep.hits) {
+        if (h.source === "sbsp") sawSbspHit = true;
+        assert.ok(
+          !h.source?.startsWith("scen:") && !h.source?.startsWith("vehi"),
+          `tick ${tick}: phantom hit against distant object ${h.source} at (${prev.x.toFixed(2)}, ${prev.y.toFixed(2)})`,
+        );
+      }
+      world.tick();
+    }
+    assert.equal(sawSbspHit, true, "expected open terrain walk to hit sbsp");
+    assert.ok(p.position.x - startX > 3.5, "expected smooth forward progress across open terrain");
+  });
+
+  it("scenery Z-parity: biped resting on Blood Gulch boulders matches queryMassPointSphereContact within 1e-3 wu and holds steady over 30 ticks", () => {
+    const mapPath = path.resolve(process.cwd(), "../maps/bloodgulch.map");
+    if (!fs.existsSync(mapPath)) return;
+    const sampler = SbspFloorSampler.fromMapFile(mapPath);
+    const world = new WorldState(sampler);
+
+    const findMassPointZ = (x: number, y: number, topZ: number): number => {
+      let hitZ: number | null = null;
+      for (let z = topZ + 1.0; z >= topZ - 2.0; z -= 0.01) {
+        if (sampler.queryMassPointSphereContact({ x, y, z: z + DEFAULT_BIPED_RADIUS }, DEFAULT_BIPED_RADIUS)) {
+          hitZ = z;
+          break;
+        }
+      }
+      assert.notEqual(hitZ, null, `expected mass-point contact at (${x}, ${y})`);
+      let lo = hitZ!;
+      let hi = lo + 0.01;
+      for (let i = 0; i < 30; i++) {
+        const mid = 0.5 * (lo + hi);
+        if (sampler.queryMassPointSphereContact({ x, y, z: mid + DEFAULT_BIPED_RADIUS }, DEFAULT_BIPED_RADIUS)) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      return lo;
+    };
+
+    // Sloped and crown points on boulder_crouch[1], boulder_doublewide[2], and boulder_crouch[7]
+    const testPoints: Array<{ label: string; x: number; y: number; topZ: number }> = [
+      { label: "boulder_crouch[1] crown", x: 49.0, y: -81.38, topZ: 0.7 },
+      { label: "boulder_doublewide[2] sloped top", x: 44.18, y: -69.71, topZ: 1.6 },
+      { label: "boulder_crouch[7] tilted top", x: 85.85, y: -150.11, topZ: 0.6 },
+    ];
+
+    for (const pt of testPoints) {
+      const p = world.spawnPlayer(0, "RockStander", 0);
+      p.position = { x: Math.fround(pt.x), y: Math.fround(pt.y), z: Math.fround(pt.topZ + 0.4) };
+      p.prevPosition = { ...p.position };
+      p.vx = 0;
+      p.vy = 0;
+      p.vz = 0;
+      p.airborne = true;
+      p.digitalThrottle = { forward: false, back: false, left: false, right: false };
+
+      for (let t = 0; t < 80; t++) {
+        world.stepPlayer(0);
+      }
+
+      const settledZ = p.position.z;
+      const mpZ = findMassPointZ(p.position.x, p.position.y, pt.topZ);
+      assert.ok(
+        Math.abs(settledZ - mpZ) < 1e-3,
+        `${pt.label}: settledZ=${settledZ.toFixed(5)} vs queryMassPointSphereContact=${mpZ.toFixed(5)} (diff=${(settledZ - mpZ).toFixed(5)})`,
+      );
+
+      for (let t = 0; t < 30; t++) {
+        world.stepPlayer(0);
+        assert.equal(p.airborne, false, `${pt.label} tick ${t}: expected grounded`);
+        assert.ok(
+          Math.abs(p.position.z - settledZ) < 1e-4,
+          `${pt.label} tick ${t}: vertical bounce |Δz|=${Math.abs(p.position.z - settledZ).toFixed(6)}`,
+        );
+      }
+    }
+  });
+
+  it("vehicle top-surface: biped standing on parked Blood Gulch Warthog holds steady Z over 30 ticks", () => {
+    const mapPath = path.resolve(process.cwd(), "../maps/bloodgulch.map");
+    if (!fs.existsSync(mapPath)) return;
+    const sampler = SbspFloorSampler.fromMapFile(mapPath);
+    const world = new WorldState(sampler);
+
+    const warthog = world.getAllVehicles().find((v) => v.def.name.toLowerCase().includes("mp_warthog"));
+    assert.ok(warthog, "expected a parked mp_warthog on Blood Gulch");
+
+    // Test both center roof (localFwd=0) and sloped hood (localFwd=+0.8)
+    for (const localFwd of [0.0, 0.8]) {
+      const p = world.spawnPlayer(0, "HogStander", 0);
+      const px = warthog.position.x + warthog.forward.x * localFwd;
+      const py = warthog.position.y + warthog.forward.y * localFwd;
+      p.position = { x: Math.fround(px), y: Math.fround(py), z: Math.fround(warthog.position.z + 1.5) };
+      p.prevPosition = { ...p.position };
+      p.vx = 0;
+      p.vy = 0;
+      p.vz = 0;
+      p.airborne = true;
+      p.digitalThrottle = { forward: false, back: false, left: false, right: false };
+
+      for (let t = 0; t < 80; t++) {
+        world.stepPlayer(0);
+      }
+      assert.equal(p.airborne, false, `Warthog localFwd=${localFwd}: expected grounded on top surface`);
+      assert.ok(
+        p.position.z > warthog.position.z + 0.1,
+        `Warthog localFwd=${localFwd}: expected biped above vehicle COM (${p.position.z.toFixed(3)} vs ${warthog.position.z.toFixed(3)})`,
+      );
+
+      const settledZ = p.position.z;
+      for (let t = 0; t < 30; t++) {
+        world.stepPlayer(0);
+        assert.equal(p.airborne, false, `Warthog localFwd=${localFwd} tick ${t}: expected airborne === false`);
+        assert.ok(
+          Math.abs(p.position.z - settledZ) < 1e-4,
+          `Warthog localFwd=${localFwd} tick ${t}: |Δz|=${Math.abs(p.position.z - settledZ).toFixed(6)}`,
+        );
+      }
+    }
+  });
+
+  it("scenery side-slide: walking into and strafing along a tilted Blood Gulch boulder slides monotonically without snagging", () => {
+    const mapPath = path.resolve(process.cwd(), "../maps/bloodgulch.map");
+    if (!fs.existsSync(mapPath)) return;
+    const sampler = SbspFloorSampler.fromMapFile(mapPath);
+    const world = new WorldState(sampler);
+
+    // Approach tilted boulder_crouch[7] at (85.80, -150.08) from the -X side, then strafe left (+Y) along its flank
+    const p = world.spawnPlayer(0, "SideSlider", 0);
+    const startX = 83.8;
+    const startY = -150.3;
+    const fl = sampler.sampleFloor(startX, startY, 2.0);
+    assert.ok(fl);
+    p.position = { x: Math.fround(startX), y: Math.fround(startY), z: Math.fround(fl.z) };
+    p.prevPosition = { ...p.position };
+    p.floorZ = fl.z;
+    p.groundNx = fl.nx;
+    p.groundNy = fl.ny;
+    p.groundNz = fl.nz;
+    p.airborne = false;
+    p.yaw = 0; // facing +X into the boulder
+    // Hold forward + left strafe to press into the side and slide along +Y
+    p.digitalThrottle = { forward: true, back: false, left: true, right: false };
+
+    let stalledTicks = 0;
+    let totalYSlide = 0;
+    for (let tick = 0; tick < 50; tick++) {
+      const prevY = p.position.y;
+      world.stepPlayer(0);
+      const dy = p.position.y - prevY;
+      assert.ok(
+        dy >= -1e-4,
+        `tick ${tick}: non-monotonic reverse slide dy=${dy.toFixed(5)} along tilted boulder side`,
+      );
+      if (tick >= 5 && dy < 0.005) {
+        stalledTicks++;
+      }
+      totalYSlide += dy;
+    }
+    assert.equal(stalledTicks, 0, `snagged along tilted boulder side for ${stalledTicks} ticks`);
+    assert.ok(totalYSlide > 1.5, `expected smooth monotonic +Y slide (got ${totalYSlide.toFixed(3)} wu)`);
   });
 });
