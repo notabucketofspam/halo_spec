@@ -66,9 +66,11 @@ describe("Playtest Round 5 fixes (#4 animated 0x09 exit, #2 safe-exit wall fallb
     assert.equal(p.vehicleId, veh.id);
     assert.equal(p.seatIndex, 0);
 
-    // Release E for 1 tick
+    // Release E and wait out post-enter cooldown
     p.controlFlags = 0;
-    world.stepPlayer(0);
+    for (let i = 0; i < 15; i++) {
+      world.stepPlayer(0);
+    }
     world.drainEvents();
 
     // Press E to begin voluntary animated exit

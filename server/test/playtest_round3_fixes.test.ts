@@ -93,9 +93,11 @@ describe("Playtest Round 3 Fixes", () => {
     );
     assert.notEqual(p.vehicleId, null);
 
-    // Release E for one tick, then press E (0x4040) to exit
+    // Release E and wait out post-enter cooldown, then press E (0x4040) to exit
     p.controlFlags = 0;
-    world.stepPlayer(0);
+    for (let i = 0; i < 15; i++) {
+      world.stepPlayer(0);
+    }
     world.drainEvents();
 
     p.controlFlags = CONTROL_FLAG_ACTION | CONTROL_FLAG_EXCHANGE_WEAPON;

@@ -181,9 +181,11 @@ describe("Vehicle runtime simulation", () => {
     assert.equal(p.seatIndex, 0);
     assert.equal(veh.occupants[0], 0);
 
-    // Release then press action again to start animated 0x1b exit.
+    // Release E, wait out post-enter cooldown, then press action again to start animated 0x1b exit.
     p.controlFlags = 0;
-    world.stepPlayer(0);
+    for (let i = 0; i < 15; i++) {
+      world.stepPlayer(0);
+    }
     p.controlFlags = CONTROL_FLAG_ACTION;
     world.stepPlayer(0);
     assert.equal(p.vehicleId, veh.id, "player remains attached during 0x1b exit animation");
@@ -1959,15 +1961,17 @@ describe("Mass-point rigid-body vehicle solver (haloceded.exe 30 Hz parity)", ()
       "already-synced atRest Warthog with zero movement must not emit a redundant 0x05 on exit",
     );
 
-    // Re-enter and apply forward throttle -> must wake via flags & 0x01
+    // Re-enter after post-exit cooldown and apply forward throttle -> must wake via flags & 0x01
     driver.position = { x: hog.position.x, y: hog.position.y, z: hog.position.z };
-    world.applyInput(0, { updateId: 10, controlFlags: 0 });
-    world.stepPlayer(0);
-    world.applyInput(0, { updateId: 11, controlFlags: CONTROL_FLAG_ACTION });
+    for (let t = 0; t < 15; t++) {
+      world.applyInput(0, { updateId: (10 + t) & 0x3f, controlFlags: 0 });
+      world.stepPlayer(0);
+    }
+    world.applyInput(0, { updateId: 25, controlFlags: CONTROL_FLAG_ACTION });
     world.stepPlayer(0);
     assert.equal(driver.vehicleId, hog.id);
     world.applyInput(0, {
-      updateId: 12,
+      updateId: 26,
       controlFlags: 0,
       digitalThrottle: { forward: true, back: false, left: false, right: false },
     });

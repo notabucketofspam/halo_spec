@@ -26,6 +26,7 @@ import {
   encodeVehicleCreate1c,
   encodeVehicleCreate1e,
   encodeWeaponCreate20,
+  resolvePlayerArmorChangeColors,
 } from "./messages.js";
 import type { PlayerWorldState, WorldState } from "./world.js";
 
@@ -89,6 +90,7 @@ export function buildInitialSnapshotPlan(
   playerTeam: number,
   motdText: string,
   snapshotSteps = 7,
+  playerColor = 0,
 ): InitialSnapshotPlan {
   const unicastPackets: SnapshotPacket[] = [];
   const broadcastPackets: SnapshotPacket[] = [];
@@ -173,6 +175,11 @@ export function buildInitialSnapshotPlan(
         payload: encodeUnitCreate1d({
           objectIndex: existing.objectIndex,
           playerIndex: existing.playerIndex + 1,
+          changeColors: resolvePlayerArmorChangeColors(
+            existing.colorIndex,
+            existing.team,
+            world.teamPlay,
+          ),
           position: existing.position,
           velocity: { x: 0, y: 0, z: 0 },
           grenades: existing.grenadeCounts,
@@ -297,7 +304,7 @@ export function buildInitialSnapshotPlan(
   }
 
   // 6. New player registration (`0x07` + `0x15`)
-  const spawned = world.spawnPlayer(joiningSlotIndex, playerName, playerTeam);
+  const spawned = world.spawnPlayer(joiningSlotIndex, playerName, playerTeam, playerColor);
   const newNetPlayerIndex = spawned.playerIndex + 1;
   if (snapshotSteps >= 3) {
     broadcastPackets.push({
@@ -330,6 +337,11 @@ export function buildInitialSnapshotPlan(
       payload: encodeUnitCreate1d({
         objectIndex: spawned.objectIndex,
         playerIndex: newNetPlayerIndex,
+        changeColors: resolvePlayerArmorChangeColors(
+          spawned.colorIndex,
+          spawned.team,
+          world.teamPlay,
+        ),
         position: spawned.position,
         velocity: { x: 0, y: 0, z: 0 },
         grenades: spawned.grenadeCounts,

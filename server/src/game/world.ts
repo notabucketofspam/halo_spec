@@ -140,6 +140,7 @@ export const VEHICLE_CONTACT_TIMER_TICKS = 60;
 export const MAX_VEHICLE_STEP_UP = Math.fround(0.35); // max vertical floor jump (wu/tick) a vehicle can climb
 export const VEHICLE_EXIT_ANIM_TICKS = 18; // ~0.6s matching Halo CE 0x1b seat-exit animation length (`haloceded.exe:0x005173b0`)
 export const VEHICLE_EXIT_GRACE_TICKS = 15; // 0.5s grace so exiting a moving vehicle skips push-impulse re-hit
+export const VEHICLE_ACTION_COOLDOWN_TICKS = 15; // 0.5s post-enter / post-exit cooldown preventing back-to-back E toggles
 export const VEHICLE_OVERTURNED_EJECT_TICKS = 4; // ~133 ms grace hysteresis before overturned auto-eject (0x09 immediate_exit=1)
 export const DAMAGE_IMPULSE_LIFT_Z = Math.fround(0.45); // 0x3ee66666 (FUN_004dc790)
 export const DAMAGE_IMPULSE_MIN_ACCEL = Math.fround(0.0001);
@@ -1119,6 +1120,7 @@ export interface PlayerWorldState {
   playerIndex: number;
   name: string;
   team: number;
+  colorIndex: number; // player+0x60: 0..17 FFA profile armor color index (from CH0 0x0e color0)
   objectIndex: number;
   position: Vec3;
   floorZ: number;
@@ -1180,6 +1182,7 @@ export interface PlayerWorldState {
   vehicleId: number | null; // obj+0x11c
   seatIndex: number; // obj+0x2f0 (-1 when unseated)
   vehicleExitAnimTicks: number; // >0 while playing 0x1b exit animation (still attached until 0)
+  vehicleActionCooldownTicks: number; // >0 during post-enter / post-exit E-key cooldown
   lastVehicleId: number | null; // unit+0x32c (written on exit for 90-tick anti-splatter grace)
   lastVehicleExitTick: number; // unit+0x330 (gameTick written on exit)
   lastVehicleContactId: number | null; // obj+0x4d4
@@ -1650,11 +1653,15 @@ export class WorldState {
     return { x: pt.x, y: pt.y, z: pt.z };
   }
 
-  spawnPlayer(playerIndex: number, name: string, team: number): PlayerWorldState {
+  spawnPlayer(playerIndex: number, name: string, team: number, colorIndex = 0): PlayerWorldState {
     const existing = this.players.get(playerIndex);
     if (existing) {
       return existing;
     }
+    const normalizedColor =
+      Number.isFinite(colorIndex) && colorIndex >= 0 && colorIndex !== 0xffff
+        ? Math.min(17, Math.trunc(colorIndex))
+        : 0;
     const spawnPt = this.debugSpawn
       ? this.getSpawnPoint(playerIndex)
       : this.selectWeightedSpawnPoint(playerIndex, team);
@@ -1672,6 +1679,7 @@ export class WorldState {
       playerIndex,
       name,
       team,
+      colorIndex: normalizedColor,
       objectIndex: this.allocateObjectIndex(),
       position: spawnPos,
       floorZ: spawnPos.z,
@@ -1734,6 +1742,7 @@ export class WorldState {
       vehicleId: null,
       seatIndex: -1,
       vehicleExitAnimTicks: 0,
+      vehicleActionCooldownTicks: 0,
       lastVehicleId: null,
       lastVehicleExitTick: -1,
       lastVehicleContactId: null,
@@ -1912,6 +1921,9 @@ export class WorldState {
       if (p.vehicleExitGraceTicks === 0) {
         p.vehicleExitGraceVehicleId = null;
       }
+    }
+    if (p.vehicleActionCooldownTicks > 0) {
+      p.vehicleActionCooldownTicks -= 1;
     }
 
     const wasInVehicle = p.vehicleId !== null;
@@ -4857,6 +4869,7 @@ export class WorldState {
     p.vehicleId = null;
     p.seatIndex = -1;
     p.vehicleExitAnimTicks = 0;
+    p.vehicleActionCooldownTicks = 0;
     p.lastVehicleContactId = null;
     p.lastVehicleContactTimer = 0;
 
@@ -5139,9 +5152,14 @@ export class WorldState {
         z: Math.fround(veh.position.z + fz * o.x + lz * o.y + uz * o.z),
       };
     } else {
-      // Standard driver/passenger side offset (+left for driver, -left for right-side passenger)
+      // Standard driver/passenger side offset (+left for Warthog/Scorpion driver,
+      // -left / right side for Ghost driver and right-side passengers).
       const label = `${seat?.label ?? ""} ${seat?.marker ?? ""}`.toLowerCase();
-      const sideSign = label.includes("passenger") && !label.includes("lf") && !label.includes("lb") ? -1 : 1;
+      const isRightExit =
+        label.includes("g-driver") ||
+        label.includes("ghost") ||
+        (label.includes("passenger") && !label.includes("lf") && !label.includes("lb"));
+      const sideSign = isRightExit ? -1 : 1;
       exitOrigin = {
         x: Math.fround(veh.position.x + lx * (1.2 * sideSign)),
         y: Math.fround(veh.position.y + ly * (1.2 * sideSign)),
@@ -5216,6 +5234,7 @@ export class WorldState {
     p.vehicleId = null;
     p.seatIndex = -1;
     p.vehicleExitAnimTicks = 0;
+    p.vehicleActionCooldownTicks = VEHICLE_ACTION_COOLDOWN_TICKS;
     p.digitalThrottle = { forward: false, back: false, left: false, right: false };
     p.airborne = true;
     return exitPosition;
@@ -5252,8 +5271,9 @@ export class WorldState {
    */
   handleVehicleAction(p: PlayerWorldState): boolean {
     if (p.vehicleId !== null) {
-      // Ignore duplicate E presses while the 0x1b exit animation is already playing.
-      if (p.vehicleExitAnimTicks > 0) {
+      // Ignore duplicate E presses while the 0x1b exit animation is playing
+      // or during the post-enter cooldown window.
+      if (p.vehicleExitAnimTicks > 0 || p.vehicleActionCooldownTicks > 0) {
         return true;
       }
       const prevVehicleId = p.vehicleId;
@@ -5316,6 +5336,11 @@ export class WorldState {
       return true;
     }
 
+    // Block immediate re-entry during post-exit cooldown.
+    if (p.vehicleActionCooldownTicks > 0) {
+      return false;
+    }
+
     // Select the nearest unoccupied enterable seat across all vehicles within interaction range.
     let bestVeh: VehicleWorldState | null = null;
     let bestSeat = -1;
@@ -5363,6 +5388,7 @@ export class WorldState {
     bestVeh.prevSimulatedUpdateId = p.prevUpdateId;
     p.vehicleId = bestVeh.id;
     p.seatIndex = bestSeat;
+    p.vehicleActionCooldownTicks = VEHICLE_ACTION_COOLDOWN_TICKS;
     p.position = { x: bestVeh.position.x, y: bestVeh.position.y, z: bestVeh.position.z };
     p.vx = bestVeh.velocity.x;
     p.vy = bestVeh.velocity.y;

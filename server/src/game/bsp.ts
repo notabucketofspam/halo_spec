@@ -3080,6 +3080,91 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
     return physDef;
   };
 
+  // Parse cyborg biped default root Z (`mod2` node 0) and `antr` vehicle seat exit
+  // animation final root-node displacements so `seat.exitOffset` matches
+  // `haloceded.exe:0x0051e5d0` / `0x0051bcd0` (`veh.pos + R_veh * (marker + animLastRoot - (0,0,rootZ))`).
+  let cyborgRootZ = 0.3944;
+  const cyborgExitAnimRoots = new Map<string, Vec3>();
+  for (let t = 0; t < tagCount; t++) {
+    const tEnt = indexOffset + 0x28 + t * 0x20;
+    if (tEnt + 0x18 > buf.length) break;
+    const tCls = readTagId(buf, tEnt);
+    if (tCls !== "bipd" && tCls !== "antr") continue;
+    const tName = readTagName(tagPtrToOff(buf.readUInt32LE(tEnt + 0x10))).toLowerCase();
+    if (!tName.includes("cyborg")) continue;
+    const tMeta = tagPtrToOff(buf.readUInt32LE(tEnt + 0x14));
+    if (tCls === "bipd" && tName.includes("cyborg_mp") && tMeta >= 0 && tMeta + 0x38 <= buf.length) {
+      const mDatum = buf.readUInt32LE(tMeta + 0x34);
+      if (mDatum !== 0 && mDatum !== 0xffffffff) {
+        const mIdx = mDatum & 0xffff;
+        if (mIdx < tagCount) {
+          const mEnt = indexOffset + 0x28 + mIdx * 0x20;
+          if (mEnt + 0x18 <= buf.length) {
+            const mMeta = tagPtrToOff(buf.readUInt32LE(mEnt + 0x14));
+            if (mMeta >= 0 && mMeta + 0xc0 <= buf.length) {
+              const nCount = buf.readUInt32LE(mMeta + 0xb8);
+              const nPtr = buf.readUInt32LE(mMeta + 0xbc);
+              if (nCount > 0 && nPtr !== 0) {
+                const nBase = tagPtrToOff(nPtr);
+                if (nBase >= 0 && nBase + 0x34 <= buf.length) {
+                  cyborgRootZ = readFinite(nBase + 0x30, cyborgRootZ);
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if (tCls === "antr" && cyborgExitAnimRoots.size === 0 && tMeta >= 0 && tMeta + 0x7c <= buf.length) {
+      const uCount = buf.readUInt32LE(tMeta + 0x0c);
+      const uPtr = buf.readUInt32LE(tMeta + 0x10);
+      const aCount = buf.readUInt32LE(tMeta + 0x74);
+      const aPtr = buf.readUInt32LE(tMeta + 0x78);
+      if (uCount > 0 && uPtr !== 0 && aCount > 0 && aPtr !== 0 && uCount <= 128 && aCount <= 1024) {
+        const uBase = tagPtrToOff(uPtr);
+        const aBase = tagPtrToOff(aPtr);
+        if (uBase >= 0 && aBase >= 0) {
+          for (let u = 0; u < uCount; u++) {
+            const uo = uBase + u * 100;
+            if (uo + 0x48 > buf.length) break;
+            const uLabel = readFixedCString(uo, 32).toLowerCase();
+            if (!uLabel) continue;
+            const uaCount = buf.readUInt32LE(uo + 0x40);
+            const uaPtr = buf.readUInt32LE(uo + 0x44);
+            if (uaCount <= 8 || uaPtr === 0) continue;
+            const uaBase = tagPtrToOff(uaPtr);
+            if (uaBase < 0 || uaBase + 18 > buf.length) continue;
+            const exitIdx = buf.readInt16LE(uaBase + 8 * 2);
+            if (exitIdx < 0 || exitIdx >= aCount) continue;
+            const ao = aBase + exitIdx * 0xb4;
+            if (ao + 0xb0 > buf.length) continue;
+            const frameCount = buf.readInt16LE(ao + 0x22);
+            const frameSize = buf.readInt16LE(ao + 0x24);
+            const animFlags = buf.readUInt16LE(ao + 0x3c);
+            const transFlags0 = buf.readUInt32LE(ao + 0x5c);
+            const rotFlags0 = buf.readUInt32LE(ao + 0x6c);
+            const fdSize = buf.readUInt32LE(ao + 0xa0);
+            const fdPtr = buf.readUInt32LE(ao + 0xac);
+            if ((animFlags & 1) !== 0 || frameCount <= 0 || frameSize <= 0 || fdSize === 0 || fdPtr === 0) {
+              continue;
+            }
+            if ((transFlags0 & 1) === 0) continue;
+            const fdOff = tagPtrToOff(fdPtr);
+            const lastFrame = fdOff + (frameCount - 1) * frameSize;
+            let rOff = lastFrame;
+            if ((rotFlags0 & 1) !== 0) rOff += 8;
+            if (rOff >= 0 && rOff + 12 <= buf.length) {
+              cyborgExitAnimRoots.set(uLabel, {
+                x: Math.fround(readFinite(rOff)),
+                y: Math.fround(readFinite(rOff + 4)),
+                z: Math.fround(readFinite(rOff + 8)),
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
   const palette: VehicleDef[] = [];
   const palCount = buf.readUInt32LE(scnrMetaOff + 0x24c);
   const palPtr = buf.readUInt32LE(scnrMetaOff + 0x250);
@@ -3225,11 +3310,36 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
                         const instOff = tagPtrToOff(instPtr);
                         if (instOff < 0 || instOff + 0x10 > buf.length) continue;
                         const nodeIdx = buf.readUInt8(instOff + 0x02);
-                        const nOff = nodeIdx < nodePos.length ? nodePos[nodeIdx] : { x: rootOffsetX, y: rootOffsetY, z: rootOffsetZ };
+                        const localMkr: Vec3 = {
+                          x: readFinite(instOff + 0x04),
+                          y: readFinite(instOff + 0x08),
+                          z: readFinite(instOff + 0x0c),
+                        };
+                        const mkrPos: Vec3 =
+                          mod2NodeXforms && nodeIdx < mod2NodeXforms.length
+                            ? (() => {
+                                const xf = mod2NodeXforms[nodeIdx];
+                                return {
+                                  x: Math.fround(xf.m00 * localMkr.x + xf.m01 * localMkr.y + xf.m02 * localMkr.z + xf.tx),
+                                  y: Math.fround(xf.m10 * localMkr.x + xf.m11 * localMkr.y + xf.m12 * localMkr.z + xf.ty),
+                                  z: Math.fround(xf.m20 * localMkr.x + xf.m21 * localMkr.y + xf.m22 * localMkr.z + xf.tz),
+                                };
+                              })()
+                            : (() => {
+                                const nOff =
+                                  nodeIdx < nodePos.length
+                                    ? nodePos[nodeIdx]
+                                    : { x: rootOffsetX, y: rootOffsetY, z: rootOffsetZ };
+                                return {
+                                  x: Math.fround(localMkr.x + nOff.x),
+                                  y: Math.fround(localMkr.y + nOff.y),
+                                  z: Math.fround(localMkr.z + nOff.z),
+                                };
+                              })();
                         markerMap.set(mName, {
-                          x: Math.fround(readFinite(instOff + 0x04) + nOff.x),
-                          y: Math.fround(readFinite(instOff + 0x08) + nOff.y),
-                          z: Math.fround(readFinite(instOff + 0x0c) + nOff.z),
+                          x: Math.fround(mkrPos.x),
+                          y: Math.fround(mkrPos.y),
+                          z: Math.fround(mkrPos.z),
                         });
                       }
                     }
@@ -3238,9 +3348,20 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
                   for (const seat of seats) {
                     if (!seat.marker) continue;
                     const key = seat.marker.toLowerCase();
-                    const enterPos = markerMap.get(`${key} enter`) ?? markerMap.get(key);
+                    const seatMarkerPos = markerMap.get(key);
+                    const enterPos = markerMap.get(`${key} enter`) ?? seatMarkerPos;
                     if (enterPos) {
                       seat.entryOffset = enterPos;
+                    }
+                    const animRoot = cyborgExitAnimRoots.get(seat.label.toLowerCase());
+                    if (seatMarkerPos && animRoot) {
+                      seat.exitOffset = {
+                        x: Math.fround(seatMarkerPos.x + animRoot.x),
+                        y: Math.fround(seatMarkerPos.y + animRoot.y),
+                        z: Math.fround(seatMarkerPos.z + animRoot.z - cyborgRootZ),
+                      };
+                    } else if (enterPos) {
+                      seat.exitOffset = enterPos;
                     }
                   }
                 }

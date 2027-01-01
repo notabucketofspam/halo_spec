@@ -616,7 +616,12 @@ describe("WorldState Vehicle Lifecycle Events, Splatter Attribution & Sync Caden
     assert.equal(entered.vehicleObjectIndex, veh.objectIndex);
     assert.equal(entered.seatIndex, 0);
 
-    // Exit vehicle (animated 0x1b: emits 0x09 immediateExit=false immediately, detaches on timer completion)
+    // Wait out post-enter cooldown, then exit vehicle (animated 0x1b: emits 0x09 immediateExit=false immediately, detaches on timer completion)
+    p.controlFlags = 0;
+    for (let i = 0; i < 15; i++) {
+      world.stepPlayer(0);
+    }
+    world.drainEvents();
     p.updateId = 25;
     p.prevControlFlags = 0;
     p.controlFlags = CONTROL_FLAG_ACTION;
@@ -817,22 +822,26 @@ describe("WorldState Vehicle Lifecycle Events, Splatter Attribution & Sync Caden
       "driver detach must arm forceImmediateSync05 for immediate post-exit 0x05 sync",
     );
 
-    // Re-enter and exit voluntarily via animated exit (0x1b)
+    // Wait out post-exit cooldown, then re-enter and exit voluntarily via animated exit (0x1b)
     driver.position = { x: 20.0, y: -10.0, z: 1.5 };
-    world.applyInput(0, { updateId: 2, controlFlags: 0 });
-    world.stepPlayer(0);
-    world.applyInput(0, { updateId: 3, controlFlags: CONTROL_FLAG_ACTION });
+    for (let t = 0; t < 15; t++) {
+      world.applyInput(0, { updateId: (2 + t) & 0x3f, controlFlags: 0 });
+      world.stepPlayer(0);
+    }
+    world.applyInput(0, { updateId: 18, controlFlags: CONTROL_FLAG_ACTION });
     world.stepPlayer(0);
     assert.equal(driver.vehicleId, veh.id);
 
     veh.forceImmediateSync05 = false;
-    world.applyInput(0, { updateId: 4, controlFlags: 0 });
-    world.stepPlayer(0);
-    world.applyInput(0, { updateId: 5, controlFlags: CONTROL_FLAG_ACTION });
+    for (let t = 0; t < 15; t++) {
+      world.applyInput(0, { updateId: (19 + t) & 0x3f, controlFlags: 0 });
+      world.stepPlayer(0);
+    }
+    world.applyInput(0, { updateId: 35, controlFlags: CONTROL_FLAG_ACTION });
     world.stepPlayer(0);
     assert.ok(driver.vehicleExitAnimTicks > 0, "voluntary exit starts exit animation");
     for (let t = 0; t < 40 && driver.vehicleId !== null; t++) {
-      world.applyInput(0, { updateId: (6 + t) & 0x3f, controlFlags: 0 });
+      world.applyInput(0, { updateId: (36 + t) & 0x3f, controlFlags: 0 });
       world.stepPlayer(0);
     }
     assert.equal(driver.vehicleId, null);

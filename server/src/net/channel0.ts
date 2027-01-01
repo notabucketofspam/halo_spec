@@ -256,8 +256,8 @@ export interface JoinGameRequestPacket {
   cdKeyResponse: string; // 73B null-terminated ASCII
   playerFlag: number; // 1B team/flag
   playerName: string; // wchar_t[12] BE
-  color0: number; // uint16 BE
-  color1: number; // uint16 BE
+  color0: number; // uint16 BE (profile armor color index 0..17, or 0xffff = unassigned; haloceded.exe:0x004ca120)
+  color1: number; // uint16 BE (profile icon index)
   metadata: Buffer; // 4B metadata
   xoredMapChecksum: number; // uint32 BE
 }

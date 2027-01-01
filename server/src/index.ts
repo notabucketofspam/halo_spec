@@ -75,6 +75,7 @@ import {
   encodeWeaponReloadComplete2d,
   encodeWeaponReloadInterrupt2e,
   encodeWeaponReloadScavenge2c,
+  resolvePlayerArmorChangeColors,
 } from "./game/messages.js";
 import {
   buildInitialSnapshotPlan,
@@ -1085,6 +1086,11 @@ function flushWorldEvents(): void {
         encodeUnitCreate1d({
           objectIndex: ev.newObjectIndex,
           playerIndex: netPlayerIndex,
+          changeColors: resolvePlayerArmorChangeColors(
+            respawned?.colorIndex ?? 0,
+            respawned?.team ?? 0,
+            world.teamPlay,
+          ),
           position: {
             x: ev.spawnPoint.x,
             y: ev.spawnPoint.y,
@@ -1312,10 +1318,13 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
     }
 
     // Accept join: set connected flag (0x02), add player to roster, update QR2 numplayers
+    // Retail `haloceded.exe:0x004ca120`: color0 == 0xffff assigns an unused color index (0..17).
+    const resolvedColor =
+      req.color0 === 0xffff ? slot.index % 18 : Math.min(17, req.color0);
     slot.flags |= SLOT_FLAG_CONNECTED;
     slot.player = {
       name: req.playerName || `Player${slot.index + 1}`,
-      color: req.color0,
+      color: resolvedColor,
       icon: req.color1,
       machineIndex: slot.index,
       controllerIndex: 0,
@@ -1361,9 +1370,10 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
     serverState = 1;
     const playerName = slot.player?.name ?? `Player${slot.index + 1}`;
     const playerTeam = slot.player?.team ?? 0;
+    const playerColor = slot.player?.color ?? 0;
     logger.info(
       "lifecycle",
-      `[ready] player=${playerName} slot=${slot.index} sending initial world snapshot (steps=${cli.snapshotSteps})`,
+      `[ready] player=${playerName} slot=${slot.index} color=${playerColor} sending initial world snapshot (steps=${cli.snapshotSteps})`,
     );
 
     // Build and emit §3.3 two-pass initial world snapshot:
@@ -1377,6 +1387,7 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       playerTeam,
       MOTD_TEXT,
       cli.snapshotSteps,
+      playerColor,
     );
     for (const pkt of plan.unicastPackets) {
       sendSnapshotPacket((b) => peer.sendReliablePayload(b), pkt.msgId, pkt.payload);

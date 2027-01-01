@@ -17,6 +17,7 @@ import {
   readGrenadeCounts,
   readLocalityPosition,
   readNormal8,
+  readObjectChangeColors,
   readPoint3d,
   readTranslationalVelocity,
   writeAngularVelocity,
@@ -865,6 +866,72 @@ export interface UnitCreate1d {
   flag16?: boolean; // 1b
 }
 
+/**
+ * Retail Halo CE 18-entry FFA player armor palette (`0x00RRGGBB`, indexed `0..17`),
+ * verbatim from `haloceded.exe:0x005ad768` (`FUN_004f8490`).
+ * 0=White, 1=Black, 2=Red, 3=Blue, 4=Gray, 5=Yellow, 6=Green, 7=Pink, 8=Purple,
+ * 9=Cyan, 10=Cobalt, 11=Orange, 12=Teal, 13=Sage, 14=Brown, 15=Tan, 16=Maroon, 17=Salmon.
+ */
+export const PLAYER_ARMOR_COLORS_HEX: readonly number[] = [
+  0xffffff, // 0: White
+  0x000000, // 1: Black
+  0xfe0000, // 2: Red
+  0x0201e3, // 3: Blue
+  0x707e71, // 4: Gray
+  0xffff01, // 5: Yellow
+  0x00ff01, // 6: Green
+  0xff56b9, // 7: Pink
+  0xab10f4, // 8: Purple
+  0x01ffff, // 9: Cyan
+  0x6493ed, // 10: Cobalt
+  0xff7f00, // 11: Orange
+  0x1ecc91, // 12: Teal
+  0x006401, // 13: Sage
+  0x603814, // 14: Brown
+  0xc69c6c, // 15: Tan
+  0x9d0b0e, // 16: Maroon
+  0xf5999e, // 17: Salmon
+];
+
+/**
+ * Retail Halo CE team armor RGB triplets (`haloceded.exe:0x0045e910`):
+ * Team 0 (Red) = `0x0054f33c` `(1, 0, 0)`, Team 1 (Blue) = `0x0054f35c` `(0, 0, 1)`.
+ */
+export const TEAM_ARMOR_COLORS_RGB: readonly [readonly [number, number, number], readonly [number, number, number]] = [
+  [1.0, 0.0, 0.0],
+  [0.0, 0.0, 1.0],
+];
+
+/**
+ * Resolves the 12-float `object_change_colors` array for `0x1d` (`UnitCreate`)
+ * matching `haloceded.exe:0x0045e910` -> `FUN_004f8490` -> `FUN_00471c10`
+ * (copies the resolved RGB triplet into all 4 change-color slots).
+ */
+export function resolvePlayerArmorChangeColors(
+  colorIndex: number,
+  team = 0,
+  isTeamGame = false,
+): number[] {
+  let r: number;
+  let g: number;
+  let b: number;
+  if (isTeamGame) {
+    const rgb = team === 0 ? TEAM_ARMOR_COLORS_RGB[0] : TEAM_ARMOR_COLORS_RGB[1];
+    [r, g, b] = rgb;
+  } else {
+    const idx =
+      Number.isFinite(colorIndex) && colorIndex >= 0
+        ? Math.min(PLAYER_ARMOR_COLORS_HEX.length - 1, Math.trunc(colorIndex))
+        : 0;
+    const hex = PLAYER_ARMOR_COLORS_HEX[idx] ?? 0xffffff;
+    const inv255 = Math.fround(1 / 255);
+    r = Math.fround(((hex >> 16) & 0xff) * inv255);
+    g = Math.fround(((hex >> 8) & 0xff) * inv255);
+    b = Math.fround((hex & 0xff) * inv255);
+  }
+  return [r, g, b, r, g, b, r, g, b, r, g, b];
+}
+
 /** `0x1d` (Unit / Biped Create): all 17 fields per §5.3. */
 export function encodeUnitCreate1d(u: UnitCreate1d): Buffer {
   const forward: Vec3 = u.facing ?? { x: 1, y: 0, z: 0 };
@@ -891,6 +958,51 @@ export function encodeUnitCreate1d(u: UnitCreate1d): Buffer {
     w.writeBits((u.shieldQuantized ?? 0x15) & 0x3f, 6);
     w.writeBoolean(u.flag16 ?? false);
   });
+}
+
+/** Decodes `0x1d` (Unit / Biped Create, `header_flag = 0`). */
+export function decodeUnitCreate1d(buf: Uint8Array): Required<UnitCreate1d> | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_UNIT_CREATE || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  const definitionIndex = r.readUint32();
+  const objectIndex = r.readBits(9);
+  const field2 = r.readUint16();
+  const playerIndex = r.readBits(5);
+  const parentObjectIndex = r.readBits(9);
+  const facing = readNormal8(r);
+  const up = readNormal8(r);
+  const changeColors = readObjectChangeColors(r);
+  const flag8 = r.readBoolean();
+  const field9 = r.readBits(6);
+  const field10 = r.readUint8();
+  const position = readPoint3d(r);
+  const velocity = readTranslationalVelocity(r);
+  const grenades = readGrenadeCounts(r);
+  const healthQuantized = r.readBits(3);
+  const shieldQuantized = r.readBits(6);
+  const flag16 = r.readBoolean();
+  return {
+    definitionIndex,
+    objectIndex,
+    field2,
+    playerIndex,
+    parentObjectIndex,
+    facing,
+    up,
+    changeColors,
+    flag8,
+    field9,
+    field10,
+    position,
+    velocity,
+    grenades,
+    healthQuantized,
+    shieldQuantized,
+    flag16,
+  };
 }
 
 /** `0x36` (MOTD): `[motd_text (8b len + ASCII, max 255B)]`. */
