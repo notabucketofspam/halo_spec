@@ -1017,7 +1017,6 @@ export interface VehicleCollTri {
   ny: number;
   nz: number;
   surfaceFlags?: number;
-  edgeMask?: number;
 }
 
 export interface DynamicVehicleCollObstacle {
@@ -1237,7 +1236,6 @@ interface FloorTri {
   source?: string;
   surfaceFlags?: number;
   isTwoSidedBackface?: boolean;
-  edgeMask?: number;
 }
 
 export interface MassPointSphereContact {
@@ -1283,7 +1281,6 @@ export interface WallTri {
   source?: string;
   surfaceFlags?: number;
   isTwoSidedBackface?: boolean;
-  edgeMask?: number;
 }
 
 export interface WallNormal {
@@ -1313,7 +1310,6 @@ export interface CeilingTri {
   source?: string;
   surfaceFlags?: number;
   isTwoSidedBackface?: boolean;
-  edgeMask?: number;
 }
 
 export interface CeilingNormal {
@@ -1691,33 +1687,47 @@ export function testSweptSphereTri(
     return null;
   }
 
-  // Exact 3D edge planes perpendicular to the face normal `n` (`m_i = sign * (n × e_i)`),
-  // invariant along `n` (`dot(m_i, n) = 0`), matching `haloceded.exe:0x004ed1e0` -> `0x004ee210`.
-  const abx = b.x - a.x;
-  const aby = b.y - a.y;
-  const abz = b.z - a.z;
-  const acx = c.x - a.x;
-  const acy = c.y - a.y;
-  const acz = c.z - a.z;
-  const areaDot =
-    (aby * acz - abz * acy) * nx +
-    (abz * acx - abx * acz) * ny +
-    (abx * acy - aby * acx) * nz;
-  const sign = areaDot >= 0 ? 1 : -1;
+  // Dominant normal axis 2D projection for Cyrus-Beck clipping
+  const anx = Math.abs(nx);
+  const any = Math.abs(ny);
+  const anz = Math.abs(nz);
 
-  const verts = [a, b, c];
+  let au: number, av: number, bu: number, bv: number, cu: number, cv: number;
+  let su: number, sv: number, du: number, dv: number;
+  if (anx >= any && anx >= anz) {
+    au = a.y; av = a.z;
+    bu = b.y; bv = b.z;
+    cu = c.y; cv = c.z;
+    su = start.y; sv = start.z;
+    du = disp.y; dv = disp.z;
+  } else if (any >= anx && any >= anz) {
+    au = a.x; av = a.z;
+    bu = b.x; bv = b.z;
+    cu = c.x; cv = c.z;
+    su = start.x; sv = start.z;
+    du = disp.x; dv = disp.z;
+  } else {
+    au = a.x; av = a.y;
+    bu = b.x; bv = b.y;
+    cu = c.x; cv = c.y;
+    su = start.x; sv = start.y;
+    du = disp.x; dv = disp.y;
+  }
+
+  const area = (bu - au) * (cv - av) - (bv - av) * (cu - au);
+  const sign = area >= 0 ? 1 : -1;
+
+  const pu = [au, bu, cu];
+  const pv = [av, bv, cv];
   for (let i = 0; i < 3; i++) {
-    const v0 = verts[i];
-    const v1 = verts[(i + 1) % 3];
-    const ex = v1.x - v0.x;
-    const ey = v1.y - v0.y;
-    const ez = v1.z - v0.z;
-    // Inward 3D edge normal perpendicular to both `n` and `e`
-    const mx = sign * (ny * ez - nz * ey);
-    const my = sign * (nz * ex - nx * ez);
-    const mz = sign * (nx * ey - ny * ex);
-    const sdEdge = (start.x - v0.x) * mx + (start.y - v0.y) * my + (start.z - v0.z) * mz;
-    const dnEdge = disp.x * mx + disp.y * my + disp.z * mz;
+    const j = (i + 1) % 3;
+    const eu = pu[j] - pu[i];
+    const ev = pv[j] - pv[i];
+    // Inward 2D normal
+    const inu = -ev * sign;
+    const inv = eu * sign;
+    const sdEdge = (su - pu[i]) * inu + (sv - pv[i]) * inv;
+    const dnEdge = du * inu + dv * inv;
     if (Math.abs(dnEdge) < 1e-12) {
       if (sdEdge < 0) {
         return null;
@@ -1888,7 +1898,6 @@ export function makeCeilingTri(
   source?: string,
   surfaceFlags = 0,
   isTwoSidedBackface = false,
-  edgeMask?: number,
 ): CeilingTri | null {
   const nLen = Math.hypot(nx, ny, nz);
   if (nLen > 1e-6) {
@@ -1921,7 +1930,6 @@ export function makeCeilingTri(
     source,
     surfaceFlags,
     isTwoSidedBackface,
-    edgeMask,
   };
 }
 
@@ -1949,7 +1957,6 @@ export function makeWallTri(
   source?: string,
   surfaceFlags = 0,
   isTwoSidedBackface = false,
-  edgeMask?: number,
 ): WallTri | null {
   const nLen = Math.hypot(nx, ny, nz);
   if (nLen > 1e-6) {
@@ -1985,7 +1992,6 @@ export function makeWallTri(
     source,
     surfaceFlags,
     isTwoSidedBackface,
-    edgeMask,
   };
 }
 
@@ -2218,7 +2224,6 @@ interface Tri3Like {
   cx: number;
   cy: number;
   cz: number;
-  edgeMask?: number;
 }
 
 /**
@@ -3310,7 +3315,6 @@ export function parseMapVehicles(buf: Buffer): MapVehicleData {
                             ny,
                             nz,
                             surfaceFlags: t.surfaceFlags,
-                            edgeMask: t.edgeMask,
                           });
                           const rA = t.ax * t.ax + t.ay * t.ay + t.az * t.az;
                           const rB = t.bx * t.bx + t.by * t.by + t.bz * t.bz;
@@ -3998,64 +4002,6 @@ function extractCollisionBsp(
     }
   }
 
-  // Precompute local-space convex edge flags matching `haloceded.exe:0x004ed420`
-  // (filters coplanar and concave edges within ±0.0001 so internal/concave seams
-  // never emit phantom edge cylinders or vertical parallelogram wall quads).
-  const edgeIsConvex = new Uint8Array(eCount);
-  const readLocalSurfNormal = (
-    surfIdx: number,
-  ): { nx: number; ny: number; nz: number; flipped: boolean } | null => {
-    const rawP = buf.readInt32LE(sOff + surfIdx * 12);
-    const fl = (rawP & 0x80000000) !== 0;
-    const pi = rawP & 0x7fffffff;
-    if (pi < 0 || pi >= pCount) return null;
-    const po = pOff + pi * 16;
-    let snx = buf.readFloatLE(po);
-    let sny = buf.readFloatLE(po + 4);
-    let snz = buf.readFloatLE(po + 8);
-    if (fl) {
-      snx = -snx;
-      sny = -sny;
-      snz = -snz;
-    }
-    const len = Math.hypot(snx, sny, snz);
-    if (!Number.isFinite(len) || len <= 1e-6) return null;
-    return { nx: snx / len, ny: sny / len, nz: snz / len, flipped: fl };
-  };
-  for (let eIdx = 0; eIdx < eCount; eIdx++) {
-    const eo = eOff + eIdx * 24;
-    const sv = buf.readInt32LE(eo);
-    const ev = buf.readInt32LE(eo + 4);
-    const left = buf.readInt32LE(eo + 16);
-    const right = buf.readInt32LE(eo + 20);
-    if (
-      left < 0 || left >= sCount ||
-      right < 0 || right >= sCount ||
-      sv < 0 || sv >= vCount ||
-      ev < 0 || ev >= vCount
-    ) {
-      edgeIsConvex[eIdx] = 1;
-      continue;
-    }
-    const nl = readLocalSurfNormal(left);
-    const nr = readLocalSurfNormal(right);
-    if (!nl || !nr) {
-      edgeIsConvex[eIdx] = 1;
-      continue;
-    }
-    const svOff = vOff + sv * 16;
-    const evOff = vOff + ev * 16;
-    const dir = nl.flipped ? -1 : 1;
-    const ex = (buf.readFloatLE(evOff) - buf.readFloatLE(svOff)) * dir;
-    const ey = (buf.readFloatLE(evOff + 4) - buf.readFloatLE(svOff + 4)) * dir;
-    const ez = (buf.readFloatLE(evOff + 8) - buf.readFloatLE(svOff + 8)) * dir;
-    const cx = ey * nl.nz - ez * nl.ny;
-    const cy = ez * nl.nx - ex * nl.nz;
-    const cz = ex * nl.ny - ey * nl.nx;
-    const convexDot = cx * nr.nx + cy * nr.ny + cz * nr.nz;
-    edgeIsConvex[eIdx] = convexDot > 1e-4 ? 1 : 0;
-  }
-
   for (let s = 0; s < sCount; s++) {
     const so = sOff + s * 12;
     const rawPlane = buf.readInt32LE(so);
@@ -4104,7 +4050,6 @@ function extractCollisionBsp(
       continue;
     }
     const loop: number[] = [];
-    const loopEdges: number[] = [];
     let e = firstEdge;
     let guard = 0;
     while (e >= 0 && e < eCount && guard++ < 64) {
@@ -4120,11 +4065,9 @@ function extractCollisionBsp(
       const right = buf.readInt32LE(eo + 20);
       if (left === s) {
         loop.push(sv);
-        loopEdges.push(e);
         e = fwd;
       } else if (right === s) {
         loop.push(ev);
-        loopEdges.push(e);
         e = rev;
       } else {
         break;
@@ -4138,15 +4081,7 @@ function extractCollisionBsp(
       continue;
     }
     if (flipped) {
-      const n = loop.length;
       loop.reverse();
-      const revEdges: number[] = new Array(n);
-      for (let m = 0; m < n; m++) {
-        revEdges[m] = loopEdges[(n - 2 - m + n) % n];
-      }
-      for (let m = 0; m < n; m++) {
-        loopEdges[m] = revEdges[m];
-      }
     }
     const ia = loop[0];
     const ax = vx[ia];
@@ -4185,11 +4120,6 @@ function extractCollisionBsp(
       if (!Number.isFinite(area2) || area2 <= 1e-8) {
         continue;
       }
-      const edgeMask =
-        (i === 1 && edgeIsConvex[loopEdges[0]] ? 1 : 0) |
-        (edgeIsConvex[loopEdges[i]] ? 2 : 0) |
-        (i + 2 === loop.length && edgeIsConvex[loopEdges[loop.length - 1]] ? 4 : 0);
-
       const emitTri = (
         tax: number, tay: number, taz: number,
         tbx: number, tby: number, tbz: number,
@@ -4218,12 +4148,11 @@ function extractCollisionBsp(
             source,
             surfaceFlags,
             isTwoSidedBackface,
-            edgeMask,
           });
         }
         if (tnz < DEFAULT_MAX_WALKABLE_NORMAL_Z && tnz > DEFAULT_CEILING_MAX_NORMAL_Z) {
           const wt = makeWallTri(
-            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags, isTwoSidedBackface, edgeMask,
+            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags, isTwoSidedBackface,
           );
           if (wt) {
             wallTriangles.push(wt);
@@ -4231,7 +4160,7 @@ function extractCollisionBsp(
         }
         if (tnz < -1e-4) {
           const ct = makeCeilingTri(
-            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags, isTwoSidedBackface, edgeMask,
+            tax, tay, taz, tbx, tby, tbz, tcx, tcy, tcz, tnx, tny, tnz, source, surfaceFlags, isTwoSidedBackface,
           );
           if (ct) {
             ceilingTriangles.push(ct);
@@ -5641,7 +5570,6 @@ export class SbspFloorSampler {
             nz,
             source: src,
             surfaceFlags: lt.surfaceFlags,
-            edgeMask: lt.edgeMask,
           });
         }
       }
@@ -5731,10 +5659,9 @@ export class SbspFloorSampler {
           consider(testSweptVerticalEdgeQuad(pLow, disp, e0, e1, segLen, radius), false);
         }
       };
-      const eMask = t.edgeMask ?? 0b111;
-      if (eMask & 1) testEdgeMinkowski(va, vb);
-      if (eMask & 2) testEdgeMinkowski(vb, vc);
-      if (eMask & 4) testEdgeMinkowski(vc, va);
+      testEdgeMinkowski(va, vb);
+      testEdgeMinkowski(vb, vc);
+      testEdgeMinkowski(vc, va);
 
       // 3. Vertices (`0x004ed3a0` -> `0x004ecca0`):
       //    Lower sphere `(v, r)`, upper sphere `(v - (0,0,L), r)`, and vertical shaft cylinder.
@@ -5948,7 +5875,6 @@ export class SbspFloorSampler {
                   cz: t.cz,
                   source: t.source,
                   surfaceFlags: t.surfaceFlags,
-                  edgeMask: t.edgeMask,
                 },
                 false,
               );
