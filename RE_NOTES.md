@@ -1,0 +1,67 @@
+# Halo Custom Edition 1.0.10 (`haloce.exe`) Reverse Engineering Notes
+
+Target binary: `haloce.exe` (x86 PE, image base `0x00400000`, build `01.00.10.0621`, May 7 2014).
+
+## 1. Registry Usage (`ADVAPI32.DLL`)
+
+### IAT Slots in `haloce.exe`
+| Import | IAT VA |
+|---|---|
+| `RegCreateKeyExA` | `0x005df008` |
+| `RegSetValueExA` | `0x005df00c` |
+| `RegCloseKey` | `0x005df010` |
+| `RegOpenKeyExA` | `0x005df014` |
+| `RegQueryValueExA` | `0x005df018` |
+
+`RegOpenKeyA` is also imported, used exclusively by Direct3D helper routines (`FUN_00587163`, `FUN_00595278`) querying `HKLM\Software\Microsoft\Direct3D` (which must pass through untouched).
+
+### Complete Halo CE / GameSpy Registry Audit
+All Halo CE registry calls invoke the `ADVAPI32.DLL` IAT entries directly (there is no central internal registry wrapper). The shared key string `"Software\\Microsoft\\Microsoft Games\\Halo CE"` resides at `0x0060a33c`.
+
+| Function VA | Hive | Subkey | Value Name | Type | Access | Purpose |
+|---|---|---|---|---|---|---|
+| `0x004ab7a0` | `HKLM` | `Software\Microsoft\Microsoft Games\Halo CE` | `PID` | `REG_SZ` | Read | Reads product ID (up to 32 bytes) into `DAT_006b43cc` |
+| `0x00525860` | `HKCU` | `Software\Microsoft\Microsoft Games\Halo CE` | `gamma` | `REG_DWORD` | Read/Write | Checks/sets dirty gamma ramp flag (`0`/`1`) on startup |
+| `0x00525a00` | `HKCU` | `Software\Microsoft\Microsoft Games\Halo CE` | `gamma` | `REG_DWORD` | Write | Resets gamma ramp flag to `0` on clean exit |
+| `0x005445e0` (`WinMain`) | `HKCU` | `Software\Microsoft\Microsoft Games\Halo CE` | `FIRSTRUN` | `REG_DWORD` | Read | Checks EULA first-run flag; if `0`, invokes `eula.dll!EBUEula` *(note: executes before `LoadLibraryA("dinput8.dll")`)* |
+| `0x0057adb0` | `HKLM` | `Software\Microsoft\Microsoft Games\Halo CE` | `Version` | `REG_SZ` | Read | Reads installed version string into `DAT_0068a928` (up to 63 bytes) |
+| `0x0057ae40` | `HKLM` | `Software\Microsoft\Microsoft Games\Halo CE` | `DistID` | `REG_DWORD` | Read | Reads distribution ID (`DWORD`) |
+| `0x00581e40` | `HKCU` | `Software\Microsoft\Microsoft Games\Halo CE` | `ExitFlag` | `REG_SZ` | Read/Write | Crash/safe-mode detector (`"bad 1"`, `"bad 2"`, `"clean"`) |
+| `0x00582000` | `HKCU` | `Software\Microsoft\Microsoft Games\Halo CE` | `ExitFlag` | `REG_SZ` | Write | Writes `"clean"` on normal shutdown |
+| `0x00582060` | `HKCU` | `Software\Microsoft\Microsoft Games\Halo CE` | `"%s %s (0x%04x):%d"` | `REG_SZ` | Read/Write | Per-GPU/error warning suppression (`"y0"` / `"y1"`, etc.) |
+| `0x00582590` | `HKLM` | `Software\Microsoft\Microsoft Games\Halo CE` | `LangID` | `REG_DWORD` | Read | Reads UI language ID (default `0x0409`) *(note: executes before `LoadLibraryA("dinput8.dll")`)* |
+| `0x005829e0` | `HKLM` | `Software\Microsoft\Microsoft Games\Halo CE` | `DigitalProductID` | `REG_BINARY` | Read | Reads binary `DigitalProductID` blob (164 bytes; header `0xa4`, version `3.0`) |
+| `0x005c22a0` | `HKCU` | `Software\GameSpy\GameSpy 3D\Registration` | `Crypt` | `REG_SZ` | Read/Write | GameSpy client registration/machine ID string |
+
+Non-Halo registry calls in `haloce.exe` (must pass through to real `ADVAPI32.DLL`):
+- `0x00587163`, `0x00595278`: `HKLM\Software\Microsoft\Direct3D` (e.g., `DisableMMX`).
+
+### Load Timing Note (`WinMain` at `0x005445e0`)
+`haloce.exe` does **not** statically import `dinput8.dll`; it loads it dynamically via `LoadLibraryA("dinput8.dll")` inside `WinMain` (`0x005445e0`) right before loading `shfolder.dll`, checking `ExitFlag` (`0x00581e40`), reading `DigitalProductID` (`0x005829e0`), and initializing the profile path (`0x005442e0` -> `0x00449d00`). Only `LangID` (`0x00582590`) and `FIRSTRUN` (`eula.dll`) occur earlier in `WinMain`.
+
+---
+
+## 2. Profile / Save Directory Resolution (`My Games\Halo CE` & `-path`)
+
+- Global profile path buffer: `DAT_00647830` (`char[260]`).
+- `shfolder.dll!SHGetFolderPathA` function pointer: `DAT_006e152c` (populated via `LoadLibraryA("shfolder.dll")` + `GetProcAddress("SHGetFolderPathA")` in `WinMain` and `FUN_005442e0`).
+- Resolver function: `FUN_00449d00` (`void __cdecl FUN_00449d00(void)`), called from a single call site at `0x00544306` inside `FUN_005442e0`:
+  1. Checks CLI for `"-path"` (`0x005fe6e8`) via `FUN_00545b70`. If supplied, copies the argument into `DAT_00647830` (`MAX_PATH`) and returns.
+  2. Otherwise, calls `(*DAT_006e152c)(NULL, CSIDL_PERSONAL /* 0x5 */, NULL, 0, docs_path)` and formats `"%s\\My Games\\Halo CE"` (`0x005fe6bc`) into `DAT_00647830`.
+- Immediately afterward in `FUN_005442e0` (`0x0054439f`), `FUN_00449bc0(DAT_00647830)` recursively creates the target directory if it does not exist.
+
+---
+
+## 3. Chosen Hooking Strategy
+
+1. **`dinput8.dll` Proxy**:
+   - Export undecorated `DirectInput8Create` via `dinput8.def`.
+   - Lazily load the real `%SystemRoot%\SysWOW64\dinput8.dll` (via `GetSystemDirectoryA`) inside `DirectInput8Create`, never inside `DllMain`.
+2. **Registry Virtualization (`ADVAPI32.DLL` IAT Hook)**:
+   - Because `haloce.exe` has no central registry wrapper and calls `ADVAPI32.DLL` directly from 12 functions, IAT-hooking `RegOpenKeyExA`, `RegCreateKeyExA`, `RegQueryValueExA`, `RegSetValueExA`, and `RegCloseKey` in the main executable module is the cleanest, safest, calling-convention-safe approach.
+   - Intercept only `HKLM`/`HKCU` keys under `Software\Microsoft\Microsoft Games\Halo CE` and `Software\GameSpy\GameSpy 3D\Registration` (case-insensitive), issuing synthetic odd-numbered `HKEY` handles tracked in a mutex-protected table. All other keys/handles pass directly to the original Win32 APIs.
+   - Back virtual keys with `<exe_dir>\halo_portable.ini`, supporting `REG_SZ` (plain text), `REG_DWORD` (`dword:0xXXXXXXXX`), and `REG_BINARY` (`hex:aa,bb,...`), and auto-creating `halo_portable.ini` with sensible non-DRM defaults (e.g., `EXE Path`, `Version`, `LangID`, `DistID`, `FIRSTRUN`, `gamma`, `ExitFlag`) if missing.
+3. **Profile Path Redirection (Single Call-Site Patch at `0x00544306`)**:
+   - Because `FUN_00449d00` appends `\My Games\Halo CE` after calling `SHGetFolderPathA`, hooking `SHGetFolderPathA` alone would yield `<exe_dir>\userdata\My Games\Halo CE`.
+   - Instead, verify the exact 5-byte instruction at `0x00544306` (`E8 F5 59 F0 FF`, `CALL 0x00449d00`) and patch it to call our `void __cdecl ResolvePortableProfilePath()` routine.
+   - `ResolvePortableProfilePath()` checks `GetCommandLineA()` for an explicit `-path <dir>` argument (honoring it verbatim if present); otherwise it writes `<exe_dir>\userdata` into `DAT_00647830` and creates the directory if missing.
