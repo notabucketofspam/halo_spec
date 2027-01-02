@@ -48,6 +48,23 @@ using SHGetKnownFolderPath_t = HRESULT(WINAPI*)(REFKNOWNFOLDERID, DWORD, HANDLE,
 // Loader API function pointer type
 using LoadLibraryExW_t = HMODULE(WINAPI*)(LPCWSTR, HANDLE, DWORD);
 
+// Halo CE 1.0.10 (01.00.10.0621) legacy online update-check poll/launcher (FUN_0057a920)
+using HaloCheckForUpdate_t = int(__cdecl*)();
+
+constexpr uintptr_t kHaloImageBase = 0x00400000;
+constexpr uintptr_t kHaloCheckForUpdateVa = 0x0057A920;
+// Expected prologue at 0x0057A920:
+//   55                         push ebp
+//   8B EC                      mov  ebp, esp
+//   83 E4 F8                   and  esp, -8
+//   81 EC 14 01 00 00          sub  esp, 0x114
+//   83 3D FC AC 63 00 FF       cmp  dword ptr [0x0063acfc], -1
+constexpr uint8_t kHaloCheckForUpdateSig[] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8,
+    0x81, 0xEC, 0x14, 0x01, 0x00, 0x00,
+    0x83, 0x3D, 0xFC, 0xAC, 0x63, 0x00, 0xFF,
+};
+
 // Per-slot trampolines so distinct target addresses (if a DLL wraps rather than forwards)
 // never overwrite each other's trampoline pointer.
 template <int Slot>
@@ -73,6 +90,7 @@ struct ShellTrampolines {
 };
 
 LoadLibraryExW_t g_origLoadLibraryExW = nullptr;
+HaloCheckForUpdate_t g_origHaloCheckForUpdate = nullptr;
 
 std::string g_exeDir;
 std::string g_iniPath;
@@ -726,6 +744,67 @@ HRESULT WINAPI HookedSHGetKnownFolderPath(REFKNOWNFOLDERID rfid, DWORD dwFlags, 
 }
 
 // ============================================================================
+// Halo CE Legacy Online Update Check Detour (FUN_0057a920)
+// ============================================================================
+
+// Short-circuits haloce.exe's defunct GameSpy/Bungie update check
+// (http://hpcup.bungie.net/motd/vercheck.asp) triggered on Multiplayer -> Internet.
+// Returning 2 ("no update available / up to date") causes FUN_004a7850 to set
+// DAT_006b42bc = 1 and transition cleanly into the Internet server browser without
+// spawning the background HTTP thread (FUN_0057a8c0) or touching currentupdate.cfg.
+int __cdecl HookedHaloCheckForUpdate() {
+    return 2;
+}
+
+// Must be called with g_hookMutex held.
+void InstallHaloUpdateCheckSkipHookLocked() {
+    HMODULE exeMod = GetModuleHandleW(nullptr);
+    if (reinterpret_cast<uintptr_t>(exeMod) != kHaloImageBase) {
+        return;
+    }
+
+    auto* target = reinterpret_cast<const uint8_t*>(kHaloCheckForUpdateVa);
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (VirtualQuery(target, &mbi, sizeof(mbi)) != sizeof(mbi)) {
+        return;
+    }
+    if (mbi.State != MEM_COMMIT) {
+        return;
+    }
+    constexpr DWORD kReadableMask =
+        PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & kReadableMask) == 0 || (mbi.Protect & PAGE_GUARD) != 0) {
+        return;
+    }
+    uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if (kHaloCheckForUpdateVa + sizeof(kHaloCheckForUpdateSig) > regionEnd) {
+        return;
+    }
+
+    if (std::memcmp(target, kHaloCheckForUpdateSig, sizeof(kHaloCheckForUpdateSig)) != 0) {
+        return;
+    }
+
+    void* targetPtr = reinterpret_cast<void*>(kHaloCheckForUpdateVa);
+    if (!g_hookedTargets.insert(targetPtr).second) {
+        return;
+    }
+
+    if (MH_CreateHook(targetPtr, reinterpret_cast<void*>(&HookedHaloCheckForUpdate),
+                      reinterpret_cast<void**>(&g_origHaloCheckForUpdate)) != MH_OK) {
+        g_hookedTargets.erase(targetPtr);
+        return;
+    }
+    if (MH_EnableHook(targetPtr) != MH_OK) {
+        MH_RemoveHook(targetPtr);
+        g_hookedTargets.erase(targetPtr);
+        g_origHaloCheckForUpdate = nullptr;
+        return;
+    }
+}
+
+// ============================================================================
 // Hook Installation & Deduplication Helpers
 // ============================================================================
 
@@ -882,6 +961,9 @@ void InstallHooks() {
         HMODULE loaderMod = kernelBase ? kernelBase : GetModuleHandleW(L"KERNEL32.dll");
         HookExportLocked(loaderMod, "LoadLibraryExW", &HookedLoadLibraryExW, &g_origLoadLibraryExW);
     }
+
+    // 3. Skip Halo CE 1.0.10's defunct online auto-update check on Multiplayer -> Internet.
+    InstallHaloUpdateCheckSkipHookLocked();
 }
 
 void ShutdownHooks(bool processTerminating) {

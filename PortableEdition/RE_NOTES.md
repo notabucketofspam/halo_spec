@@ -77,3 +77,32 @@ Non-Halo registry calls in `haloce.exe` (must pass through to real `ADVAPI32.DLL
    - Mask CSIDL flags so **only** `(csidl & 0xFF) == CSIDL_PERSONAL` (`0x0005`) is intercepted; all other CSIDLs and KNOWNFOLDERIDs pass through untouched.
    - When intercepted, ensure `<exe_dir>\userdata` exists and return it in the caller's buffer. Both `haloce.exe` (when `-path` is not supplied) and mod DLLs such as `hac.dll` append `\My Games\Halo CE`, so they naturally share `<exe_dir>\userdata\My Games\Halo CE\` while explicit `-path <dir>` arguments continue to work natively.
    - Because `haloce.exe` loads `dinput8.dll` *before* `shfolder.dll`/`shell32.dll`, `InstallHooks()` hooks any already-loaded `SHELL32`/`SHFOLDER` exports and—if `SHELL32.dll` is not yet mapped—hooks `KERNELBASE!LoadLibraryExW` to install the Shell hooks *after* the original `LoadLibraryExW` call returns (outside the OS loader lock), avoiding `LoadLibrary` inside `DllMain` and `MH_EnableHook` inside loader notifications.
+
+---
+
+## 4. Legacy Online Auto-Update Check (`Multiplayer -> Internet`)
+
+When clicking **Multiplayer -> Internet**, Halo CE's UI enters an update-check transition screen whose per-frame update callback (`FUN_004a7850`, registered in the UI widget callback table at `0x0062e1e8`) polls `FUN_0057a920` to check for game patches via the defunct Bungie/GameSpy server (`http://hpcup.bungie.net/motd/vercheck.asp?productid=%d&versionuniqueid=%s&distid=%d` at `0x005ecb00`).
+
+### Verified Call Chain & State Machine
+- **Global update state**: `DAT_0063acfc` (`int`, initialized to `-1` in `.data`):
+  - `-1`: Not started
+  - `0`: Failed / could not start
+  - `1`: Check in progress (worker thread running)
+  - `2`: Up-to-date (no patch available)
+  - `3`: Patch available (URL stored in `DAT_006bdba8`, version in `DAT_006bdca8`)
+  - `4`: Failed to launch `haloupdate.exe`
+- **Entry / poll function**: `FUN_0057a920` (`int __cdecl FUN_0057a920(void)`, VA `0x0057a920`, single caller `FUN_004a7850` at `0x004a7870`):
+  - On first call (`DAT_0063acfc == -1`), cleans up any leftover `currentupdate.cfg` (`0x00611864`) if `FUN_00545c50()` returns nonzero, then calls `CreateThread(..., FUN_0057a8c0, ...)` and sets `DAT_0063acfc = 1` (or `0` if `CreateThread` fails).
+  - Subsequent calls simply return `DAT_0063acfc`.
+- **Background worker thread**: `FUN_0057a8c0` (`DWORD WINAPI FUN_0057a8c0(LPVOID)`):
+  - Reads `Version` (`FUN_0057adb0`) and `DistID` (`FUN_0057ae40`), waits for proxy detection (`DAT_006bdba0 == 1`), and calls `FUN_005c0f70(0x28b5, version, distId, 0x57aeb0, 1, 0)` (GameSpy `ptCheckForPatch`).
+  - Callback `0x0057aeb0` sets `DAT_0063acfc = 2` (no update) or `3` (update available).
+  - If an update is accepted, `FUN_004a7830 -> FUN_0057a9f0` writes `currentupdate.cfg` and spawns `haloupdate.exe` (`0x00611810`).
+- **UI transition (`FUN_004a7850`)**:
+  - When `FUN_0057a920()` returns `0` or `2`, `FUN_004a7850` immediately sets `DAT_006b42bc = 1` (queried by `FUN_004a7840` to allow entering the Internet server browser), sets `DAT_006b42bd = 1` (stops polling), and starts the short UI transition timer into the server list.
+
+### Hook Implementation (`PortableEdition/portable_hooks.cpp`)
+- **Target VA**: `0x0057A920` (`FUN_0057a920`), calling convention `int __cdecl (void)` (0 arguments, returns `int` in `EAX`, plain `RET`).
+- **Safety guard**: Verifies `GetModuleHandleW(nullptr) == 0x00400000`, checks memory commit/readability via `VirtualQuery`, and validates the exact 19-byte prologue (`55 8B EC 83 E4 F8 81 EC 14 01 00 00 83 3D FC AC 63 00 FF`) before installing the MinHook inline detour.
+- **Detour behavior**: `HookedHaloCheckForUpdate()` immediately returns `2` ("up to date / no update available"), bypassing thread creation, `currentupdate.cfg` cleanup, and the defunct `hpcup.bungie.net` HTTP request while leaving Winsock/WinINet untouched for HAC2 and the server browser.
