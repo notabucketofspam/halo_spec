@@ -156,3 +156,36 @@ Halo CE enforces its single-instance limit at the very beginning of `WinMain` (`
   - `WS2_32.dll`, `DSOUND.dll`, `WINMM.dll`, `vorbisfile.dll`, `SHELL32.dll`, `binkw32.dll`, `WININET.dll`, `VERSION.dll`, `WSOCK32.dll` — all delay-loaded, so none load before `WinMain` or before `0x00544618`.
 - **Only local DLL loaded before `FUN_00546180`**: `strings.dll` (`LoadLibraryA("strings.dll")` inside `FUN_00582590` at `0x00544610`), which is a ~1.46 MB resource DLL (0 exports, ~1.07 MB `.rsrc`) passed directly to `LoadStringA`/`FindResourceExA`, making it awkward to proxy cleanly.
 - **Zero-patch bypass inside `dinput8.dll` (via Instance #1)**: Although Instance #2's `dinput8.dll` loads too late to intercept its own `CreateMutexA`, **Instance #1's** `dinput8.dll` can release the mutex right after loading (`0x00544ade`) by closing and nulling `*(HANDLE*)0x006bd1d0` (guarded by `GetModuleHandleW(nullptr) == 0x00400000`). Because `DAT_006bd1d0` is never used again until `WinMain`'s null-checked `CloseHandle` at `0x00544df9`, destroying the mutex in each running instance allows subsequent instances to pass `FUN_00546180(0)` cleanly with zero EXE patches and no extra proxy DLLs (only caveat: launching two instances simultaneously before Instance #1 reaches `0x00544ade`, or running alongside an un-shimmed stock instance).
+
+---
+
+## 6. Background Rendering (`-bgrender`)
+
+### Verified Window Procedure, Focus Flags & DirectInput Separation
+- **Window procedure (`WndProc`)**: `0x00544f40` (`LAB_00544f40`, registered via `DAT_006e1490 = &LAB_00544f40` in `WinMain` at `0x005445e0`, jump table at `0x00545930` / index table at `0x0054595c`).
+  - `WM_ACTIVATEAPP` (`0x001c`): handler at `0x0054534a`, sets `BL = (wParam == 0)` and calls focus-transition helper `FUN_005444d0`.
+  - `WM_KILLFOCUS` (`0x0008`, `0x00545428`), `WM_SETFOCUS` (`0x0007`, `0x005454be`), `WM_SIZE` (`0x0005`, `0x00545110`): inline the same state transitions.
+- **Global focus / inactive flag**: `DAT_006bd15c` (`uint8_t`):
+  - `0` = window active / focused.
+  - `1` = window inactive / unfocused / minimized.
+- **Separate DirectInput acquired flag**: `DAT_0064c528` (`uint8_t`):
+  - Cleared to `0` by `FUN_004934a0()` (calls `Unacquire()` on gamepad, mouse, and keyboard) and paired with `FUN_00493860()` (zeroes input buffers) whenever `DAT_006bd15c` transitions `0 -> 1`.
+  - Set to `1` by `FUN_004933e0()` (calls `Acquire()` on keyboard, mouse, and gamepad) when `DAT_006bd15c` transitions `1 -> 0`.
+  - Checked at entry to `FUN_00493520()` (input polling in the main loop): returns immediately when `DAT_0064c528 == 0`.
+- **Fullscreen vs. windowed**: `DAT_006b8404` (`0` = windowed/`-window`, `1` = fullscreen). In windowed mode, losing focus does not minimize the window; it only sets `DAT_006bd15c = 1`, pauses audio (`DAT_006c04c2 = 1`), and unacquires DirectInput.
+
+### All Main-Loop Readers of `DAT_006bd15c` (`FUN_004ca9c0`)
+Outside `WndProc` (`0x00544f40..0x005458ff`) and `FUN_005444d0`, **every** read of `DAT_006bd15c` in `haloce.exe` is inside the main loop `FUN_004ca9c0` (where `BL == 0`):
+
+| Site VA | Original Instructions & Bytes | Role | `-bgrender` Patch |
+|---|---|---|---|
+| `0x004cae7d` | `38 1D 5C D1 6B 00` (`CMP [0x006bd15c], BL`) / `74 0E` (`JZ 0x004cae93`) | Skips the entire tick + render body (`JMP 0x004cb532`) when unfocused in menu / singleplayer (`g_network_mode != 1 && != 2`) | `0x004cae83`: `74` -> `EB` (`JMP 0x004cae93`) |
+| `0x004cb314` | `38 1D 5C D1 6B 00` / `A0 F9 47 6B 00` / `88 5C 24 17` / `75 11` (`JNZ 0x004cb336`) | Leaves render flag `bVar11 = 0` when unfocused, skipping `FUN_004cc5c0` (scene render) and `FUN_004cc8a0` (`Present`) | `0x004cb323`: `75 11` -> `90 90` (`NOP; NOP`) |
+| `0x004cb4e8` | `38 1D 5C D1 6B 00` / `75 05` (`JNZ 0x004cb4f5`) / `E8 8B 0D 00 00` (`CALL 0x004cc280`) | Skips `FUN_004cc280` (non-ticking / loading UI render) when unfocused | `0x004cb4ee`: `75 05` -> `90 90` (`NOP; NOP`) |
+| `0x004cb5a3` | `38 1D 5C D1 6B 00` / `74 29` (`JZ 0x004cb5d4`) | Calls `MsgWaitForMultipleObjects(0, NULL, FALSE, 100ms or 20ms, QS_ALLINPUT)` when unfocused | `0x004cb5a9`: `74` -> `EB` (`JMP 0x004cb5d4`) |
+
+### Safety & Implementation (`PortableEdition/portable_hooks.cpp`)
+- **Opt-in CLI gating**: `HasCommandLineFlag(L"-bgrender")` performs a case-insensitive exact-token scan of `GetCommandLineW()` (without importing `shell32.dll`). Without `-bgrender`, zero bytes are patched.
+- **Input release preserved**: `WndProc`, `FUN_005444d0`, and `DAT_006bd15c` are left untouched, so mouse/keyboard unacquire (`FUN_004934a0`) and re-acquire (`FUN_004933e0`) work identically to stock Halo CE.
+- **Minimize / `D3DERR_DEVICELOST` safety**: `FUN_0051ba30` (`IDirect3DDevice9::Present`, vtable `+0x44`) already catches `D3DERR_DEVICELOST` (`0x88760868`) and sets `DAT_0075c408 = 1`, causing `FUN_0051adb0` -> `FUN_00519630` to release default-pool resources, retry `Reset` (vtable `+0x40`) with `Sleep(50)`, and skip scene rendering/presenting until the device recovers.
+- **Guards**: All 4 sites are checked with `GetModuleHandleW(nullptr) == 0x00400000`, `VirtualQuery`, and exact byte signatures before applying the 6 total patch bytes via `VirtualProtect` + `FlushInstructionCache`.

@@ -57,6 +57,57 @@ constexpr uintptr_t kHaloImageBase = 0x00400000;
 constexpr uintptr_t kHaloCheckForUpdateVa = 0x0057A920;
 constexpr uintptr_t kHaloUpdateCheckWidgetVa = 0x004A7850;
 constexpr uintptr_t kHaloSingleInstanceMutexVa = 0x006BD1D0;
+
+// Halo CE 1.0.10 (01.00.10.0621) main loop (FUN_004ca9c0) unfocused render-skip & sleep gates
+// All 4 read DAT_006bd15c (window inactive/unfocused flag); patching only these keeps
+// WndProc (0x00544f40) and DirectInput Acquire/Unacquire (FUN_004933e0 / FUN_004934a0) intact.
+//
+// 1) 0x004cae7d: Menu/SP unfocused tick+render skip
+//    38 1D 5C D1 6B 00          cmp byte ptr [0x006bd15c], bl
+//    74 0E                      jz  0x004cae93  -> EB 0E (jmp 0x004cae93)
+constexpr uintptr_t kHaloBgRenderMenuSkipVa = 0x004CAE7D;
+constexpr uint8_t kHaloBgRenderMenuSkipSig[] = {
+    0x38, 0x1D, 0x5C, 0xD1, 0x6B, 0x00, 0x74, 0x0E,
+    0x83, 0xFD, 0x01, 0x74, 0x09, 0x83, 0xFD, 0x02,
+};
+constexpr uint8_t kHaloBgRenderMenuSkipPatch[] = {0xEB};
+
+// 2) 0x004cb314: In-game unfocused render-skip gate (bVar11 -> FUN_004cc5c0 + FUN_004cc8a0)
+//    38 1D 5C D1 6B 00          cmp byte ptr [0x006bd15c], bl
+//    A0 F9 47 6B 00             mov al, byte ptr [0x006b47f9]
+//    88 5C 24 17                mov byte ptr [esp + 0x17], bl
+//    75 11                      jnz 0x004cb336  -> 90 90 (nop; nop)
+constexpr uintptr_t kHaloBgRenderGameSkipVa = 0x004CB314;
+constexpr uint8_t kHaloBgRenderGameSkipSig[] = {
+    0x38, 0x1D, 0x5C, 0xD1, 0x6B, 0x00,
+    0xA0, 0xF9, 0x47, 0x6B, 0x00,
+    0x88, 0x5C, 0x24, 0x17,
+    0x75, 0x11,
+};
+constexpr uint8_t kHaloBgRenderGameSkipPatch[] = {0x90, 0x90};
+
+// 3) 0x004cb4e8: Non-ticking / loading UI unfocused render-skip gate (FUN_004cc280)
+//    38 1D 5C D1 6B 00          cmp byte ptr [0x006bd15c], bl
+//    75 05                      jnz 0x004cb4f5  -> 90 90 (nop; nop)
+//    E8 8B 0D 00 00             call 0x004cc280
+constexpr uintptr_t kHaloBgRenderUiSkipVa = 0x004CB4E8;
+constexpr uint8_t kHaloBgRenderUiSkipSig[] = {
+    0x38, 0x1D, 0x5C, 0xD1, 0x6B, 0x00,
+    0x75, 0x05,
+    0xE8, 0x8B, 0x0D, 0x00, 0x00,
+};
+constexpr uint8_t kHaloBgRenderUiSkipPatch[] = {0x90, 0x90};
+
+// 4) 0x004cb5a3: Unfocused MsgWaitForMultipleObjects sleep (100ms menu/SP, 20ms MP)
+//    38 1D 5C D1 6B 00          cmp byte ptr [0x006bd15c], bl
+//    74 29                      jz  0x004cb5d4  -> EB 29 (jmp 0x004cb5d4)
+constexpr uintptr_t kHaloBgRenderSleepVa = 0x004CB5A3;
+constexpr uint8_t kHaloBgRenderSleepSig[] = {
+    0x38, 0x1D, 0x5C, 0xD1, 0x6B, 0x00,
+    0x74, 0x29,
+    0x0F, 0xBF, 0x05, 0xB0, 0x47, 0x6B, 0x00,
+};
+constexpr uint8_t kHaloBgRenderSleepPatch[] = {0xEB};
 // Expected prologue at 0x0057A920:
 //   55                         push ebp
 //   8B EC                      mov  ebp, esp
@@ -859,6 +910,133 @@ void ReleaseSingleInstanceMutex() {
   }
 }
 
+bool EqualsInsensitiveW(std::wstring_view a, std::wstring_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        wchar_t ca = a[i];
+        wchar_t cb = b[i];
+        if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca + (L'a' - L'A'));
+        if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb + (L'a' - L'A'));
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Lightweight case-insensitive token check on GetCommandLineW() without importing shell32.dll.
+bool HasCommandLineFlag(std::wstring_view flag) {
+    LPCWSTR cmdLine = GetCommandLineW();
+    if (!cmdLine) {
+        return false;
+    }
+
+    const wchar_t* p = cmdLine;
+    while (*p != L'\0') {
+        while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') {
+            ++p;
+        }
+        if (*p == L'\0') {
+            break;
+        }
+
+        std::wstring token;
+        bool inQuotes = false;
+        while (*p != L'\0') {
+            if (*p == L'"') {
+                inQuotes = !inQuotes;
+                ++p;
+                continue;
+            }
+            if (!inQuotes && (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n')) {
+                break;
+            }
+            token.push_back(*p);
+            ++p;
+        }
+
+        if (EqualsInsensitiveW(token, flag)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool VerifyReadableSignature(uintptr_t targetVa, const uint8_t* expectedSig, size_t sigLen) {
+    auto* target = reinterpret_cast<const uint8_t*>(targetVa);
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (VirtualQuery(target, &mbi, sizeof(mbi)) != sizeof(mbi)) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT) {
+        return false;
+    }
+    constexpr DWORD kReadableMask =
+        PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & kReadableMask) == 0 || (mbi.Protect & PAGE_GUARD) != 0) {
+        return false;
+    }
+    uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if (targetVa + sigLen > regionEnd) {
+        return false;
+    }
+
+    return std::memcmp(target, expectedSig, sigLen) == 0;
+}
+
+struct HaloBytePatch {
+    uintptr_t checkVa;
+    const uint8_t* expectedSig;
+    size_t sigLen;
+    size_t patchOffset;
+    const uint8_t* patchBytes;
+    size_t patchLen;
+};
+
+// Must be called with g_hookMutex held.
+void InstallHaloBackgroundRenderPatchLocked() {
+    if (!HasCommandLineFlag(L"-bgrender")) {
+        return;
+    }
+
+    HMODULE exeMod = GetModuleHandleW(nullptr);
+    if (reinterpret_cast<uintptr_t>(exeMod) != kHaloImageBase) {
+        return;
+    }
+
+    constexpr HaloBytePatch kPatches[] = {
+        {kHaloBgRenderMenuSkipVa, kHaloBgRenderMenuSkipSig, sizeof(kHaloBgRenderMenuSkipSig), 6,
+         kHaloBgRenderMenuSkipPatch, sizeof(kHaloBgRenderMenuSkipPatch)},
+        {kHaloBgRenderGameSkipVa, kHaloBgRenderGameSkipSig, sizeof(kHaloBgRenderGameSkipSig), 15,
+         kHaloBgRenderGameSkipPatch, sizeof(kHaloBgRenderGameSkipPatch)},
+        {kHaloBgRenderUiSkipVa, kHaloBgRenderUiSkipSig, sizeof(kHaloBgRenderUiSkipSig), 6,
+         kHaloBgRenderUiSkipPatch, sizeof(kHaloBgRenderUiSkipPatch)},
+        {kHaloBgRenderSleepVa, kHaloBgRenderSleepSig, sizeof(kHaloBgRenderSleepSig), 6,
+         kHaloBgRenderSleepPatch, sizeof(kHaloBgRenderSleepPatch)},
+    };
+
+    // Verify all 4 target signatures before modifying any bytes.
+    for (const auto& patch : kPatches) {
+        if (!VerifyReadableSignature(patch.checkVa, patch.expectedSig, patch.sigLen)) {
+            return;
+        }
+    }
+
+    for (const auto& patch : kPatches) {
+        auto* dst = reinterpret_cast<uint8_t*>(patch.checkVa + patch.patchOffset);
+        DWORD oldProtect = 0;
+        if (VirtualProtect(dst, patch.patchLen, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+            std::memcpy(dst, patch.patchBytes, patch.patchLen);
+            FlushInstructionCache(GetCurrentProcess(), dst, patch.patchLen);
+            DWORD ignored = 0;
+            VirtualProtect(dst, patch.patchLen, oldProtect, &ignored);
+        }
+    }
+}
+
 // Must be called with g_hookMutex held.
 void InstallHaloUpdateCheckSkipHookLocked() {
     HMODULE exeMod = GetModuleHandleW(nullptr);
@@ -1038,6 +1216,9 @@ void InstallHooks() {
 
     // 3. Skip Halo CE 1.0.10's defunct online auto-update check on Multiplayer -> Internet.
     InstallHaloUpdateCheckSkipHookLocked();
+
+    // 4. Optional -bgrender: keep rendering while unfocused (leaves DirectInput unacquire intact).
+    InstallHaloBackgroundRenderPatchLocked();
 }
 
 void ShutdownHooks(bool processTerminating) {
