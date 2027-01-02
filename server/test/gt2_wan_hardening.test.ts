@@ -33,6 +33,7 @@ import {
   type Gt2StateChangeInfo,
   gt2SerialLessOrEqual,
   gt2SerialLessThan,
+  pollGt2TransportPeers,
 } from "../src/net/gt2.js";
 
 function buildReliableHeaderPacket(
@@ -634,5 +635,149 @@ describe("WAN snapshot pacing, same-port reconnect guards, and lifecycle reason 
     assert.equal(transitions[2].info.reason, "incoming_0x68_ctrl_close");
     assert.equal(transitions[2].info.pendingReliable, 3);
     assert.ok(transitions[2].info.idleMs >= 0);
+  });
+
+  it("polls retransmits at 500 ms for connected pre-ready peers (0x22, 0x21, 0x0a) when 0 players are ready", () => {
+    const { peer, sent } = connectPeer();
+    const t0 = 10_000;
+
+    // CH0 0x04 uses serial 2 and is ACKed by client before [JOIN]
+    peer.sendReliablePayload(Buffer.from([0x04, 0x00, 0x01, 0x02]), t0 - 100);
+    peer.handleControlOrHandshake(buildAck0x64(3), t0 - 50);
+    assert.equal(peer.getPendingReliableCount(), 0);
+    sent.length = 0;
+
+    // Server sends 3 back-to-back pre-ready join frames: serial=3 (0x22), serial=4 (0x21), serial=5 (0x0a)
+    peer.sendReliablePayload(Buffer.from([0x22, 0x01, 0x02, 0x03]), t0);
+    peer.sendReliablePayload(Buffer.from([0x21, 0x04, 0x05, 0x06]), t0);
+    peer.sendReliablePayload(Buffer.from([0x0a, 0x07, 0x08, 0x09]), t0);
+    assert.equal(peer.getPendingReliableCount(), 3);
+    assert.deepEqual(
+      sent.map((p) => p.readInt16BE(3)),
+      [3, 4, 5],
+    );
+    sent.length = 0;
+
+    // Simulate 0 ready players: transport poll runs independently of SLOT_FLAG_READY
+    const beforeTimeout = pollGt2TransportPeers([peer], {
+      nowMs: t0 + GT2_RETRANSMIT_BASE_MS - 1,
+      inactivityTimeoutMs: 15_000,
+    });
+    assert.equal(beforeTimeout.retransmittedPackets, 0);
+    assert.equal(sent.length, 0);
+
+    const atTimeout = pollGt2TransportPeers([peer], {
+      nowMs: t0 + GT2_RETRANSMIT_BASE_MS,
+      inactivityTimeoutMs: 15_000,
+    });
+    assert.equal(atTimeout.retransmittedPackets, 3);
+    assert.equal(sent.length, 3);
+    assert.deepEqual(
+      sent.map((p) => p.readInt16BE(3)),
+      [3, 4, 5],
+    );
+
+    // Verify index.ts runs pollGt2TransportPeers before the 0-ready-players early return
+    const indexSrc = readFileSync(resolve(import.meta.dirname, "../src/index.ts"), "utf8");
+    const pollIdx = indexSrc.indexOf("pollGt2TransportPeers(");
+    const readyReturnIdx = indexSrc.indexOf("if (getReadySlots().length === 0)");
+    assert.ok(pollIdx > 0 && readyReturnIdx > 0 && pollIdx < readyReturnIdx);
+  });
+
+  it("reports true elapsed idleMs and connectedMs in onStateChange prior to receiving 0x68", () => {
+    const transitions: Array<{ prev: string; next: string; info: Gt2StateChangeInfo }> = [];
+    const sent: Buffer[] = [];
+    const t0 = 50_000;
+    const peer = new Gt2PeerSession(
+      "198.51.100.77:2302",
+      {
+        send: (buf) => sent.push(Buffer.from(buf)),
+        onStateChange: (_id, prev, next, info) => transitions.push({ prev, next, info }),
+      },
+      t0,
+    );
+
+    const clientChallenge = generateGt2Challenge(32);
+    const clientDh = generateDhKeyPair();
+    peer.handleControlOrHandshake(
+      buildReliableHeaderPacket(GT2_MSG_CLIENT_CHALLENGE, 0, 0, clientChallenge),
+      t0 + 50,
+    );
+    const serverChallenge = sent[0].subarray(39, 71);
+    peer.handleControlOrHandshake(
+      buildReliableHeaderPacket(
+        GT2_MSG_CLIENT_RESPONSE,
+        1,
+        1,
+        Buffer.concat([gt2ChallengeTransform(serverChallenge), clientDh.publicKey]),
+      ),
+      t0 + 100,
+    );
+
+    // Client ACKs serial 2 at t0 + 300, then goes silent for 4250 ms before sending 0x68
+    peer.sendReliablePayload(Buffer.from([0x04, 0x00]), t0 + 100);
+    peer.handleControlOrHandshake(buildAck0x64(3), t0 + 300);
+
+    peer.sendReliablePayload(Buffer.from([0x22, 0x01]), t0 + 300);
+    peer.sendReliablePayload(Buffer.from([0x21, 0x02]), t0 + 300);
+    peer.sendReliablePayload(Buffer.from([0x0a, 0x03]), t0 + 300);
+
+    peer.handleControlOrHandshake(
+      Buffer.from([GT2_MAGIC_0, GT2_MAGIC_1, GT2_CTRL_CLOSE]),
+      t0 + 4_550,
+    );
+
+    const closeEv = transitions[transitions.length - 1];
+    assert.equal(closeEv.prev, "connected");
+    assert.equal(closeEv.next, "closed");
+    assert.equal(closeEv.info.reason, "incoming_0x68_ctrl_close");
+    assert.equal(closeEv.info.pendingReliable, 3);
+    assert.equal(closeEv.info.idleMs, 4_250);
+    assert.equal(closeEv.info.connectedMs, 4_450);
+  });
+
+  it("preserves missing serial in pendingReliable on incoming 0x65 Range ACK with a gap so it gets retransmitted", () => {
+    const { peer, sent } = connectPeer();
+    const t0 = 80_000;
+
+    // ACK serial 2 (CH0 0x04) so join frames are serials 3, 4, 5
+    peer.sendReliablePayload(Buffer.from([0x04, 0x00]), t0);
+    peer.handleControlOrHandshake(buildAck0x64(3), t0);
+    sent.length = 0;
+
+    // Send serial=3 (0x22), serial=4 (0x21), serial=5 (0x0a)
+    peer.sendReliablePayload(Buffer.from([0x22, 0x01]), t0);
+    peer.sendReliablePayload(Buffer.from([0x21, 0x02]), t0);
+    peer.sendReliablePayload(Buffer.from([0x0a, 0x03]), t0);
+    assert.equal(peer.getPendingReliableCount(), 3);
+    sent.length = 0;
+
+    // Client missed serial=3, received serial=4 and serial=5 -> sends 0x65 Range ACK [4..5]
+    peer.handleControlOrHandshake(buildRangeAck0x65(4, 5), t0 + 100);
+    assert.equal(peer.getPendingReliableCount(), 1);
+
+    // At +500 ms, missing serial=3 is retransmitted
+    assert.equal(peer.pollRetransmits(t0 + GT2_RETRANSMIT_BASE_MS), 1);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].readInt16BE(3), 3);
+
+    // Now test missing serial=4 when client ACKs serial=3 (0x64 expected=4) and sends 5-byte 0x65 [5]
+    peer.handleControlOrHandshake(buildAck0x64(6), t0 + 600);
+    assert.equal(peer.getPendingReliableCount(), 0);
+    sent.length = 0;
+
+    const t1 = t0 + 1_000;
+    peer.sendReliablePayload(Buffer.from([0x22, 0x11]), t1); // serial=6
+    peer.sendReliablePayload(Buffer.from([0x21, 0x22]), t1); // serial=7 (dropped)
+    peer.sendReliablePayload(Buffer.from([0x0a, 0x33]), t1); // serial=8
+    sent.length = 0;
+
+    peer.handleControlOrHandshake(buildAck0x64(7), t1 + 50);
+    peer.handleControlOrHandshake(buildRangeAck0x65(8), t1 + 60);
+    assert.equal(peer.getPendingReliableCount(), 1);
+
+    assert.equal(peer.pollRetransmits(t1 + GT2_RETRANSMIT_BASE_MS), 1);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].readInt16BE(3), 7);
   });
 });

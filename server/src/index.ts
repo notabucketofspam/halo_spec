@@ -113,6 +113,7 @@ import {
   GT2_MSG_CLIENT_CHALLENGE,
   GT2_PACED_SEND_MAX_PER_TICK,
   Gt2PeerSession,
+  pollGt2TransportPeers,
 } from "./net/gt2.js";
 import { QR1_MAGIC, handleQr1Packet } from "./net/qr1.js";
 import {
@@ -1586,9 +1587,11 @@ function getOrCreatePeer(peerId: string, address: string, rport: number): Gt2Pee
         socket.send(data, rport, address);
       },
       onStateChange(id, prev, next, info) {
+        const elapsedPart =
+          info.connectedMs !== undefined ? ` connectedMs=${info.connectedMs}` : "";
         logger.info(
           "lifecycle",
-          `[GT2] ${id}: ${prev} -> ${next} reason=${info.reason} pendingReliable=${info.pendingReliable} idleMs=${info.idleMs}`,
+          `[GT2] ${id}: ${prev} -> ${next} reason=${info.reason} pendingReliable=${info.pendingReliable} idleMs=${info.idleMs}${elapsedPart}`,
         );
         if (peers.get(id) !== peer) {
           return;
@@ -1763,21 +1766,12 @@ socket.on("listening", () => {
 const EXACT_TICK_MS = 1000 / 30;
 let lastSimNowMs = performance.now();
 let simAccumMs = 0;
+let lastPacedDrainMs = 0;
 
 function runOneSimTick(): void {
   const ready = getReadySlots();
   if (ready.length === 0) {
     return;
-  }
-
-  // Drain paced initial world snapshot reliable frames at a steady WAN-safe rate
-  // (GT2_PACED_SEND_MAX_PER_TICK per 30 Hz sim tick) in strict serial order.
-  const nowMs = Date.now();
-  for (const slot of ready) {
-    const peer = peers.get(slot.peerId);
-    if (peer && peer.state === "connected" && peer.getPacedReliableQueueLength() > 0) {
-      peer.drainPacedReliableQueue(GT2_PACED_SEND_MAX_PER_TICK, nowMs);
-    }
   }
 
   world.advanceGameTick();
@@ -1942,13 +1936,23 @@ function runOneSimTick(): void {
 
 const simTimer = setInterval(() => {
   const now = Date.now();
-  for (const peer of [...peers.values()]) {
-    if (peer.state !== "closed" && peer.isTimedOut(PEER_INACTIVITY_TIMEOUT_MS, now)) {
-      logger.info("lifecycle", `[GT2] ${peer.id}: inactivity timeout (${PEER_INACTIVITY_TIMEOUT_MS}ms)`);
-      peer.timeoutClose();
-    } else if (peer.state === "connected") {
-      peer.pollRetransmits(now);
+  if (peers.size > 0) {
+    const shouldDrainPaced = now - lastPacedDrainMs >= EXACT_TICK_MS;
+    if (shouldDrainPaced) {
+      lastPacedDrainMs = now;
     }
+    pollGt2TransportPeers(peers.values(), {
+      nowMs: now,
+      inactivityTimeoutMs: PEER_INACTIVITY_TIMEOUT_MS,
+      drainPaced: shouldDrainPaced,
+      maxPacedPerPeer: GT2_PACED_SEND_MAX_PER_TICK,
+      onInactivityTimeout(peer) {
+        logger.info(
+          "lifecycle",
+          `[GT2] ${peer.id}: inactivity timeout (${PEER_INACTIVITY_TIMEOUT_MS}ms)`,
+        );
+      },
+    });
   }
   const nowPerf = performance.now();
   simAccumMs += Math.min(nowPerf - lastSimNowMs, EXACT_TICK_MS * 4);

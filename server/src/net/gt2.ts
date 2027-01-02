@@ -68,6 +68,62 @@ export interface Gt2StateChangeInfo {
   reason: string;
   pendingReliable: number;
   idleMs: number;
+  connectedMs?: number;
+}
+
+export interface Gt2TransportPollOptions {
+  nowMs?: number;
+  inactivityTimeoutMs?: number;
+  drainPaced?: boolean;
+  maxPacedPerPeer?: number;
+  maxRetransmitsPerPeer?: number;
+  onInactivityTimeout?: (peer: Gt2PeerSession) => void;
+}
+
+export interface Gt2TransportPollResult {
+  timedOutPeers: number;
+  drainedPackets: number;
+  retransmittedPackets: number;
+}
+
+/**
+ * Polls all active GT2 peers for inactivity timeouts, paced reliable queue
+ * draining, and reliable retransmission timers independently of game-world
+ * readiness (`SLOT_FLAG_READY`).
+ */
+export function pollGt2TransportPeers(
+  peers: Iterable<Gt2PeerSession>,
+  options: Gt2TransportPollOptions = {},
+): Gt2TransportPollResult {
+  const nowMs = options.nowMs ?? Date.now();
+  const inactivityTimeoutMs = options.inactivityTimeoutMs;
+  const drainPaced = options.drainPaced ?? true;
+  const maxPacedPerPeer = options.maxPacedPerPeer ?? GT2_PACED_SEND_MAX_PER_TICK;
+  const maxRetransmitsPerPeer =
+    options.maxRetransmitsPerPeer ?? GT2_RETRANSMIT_MAX_PER_TICK;
+
+  let timedOutPeers = 0;
+  let drainedPackets = 0;
+  let retransmittedPackets = 0;
+
+  for (const peer of [...peers]) {
+    if (
+      inactivityTimeoutMs !== undefined &&
+      peer.state !== "closed" &&
+      peer.isTimedOut(inactivityTimeoutMs, nowMs)
+    ) {
+      options.onInactivityTimeout?.(peer);
+      peer.timeoutClose(nowMs);
+      timedOutPeers += 1;
+    } else if (peer.state === "connected") {
+      if (drainPaced && peer.getPacedReliableQueueLength() > 0) {
+        drainedPackets += peer.drainPacedReliableQueue(maxPacedPerPeer, nowMs);
+      }
+      retransmittedPackets += peer.pollRetransmits(nowMs, maxRetransmitsPerPeer);
+    }
+  }
+
+  return { timedOutPeers, drainedPackets, retransmittedPackets };
 }
 
 export interface Gt2RetransmitInfo {
@@ -121,6 +177,7 @@ export class Gt2PeerSession {
   private recvReorderBuffer = new Map<number, Buffer>();
   private closeTimer: ReturnType<typeof setTimeout> | null = null;
   private lastRecvTime: number;
+  private connectedAtMs: number | null = null;
 
   /** Next reliable serial number that will be assigned (15-bit, wraps at 0x8000). */
   getNextSendSerial(): number {
@@ -164,6 +221,7 @@ export class Gt2PeerSession {
     this.pendingReliable.clear();
     this.recvReorderBuffer.clear();
     this.pacedReliableQueue.length = 0;
+    this.connectedAtMs = null;
   }
 
   /** Returns true once the peer has ACKed `serial` (i.e. `expected_serial > serial` mod 0x8000). */
@@ -172,10 +230,10 @@ export class Gt2PeerSession {
     return gt2SerialLessOrEqual(needed, this.peerExpectedSerial);
   }
 
-  constructor(id: string, callbacks: Gt2PeerCallbacks) {
+  constructor(id: string, callbacks: Gt2PeerCallbacks, nowMs = Date.now()) {
     this.id = id;
     this.callbacks = callbacks;
-    this.lastRecvTime = Date.now();
+    this.lastRecvTime = nowMs;
   }
 
   /** Timestamp (ms) of the last incoming packet from this peer. */
@@ -192,7 +250,7 @@ export class Gt2PeerSession {
    * Transitions a dead/timed-out peer to `closed` without waiting for a remote ACK,
    * triggering `onStateChange` so server-side player/biped cleanup runs immediately.
    */
-  timeoutClose(): void {
+  timeoutClose(nowMs = Date.now()): void {
     if (this.closeTimer) {
       clearTimeout(this.closeTimer);
       this.closeTimer = null;
@@ -200,13 +258,13 @@ export class Gt2PeerSession {
     if (this.state === "closed") {
       return;
     }
-    this.setState("closed", "inactivity_timeout");
+    this.setState("closed", "inactivity_timeout", nowMs);
   }
 
   /**
    * Immediately sends a GT2 Connect Close (0x06) and transitions to closed.
    */
-  close(): void {
+  close(nowMs = Date.now()): void {
     if (this.closeTimer) {
       clearTimeout(this.closeTimer);
       this.closeTimer = null;
@@ -214,9 +272,9 @@ export class Gt2PeerSession {
     if (this.state === "closed") {
       return;
     }
-    const pkt = this.buildReliablePacket(GT2_MSG_CONNECT_CLOSE, Buffer.alloc(0));
+    const pkt = this.buildReliablePacket(GT2_MSG_CONNECT_CLOSE, Buffer.alloc(0), nowMs);
     this.callbacks.send(pkt);
-    this.setState("closed", "local_close");
+    this.setState("closed", "local_close", nowMs);
   }
 
   /**
@@ -233,25 +291,42 @@ export class Gt2PeerSession {
     this.closeTimer.unref?.();
   }
 
-  private setState(next: Gt2State, reason: string): void {
+  private setState(
+    next: Gt2State,
+    reason: string,
+    nowMs = Date.now(),
+    idleMsOverride?: number,
+  ): void {
     if (this.state !== next) {
       const prev = this.state;
       const pendingBeforeClear = this.pendingReliable.size;
-      const idleMs = Math.max(0, Date.now() - this.lastRecvTime);
+      const idleMs = Math.max(0, idleMsOverride ?? nowMs - this.lastRecvTime);
+      let connectedMs: number | undefined;
+      if (next === "connected") {
+        this.connectedAtMs = nowMs;
+      } else if (next === "closed") {
+        if (prev === "connected" && this.connectedAtMs !== null) {
+          connectedMs = Math.max(0, nowMs - this.connectedAtMs);
+        }
+        this.connectedAtMs = null;
+      }
       this.state = next;
       if (next === "closed") {
         this.pendingReliable.clear();
         this.recvReorderBuffer.clear();
         this.pacedReliableQueue.length = 0;
+        const elapsedPart = connectedMs !== undefined ? ` connectedMs=${connectedMs}` : "";
         this.logVerbose(
-          `[!] ${this.id} GT2 ${prev} -> closed reason=${reason} pendingReliable=${pendingBeforeClear} idleMs=${idleMs}`,
+          `[!] ${this.id} GT2 ${prev} -> closed reason=${reason} pendingReliable=${pendingBeforeClear} idleMs=${idleMs}${elapsedPart}`,
         );
       }
-      this.callbacks.onStateChange?.(this.id, prev, next, {
+      const info: Gt2StateChangeInfo = {
         reason,
         pendingReliable: pendingBeforeClear,
         idleMs,
-      });
+        ...(connectedMs !== undefined ? { connectedMs } : {}),
+      };
+      this.callbacks.onStateChange?.(this.id, prev, next, info);
     }
   }
 
@@ -476,11 +551,13 @@ export class Gt2PeerSession {
   /**
    * Handles a GT2 control or handshake datagram (starting with 0xFE 0xFE).
    */
-  handleControlOrHandshake(buf: Uint8Array): void {
+  handleControlOrHandshake(buf: Uint8Array, nowMs = Date.now()): void {
     if (buf.length < 3 || buf[0] !== GT2_MAGIC_0 || buf[1] !== GT2_MAGIC_1) {
       return;
     }
-    this.lastRecvTime = Date.now();
+    const prevLastRecvTime = this.lastRecvTime;
+    const idleMsBeforeRecv = Math.max(0, nowMs - prevLastRecvTime);
+    this.lastRecvTime = nowMs;
 
     const msgType = buf[2];
 
@@ -532,7 +609,7 @@ export class Gt2PeerSession {
         );
         return;
       }
-      this.setState("closed", "incoming_0x68_ctrl_close");
+      this.setState("closed", "incoming_0x68_ctrl_close", nowMs, idleMsBeforeRecv);
       return;
     }
 
@@ -586,17 +663,18 @@ export class Gt2PeerSession {
         this.pendingReliable.clear();
         this.recvReorderBuffer.clear();
         this.pacedReliableQueue.length = 0;
+        this.connectedAtMs = null;
         this.lastClientChallenge = Buffer.from(clientChallenge);
         this.serverChallenge = generateGt2Challenge(32);
         this.dhKeyPair = generateDhKeyPair();
       }
 
       const respPayload = Buffer.concat([clientChallengeResponse, this.serverChallenge]);
-      const pkt = this.buildReliablePacket(GT2_MSG_SERVER_CHALLENGE, respPayload);
+      const pkt = this.buildReliablePacket(GT2_MSG_SERVER_CHALLENGE, respPayload, nowMs);
       this.logVerbose(
         `[->] ${this.id} len=${pkt.length} GT2 msg_type=${fmtHexByte(GT2_MSG_SERVER_CHALLENGE)} [7:39]=${pkt.subarray(7, 39).toString("hex")} [39:71]=${pkt.subarray(39, 71).toString("hex")}`,
       );
-      this.setState("awaiting_response", "client_challenge_0x01");
+      this.setState("awaiting_response", "client_challenge_0x01", nowMs, idleMsBeforeRecv);
       this.callbacks.send(pkt);
       return;
     }
@@ -627,23 +705,27 @@ export class Gt2PeerSession {
         this.logVerbose(
           `[!] ${this.id} GT2 0x05 Connect Reject: challenge response mismatch (${mismatches.length} byte(s)) challenge=${this.serverChallenge.toString("hex")} expected=${expected.toString("hex")} received=${Buffer.from(serverChallengeResponse).toString("hex")} diffs=${mismatches.join(", ")}`,
         );
-        const rejectPkt = this.buildReliablePacket(GT2_MSG_CONNECT_REJECT, Buffer.alloc(0));
+        const rejectPkt = this.buildReliablePacket(GT2_MSG_CONNECT_REJECT, Buffer.alloc(0), nowMs);
         this.callbacks.send(rejectPkt);
-        this.setState("closed", "challenge_response_mismatch");
+        this.setState("closed", "challenge_response_mismatch", nowMs, idleMsBeforeRecv);
         return;
       }
 
       this.teaKey = deriveTeaKey(this.dhKeyPair.privateExp, clientPubKey);
       this.expectedRecvSerial = (serial + 1) & 0x7fff;
 
-      const acceptPkt = this.buildReliablePacket(GT2_MSG_CONNECT_ACCEPT, this.dhKeyPair.publicKey);
+      const acceptPkt = this.buildReliablePacket(
+        GT2_MSG_CONNECT_ACCEPT,
+        this.dhKeyPair.publicKey,
+        nowMs,
+      );
       this.callbacks.send(acceptPkt);
-      this.setState("connected", "client_response_0x03");
+      this.setState("connected", "client_response_0x03", nowMs, idleMsBeforeRecv);
       return;
     }
 
     if (msgType === GT2_MSG_CONNECT_CLOSE) {
-      this.setState("closed", "incoming_0x06_connect_close");
+      this.setState("closed", "incoming_0x06_connect_close", nowMs, idleMsBeforeRecv);
       return;
     }
 
@@ -712,11 +794,11 @@ export class Gt2PeerSession {
   /**
    * Handles an unreliable encrypted game datagram (escape prefix already stripped).
    */
-  handleEncryptedDatagram(buf: Uint8Array): void {
+  handleEncryptedDatagram(buf: Uint8Array, nowMs = Date.now()): void {
     if (this.state !== "connected" || !this.teaKey) {
       return;
     }
-    this.lastRecvTime = Date.now();
+    this.lastRecvTime = nowMs;
     const decrypted = teaDecryptPacket(buf, this.teaKey);
     const body = verifyAndStripCrc32(decrypted);
     this.logVerbose(
