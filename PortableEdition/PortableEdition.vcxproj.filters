@@ -13,31 +13,31 @@
       <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
       <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
     </Filter>
-    <Filter Include="Third Party\MinHook">
-      <UniqueIdentifier>{3A9C6D2E-4F71-4B8A-9E12-7C8B5D4A3F10}</UniqueIdentifier>
-    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="portable_hooks.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="third_party\minhook\include\MinHook.h">
-      <Filter>Third Party\MinHook</Filter>
+      <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="third_party\minhook\src\buffer.h">
-      <Filter>Third Party\MinHook</Filter>
+      <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="third_party\minhook\src\trampoline.h">
-      <Filter>Third Party\MinHook</Filter>
+      <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="third_party\minhook\src\hde\hde32.h">
-      <Filter>Third Party\MinHook</Filter>
+      <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="third_party\minhook\src\hde\pstdint.h">
-      <Filter>Third Party\MinHook</Filter>
+      <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="third_party\minhook\src\hde\table32.h">
-      <Filter>Third Party\MinHook</Filter>
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="bink_keygen.h">
+      <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
@@ -48,16 +48,19 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="third_party\minhook\src\buffer.c">
-      <Filter>Third Party\MinHook</Filter>
+      <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="third_party\minhook\src\hook.c">
-      <Filter>Third Party\MinHook</Filter>
+      <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="third_party\minhook\src\trampoline.c">
-      <Filter>Third Party\MinHook</Filter>
+      <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="third_party\minhook\src\hde\hde32.c">
-      <Filter>Third Party\MinHook</Filter>
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="bink_keygen.cpp">
+      <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

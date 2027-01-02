@@ -1,4 +1,5 @@
 #include "portable_hooks.h"
+#include "bink_keygen.h"
 
 #include <knownfolders.h>
 #include <objbase.h>
@@ -185,13 +186,17 @@ bool TryGetRootHiveName(HKEY hKey, std::string& outHive) {
 bool ResolveVirtualSection(HKEY hKey, std::string_view subKey, std::string& outSection) {
     std::string sub = TrimSlashes(subKey);
 
+    bool found = false;
     {
         std::lock_guard<std::mutex> lock(g_keyMutex);
         auto it = g_virtualKeys.find(hKey);
         if (it != g_virtualKeys.end()) {
             outSection = sub.empty() ? it->second : (it->second + "\\" + sub);
-            return true;
+            found = true;
         }
+    }
+    if (found) {
+      return true;
     }
 
     std::string hive;
@@ -253,6 +258,7 @@ void EnsureDefaultIniExists() {
     }
 }
 
+
 void EnsureUserdataDirExists() {
     if (!g_userdataDirW.empty()) {
         CreateDirectoryW(g_userdataDirW.c_str(), nullptr);
@@ -299,6 +305,24 @@ std::string EncodeHexBytes(const BYTE* data, DWORD size) {
         out.push_back(kHex[data[i] & 0x0F]);
     }
     return out;
+}
+
+void EnsureProductKeyInIni() {
+  if (g_iniPath.empty()) return;
+
+  constexpr const char* kHaloHklm = "HKLM\\Software\\Microsoft\\Microsoft Games\\Halo CE";
+  char buf[64] = {};
+  GetPrivateProfileStringA(kHaloHklm, "DigitalProductID", kMissingSentinel, buf, sizeof(buf),
+    g_iniPath.c_str());
+  if (std::strcmp(buf, kMissingSentinel) != 0) {
+    return;
+  }
+
+  auto generated = bink::GenerateHaloKey();
+  std::string hexDpid = EncodeHexBytes(generated.digitalProductId.data(),
+    static_cast<DWORD>(generated.digitalProductId.size()));
+  WritePrivateProfileStringA(kHaloHklm, "PID", generated.pid.c_str(), g_iniPath.c_str());
+  WritePrivateProfileStringA(kHaloHklm, "DigitalProductID", hexDpid.c_str(), g_iniPath.c_str());
 }
 
 // Shared INI query helper used by both RegQueryValueExA and RegQueryValueExW.
@@ -834,6 +858,7 @@ void InitPaths() {
 void InstallHooks() {
     InitPaths();
     EnsureDefaultIniExists();
+    EnsureProductKeyInIni();
 
     std::lock_guard<std::mutex> lock(g_hookMutex);
     if (g_minHookInitialized) {

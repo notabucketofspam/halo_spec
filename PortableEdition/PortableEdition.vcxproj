@@ -173,6 +173,7 @@
     </Manifest>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="bink_keygen.h" />
     <ClInclude Include="portable_hooks.h" />
     <ClInclude Include="third_party\minhook\include\MinHook.h" />
     <ClInclude Include="third_party\minhook\src\buffer.h" />
@@ -182,6 +183,7 @@
     <ClInclude Include="third_party\minhook\src\hde\table32.h" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="bink_keygen.cpp" />
     <ClCompile Include="dllmain.cpp" />
     <ClCompile Include="portable_hooks.cpp" />
     <ClCompile Include="third_party\minhook\src\buffer.c" />
