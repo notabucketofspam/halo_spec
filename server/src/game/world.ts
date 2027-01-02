@@ -5160,9 +5160,11 @@ export class WorldState {
     const noShields = (this.gameVariant.flags & UNIVERSAL_FLAG_NO_SHIELDS) !== 0;
     p.shieldVitality = noShields ? 0.0 : 1.0;
     p.shieldRechargeDelay = 0;
+    p.overshieldChargeTicks = 0;
     p.ticksSinceShieldDamage = 0;
     p.ticksSinceBodyDamage = 0;
     p.damageFlags = 0;
+    p.recentAttackers = [];
     p.dead = false;
     p.respawnTimer = 0;
     p.vitalityDirty = false;
@@ -5740,6 +5742,14 @@ export class WorldState {
    * skipped here to prevent server-timer vs. client-input double-stepping.
    */
   stepVehicles(): void {
+    for (const p of this.players.values()) {
+      if (p.splatterCooldownTicks > 0) {
+        p.splatterCooldownTicks -= 1;
+        if (p.splatterCooldownTicks === 0) {
+          p.splatterCooldownVehicleId = null;
+        }
+      }
+    }
     const all = Array.from(this.vehicles.values());
     // Vehicle-vs-vehicle mass-point sphere separation (`haloceded.exe:0x004f2350` -> `0x004f2a00`)
     this.resolveVehicleToVehicleCollisions(all);
@@ -6145,6 +6155,7 @@ export class WorldState {
         }
       }
 
+      const prevVehPos: Vec3 = { x: v.position.x, y: v.position.y, z: v.position.z };
       const prevVx = v.velocity.x;
       const prevVy = v.velocity.y;
       const prevVz = v.velocity.z;
@@ -7275,11 +7286,10 @@ export class WorldState {
         if (victim.vehicleExitGraceVehicleId === v.id && victim.vehicleExitGraceTicks > 0) {
           continue;
         }
-        if (victim.splatterCooldownTicks > 0) {
-          victim.splatterCooldownTicks -= 1;
-          if (victim.splatterCooldownTicks === 0) victim.splatterCooldownVehicleId = null;
+        let overlap = this.computePlayerVehicleOverlap(victim, v);
+        if (!overlap && !isParkedUnoccupied && vehSpeed >= VEHICLE_SPLATTER_MIN_VEH_SPEED) {
+          overlap = this.computeMovingVehicleSplatterOverlap(victim, v, prevVehPos);
         }
-        const overlap = this.computePlayerVehicleOverlap(victim, v);
         if (!overlap) continue;
 
         // Stationary / parked vehicle: when floorSampler is active, walking bipeds
@@ -7533,6 +7543,141 @@ export class WorldState {
   }
 
   /**
+   * Swept hull-envelope overlap check used strictly for moving vehicles
+   * (`vehSpeed >= VEHICLE_SPLATTER_MIN_VEH_SPEED`) when discrete mass-point
+   * spheres miss because `resolvePillCollisionSwept()` pushed the biped flush
+   * against `coll` BSP triangles, `coll` extends past mass points (e.g. Scorpion
+   * glacis / Banshee nose), hover bob shifted `localZ`, or high speed stepped
+   * across the biped between `prevVehPos` and `v.position`.
+   */
+  private computeMovingVehicleSplatterOverlap(
+    p: PlayerWorldState,
+    v: VehicleWorldState,
+    prevVehPos: Vec3,
+  ): { penetration: number; sepNx: number; sepNy: number } | null {
+    const bipedR = this.physics.bipedRadius;
+    const pillHeight = this.getPillHeight(p);
+    const mpBounds = computeVehicleLocalBounds(v.def);
+    let minX = mpBounds.minX;
+    let maxX = mpBounds.maxX;
+    let minY = mpBounds.minY;
+    let maxY = mpBounds.maxY;
+    let minZ = mpBounds.minZ;
+    let maxZ = mpBounds.maxZ;
+    const collTris = v.def.collTriangles;
+    if (collTris && collTris.length > 0) {
+      for (const tri of collTris) {
+        if (tri.ax < minX) minX = tri.ax;
+        if (tri.ax > maxX) maxX = tri.ax;
+        if (tri.ay < minY) minY = tri.ay;
+        if (tri.ay > maxY) maxY = tri.ay;
+        if (tri.az < minZ) minZ = tri.az;
+        if (tri.az > maxZ) maxZ = tri.az;
+        if (tri.bx < minX) minX = tri.bx;
+        if (tri.bx > maxX) maxX = tri.bx;
+        if (tri.by < minY) minY = tri.by;
+        if (tri.by > maxY) maxY = tri.by;
+        if (tri.bz < minZ) minZ = tri.bz;
+        if (tri.bz > maxZ) maxZ = tri.bz;
+        if (tri.cx < minX) minX = tri.cx;
+        if (tri.cx > maxX) maxX = tri.cx;
+        if (tri.cy < minY) minY = tri.cy;
+        if (tri.cy > maxY) maxY = tri.cy;
+        if (tri.cz < minZ) minZ = tri.cz;
+        if (tri.cz > maxZ) maxZ = tri.cz;
+      }
+    }
+
+    const fLen = Math.hypot(v.forward.x, v.forward.y, v.forward.z) || 1;
+    const fx = v.forward.x / fLen;
+    const fy = v.forward.y / fLen;
+    const fz = v.forward.z / fLen;
+    const uLen = Math.hypot(v.up.x, v.up.y, v.up.z) || 1;
+    const ux = v.up.x / uLen;
+    const uy = v.up.y / uLen;
+    const uz = v.up.z / uLen;
+    let lx = uy * fz - uz * fy;
+    let ly = uz * fx - ux * fz;
+    let lz = ux * fy - uy * fx;
+    const lLen = Math.hypot(lx, ly, lz);
+    if (lLen > 1e-6) {
+      lx /= lLen;
+      ly /= lLen;
+      lz /= lLen;
+    } else {
+      lx = -fy;
+      ly = fx;
+      lz = 0;
+    }
+
+    const contactMarginXY = 0.06;
+    const contactMarginZ = 0.15;
+    const effR = bipedR + contactMarginXY;
+
+    const samplePositions: Vec3[] = [
+      v.position,
+      {
+        x: (prevVehPos.x + v.position.x) * 0.5,
+        y: (prevVehPos.y + v.position.y) * 0.5,
+        z: (prevVehPos.z + v.position.z) * 0.5,
+      },
+    ];
+
+    for (const vehPos of samplePositions) {
+      const dx = p.position.x - vehPos.x;
+      const dy = p.position.y - vehPos.y;
+      const dz = p.position.z - vehPos.z;
+      const localX = dx * fx + dy * fy + dz * fz;
+      const localY = dx * lx + dy * ly + dz * lz;
+      const localZ = dx * ux + dy * uy + dz * uz;
+
+      if (localZ + pillHeight < minZ - contactMarginZ || localZ > maxZ + contactMarginZ) {
+        continue;
+      }
+      const clampedX = Math.max(minX, Math.min(maxX, localX));
+      const clampedY = Math.max(minY, Math.min(maxY, localY));
+      const ox = localX - clampedX;
+      const oy = localY - clampedY;
+      const dist2D = Math.hypot(ox, oy);
+      if (dist2D >= effR) continue;
+
+      let localNx: number;
+      let localNy: number;
+      let pen: number;
+      if (dist2D > 1e-6) {
+        pen = effR - dist2D;
+        localNx = ox / dist2D;
+        localNy = oy / dist2D;
+      } else {
+        const dLeft = localY - minY;
+        const dRight = maxY - localY;
+        const dBack = localX - minX;
+        const dFront = maxX - localX;
+        const minD = Math.min(dLeft, dRight, dBack, dFront);
+        pen = minD + effR;
+        if (minD === dLeft) {
+          localNx = 0;
+          localNy = -1;
+        } else if (minD === dRight) {
+          localNx = 0;
+          localNy = 1;
+        } else if (minD === dBack) {
+          localNx = -1;
+          localNy = 0;
+        } else {
+          localNx = 1;
+          localNy = 0;
+        }
+      }
+      const wnx = localNx * fx + localNy * lx;
+      const wny = localNx * fy + localNy * ly;
+      const wLen = Math.hypot(wnx, wny) || 1;
+      return { penetration: pen, sepNx: wnx / wLen, sepNy: wny / wLen };
+    }
+    return null;
+  }
+
+  /**
    * Decrements `respawnTimer` for all dead players and respawns those whose timer expires.
    * Called from the 30 Hz server loop so clients that stop sending `0x0d` while dead still respawn.
    */
@@ -7655,6 +7800,15 @@ export class WorldState {
       });
     }
     return out;
+  }
+
+  /**
+   * Advances the monotonic 30 Hz simulation tick counter (`gameTick`) when the
+   * live server drives subsystems individually (`stepRespawns`, `stepVehicles`, etc.)
+   * instead of calling `tick()`.
+   */
+  advanceGameTick(): void {
+    this.gameTick += 1;
   }
 
   /**

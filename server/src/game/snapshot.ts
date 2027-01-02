@@ -27,12 +27,14 @@ import {
   encodeRemotePlayerActionUpdate26,
   encodeSlayerScoreboard10,
   encodeUnitCreate1d,
+  encodeUnitUpdate04,
   encodeVehicleCreate1c,
   encodeVehicleCreate1e,
   encodeWeaponCreate20,
   resolvePlayerArmorChangeColors,
 } from "./messages.js";
 import type { PlayerWorldState, WorldState } from "./world.js";
+import type { Vec3 } from "../net/codecs.js";
 
 export interface SnapshotPacket {
   msgId: number;
@@ -412,6 +414,7 @@ export function buildInitialSnapshotPlan(
       payload: encodePlayerUnitBind08({
         playerIndex: newNetPlayerIndex,
         bipedObjectIndex: spawned.objectIndex,
+        field2: spawned.team,
         parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
         field4: 0xffff,
         weaponObjectIndices: weaponBind.weaponObjectIndices,
@@ -443,4 +446,81 @@ export function buildInitialSnapshotPlan(
     initialAction26,
     spawned,
   };
+}
+
+/**
+ * Builds the exact respawn packet sequence for a respawned player matching
+ * initial spawn (`snapshot.ts` step 7) and `haloceded.exe:0x00472440`:
+ * 1. `0x20` starting weapons (BEFORE biped and bind)
+ * 2. `0x1d` unit create with explicit facing, full `healthQuantized`/`shieldQuantized`, `flag16 = false`
+ * 3. `0x08` player unit bind with explicit `field2 = team`, `parentObjectIndex = 0`, `field4 = 0xffff`, weapons
+ * 4. `0x04` full-vitality unit update (`headerFlag1 = true`, `headerFlag2 = true`, `shieldStunned = false`)
+ *    so `haloce.exe` `FUN_0055eab0` populates `unit+0x540..0x54c` / `unit+0x53c` cleanly on the new biped.
+ * Never emits `0x00` (Object Delete) for the dead corpse or `0x1b` (Unit Drop Weapon).
+ */
+export function buildPlayerRespawnPackets(
+  world: WorldState,
+  respawned: PlayerWorldState,
+  newObjectIndex: number,
+  spawnPoint: Vec3,
+): SnapshotPacket[] {
+  const out: SnapshotPacket[] = [];
+  const netPlayerIndex = respawned.playerIndex + 1;
+  const healthQuantized = Math.max(0, Math.min(7, Math.round(respawned.bodyVitality * 7)));
+  const shieldQuantized = Math.max(0, Math.min(63, Math.round(respawned.shieldVitality * 0x15)));
+
+  out.push(...buildPlayerWeaponCreatePackets(respawned));
+
+  out.push({
+    msgId: 0x1d,
+    payload: encodeUnitCreate1d({
+      objectIndex: newObjectIndex,
+      playerIndex: netPlayerIndex,
+      facing: { x: Math.cos(respawned.yaw), y: Math.sin(respawned.yaw), z: 0 },
+      changeColors: resolvePlayerArmorChangeColors(
+        respawned.colorIndex,
+        respawned.team,
+        world.teamPlay,
+      ),
+      position: {
+        x: spawnPoint.x,
+        y: spawnPoint.y,
+        z: spawnPoint.z,
+      },
+      velocity: { x: 0, y: 0, z: 0 },
+      grenades: respawned.grenadeCounts,
+      healthQuantized,
+      shieldQuantized,
+      flag16: false,
+    }),
+  });
+
+  const weaponBind = buildWeaponBindFields(respawned);
+  out.push({
+    msgId: 0x08,
+    payload: encodePlayerUnitBind08({
+      playerIndex: netPlayerIndex,
+      bipedObjectIndex: newObjectIndex,
+      field2: respawned.team,
+      parentObjectIndex: NETWORK_OBJECT_INDEX_NONE,
+      field4: 0xffff,
+      weaponObjectIndices: weaponBind.weaponObjectIndices,
+      activeWeaponIndex: weaponBind.activeWeaponIndex,
+    }),
+  });
+
+  out.push({
+    msgId: 0x04,
+    payload: encodeUnitUpdate04({
+      objectIndex: newObjectIndex,
+      headerFlag1: true,
+      headerFlag2: true,
+      grenades: respawned.grenadeCounts,
+      healthQuantized,
+      shieldQuantized,
+      shieldStunned: false,
+    }),
+  });
+
+  return out;
 }

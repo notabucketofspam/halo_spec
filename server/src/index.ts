@@ -77,6 +77,7 @@ import {
 } from "./game/messages.js";
 import {
   buildInitialSnapshotPlan,
+  buildPlayerRespawnPackets,
   buildPlayerWeaponCreatePackets,
   buildWeaponBindFields,
 } from "./game/snapshot.js";
@@ -889,7 +890,7 @@ function flushWorldEvents(): void {
       }
       if (ev.applyShield || ev.shieldStunned) {
         const victim = world.getPlayer(ev.playerIndex);
-        if (victim && !victim.dead) {
+        if (victim && !victim.dead && victim.objectIndex === ev.objectIndex) {
           const healthQ = Math.max(0, Math.min(7, Math.round(ev.bodyVitality * 7)));
           const shieldQ = Math.max(0, Math.min(63, Math.round(ev.shieldVitality * 0x15)));
           broadcastReliable(
@@ -906,7 +907,7 @@ function flushWorldEvents(): void {
       }
     } else if (ev.type === "vitality") {
       const vitalityUnit = world.getPlayer(ev.playerIndex);
-      if (vitalityUnit && !vitalityUnit.dead) {
+      if (vitalityUnit && !vitalityUnit.dead && vitalityUnit.objectIndex === ev.objectIndex) {
         const healthQ = Math.max(0, Math.min(7, Math.round(ev.bodyVitality * 7)));
         const shieldQ = Math.max(0, Math.min(63, Math.round(ev.shieldVitality * 0x15)));
         broadcastReliable(
@@ -1134,46 +1135,55 @@ function flushWorldEvents(): void {
       );
       // Never send 0x00 Object Delete for ev.oldObjectIndex: 0x0c already unregistered
       // the dead biped's network index and transferred corpse ownership to haloce.exe (§5.5).
-      // Create starting weapons (0x20) BEFORE biped (0x1d) and bind (0x08),
-      // matching §3.3 / FUN_00472440. Never send 0x1b (Unit Drop Weapon) on respawn.
+      // Emit starting weapons (0x20) -> biped (0x1d) -> bind (0x08) -> full-vitality 0x04
+      // matching initial spawn (`snapshot.ts`) and `haloceded.exe:0x00472440`.
       if (respawned) {
-        for (const pkt of buildPlayerWeaponCreatePackets(respawned)) {
+        const respawnPackets = buildPlayerRespawnPackets(
+          world,
+          respawned,
+          ev.newObjectIndex,
+          ev.spawnPoint,
+        );
+        for (const pkt of respawnPackets) {
+          if (pkt.msgId === 0x08) {
+            logger.debug(
+              "combat",
+              `[tx] 0x08 playerUnitBind (respawn) p=${netPlayerIndex} biped=${ev.newObjectIndex} len=${pkt.payload.length}`,
+            );
+            if (logger.isEnabled("debug", "wire")) {
+              logger.debug(
+                "wire",
+                `[tx] 0x08 playerUnitBind len=${pkt.payload.length} hex=${pkt.payload.toString("hex")}`,
+              );
+            }
+          }
           sendSnapshotPacket((b) => broadcastReliable(b), pkt.msgId, pkt.payload);
         }
+      } else {
+        broadcastReliable(
+          encodeUnitCreate1d({
+            objectIndex: ev.newObjectIndex,
+            playerIndex: netPlayerIndex,
+            changeColors: resolvePlayerArmorChangeColors(0, 0, world.teamPlay),
+            position: {
+              x: ev.spawnPoint.x,
+              y: ev.spawnPoint.y,
+              z: ev.spawnPoint.z,
+            },
+            velocity: { x: 0, y: 0, z: 0 },
+            grenades: { frag: 2, plasma: 2 },
+            healthQuantized: 7,
+            shieldQuantized: 0x15,
+            flag16: false,
+          }),
+        );
+        broadcastReliable(
+          encodePlayerUnitBind08({
+            playerIndex: netPlayerIndex,
+            bipedObjectIndex: ev.newObjectIndex,
+          }),
+        );
       }
-      broadcastReliable(
-        encodeUnitCreate1d({
-          objectIndex: ev.newObjectIndex,
-          playerIndex: netPlayerIndex,
-          changeColors: resolvePlayerArmorChangeColors(
-            respawned?.colorIndex ?? 0,
-            respawned?.team ?? 0,
-            world.teamPlay,
-          ),
-          position: {
-            x: ev.spawnPoint.x,
-            y: ev.spawnPoint.y,
-            z: ev.spawnPoint.z,
-          },
-          velocity: { x: 0, y: 0, z: 0 },
-          grenades: respawned?.grenadeCounts ?? { frag: 2, plasma: 2 },
-        }),
-      );
-      const weaponBind = respawned ? buildWeaponBindFields(respawned) : undefined;
-      const pkt08 = encodePlayerUnitBind08({
-        playerIndex: netPlayerIndex,
-        bipedObjectIndex: ev.newObjectIndex,
-        weaponObjectIndices: weaponBind?.weaponObjectIndices,
-        activeWeaponIndex: weaponBind?.activeWeaponIndex,
-      });
-      logger.debug(
-        "combat",
-        `[tx] 0x08 playerUnitBind (respawn) p=${netPlayerIndex} biped=${ev.newObjectIndex} len=${pkt08.length}`,
-      );
-      if (logger.isEnabled("debug", "wire")) {
-        logger.debug("wire", `[tx] 0x08 playerUnitBind len=${pkt08.length} hex=${pkt08.toString("hex")}`);
-      }
-      broadcastReliable(pkt08);
       if (respawned) {
         const respawnSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
         if (respawnSlot) {
@@ -1645,6 +1655,7 @@ function runOneSimTick(): void {
   if (ready.length === 0) {
     return;
   }
+  world.advanceGameTick();
   world.stepRespawns();
   world.stepVehicles();
   world.stepProjectiles();
