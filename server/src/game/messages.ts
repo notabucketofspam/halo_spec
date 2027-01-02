@@ -238,20 +238,41 @@ export function decodeUnitUpdate04(buf: Uint8Array): UnitUpdate04 | null {
 }
 
 export interface PlayerAdd07 {
-  machineSlot: number; // 8b
-  playerDatum: number; // 32b
-  playerIndex: number; // 5b
-  playerInfo: number; // 32b
+  machineSlot: number; // 8b (0..15 index into 0x21 network_game_players[16])
+  playerDatum: number; // 32b (player datum handle, e.g. 0xe1000000 + slot)
+  playerIndex: number; // 5b (1-based network player_index: 1..16)
+  playerInfo: number; // 32b (team index written to player+0x20 & u8 player+0x66)
 }
 
-/** `0x07` (Player Add / Sync, 77b). */
+/**
+ * `0x07` (Player Add / Sync, 77b body / 96b = 12B framed, `hf=0` mandatory).
+ * Verified against `haloce.exe:0x0047a400` (`FUN_004e1d10` -> `FUN_004e1110`) and
+ * `haloceded.exe:0x00471f70`: `0x07` carries no `local_player_index` wire field;
+ * `haloce.exe` resolves local (`0`) vs remote (`-1`) by comparing
+ * `roster[machineSlot].machineIndex` (from `0x21`) against `*DAT_006b7368` (from `CH0 0x04` `fieldA`).
+ */
 export function encodePlayerAdd07(p: PlayerAdd07): Buffer {
   return frameBitstreamPacket(MSG_PLAYER_ADD, 0, (w) => {
-    w.writeUint8(p.machineSlot);
-    w.writeUint32(p.playerDatum);
+    w.writeUint8(p.machineSlot & 0xff);
+    w.writeUint32(p.playerDatum >>> 0);
     w.writeBits(p.playerIndex & 0x1f, 5);
-    w.writeUint32(p.playerInfo);
+    w.writeUint32(p.playerInfo >>> 0);
   });
+}
+
+/** Decodes `0x07` (Player Add / Sync). */
+export function decodePlayerAdd07(buf: Uint8Array): PlayerAdd07 | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_PLAYER_ADD || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  return {
+    machineSlot: r.readUint8(),
+    playerDatum: r.readUint32(),
+    playerIndex: r.readBits(5),
+    playerInfo: r.readUint32(),
+  };
 }
 
 export interface PlayerUnitBind08 {
@@ -287,6 +308,40 @@ export function encodePlayerUnitBind08(b: PlayerUnitBind08): Buffer {
     w.writeUint16(b.field7 ?? 0);
     w.writeUint16(b.field8 ?? 0);
   });
+}
+
+/** Decodes `0x08` (Player Unit / Vehicle / Weapon Bind). */
+export function decodePlayerUnitBind08(buf: Uint8Array): Required<PlayerUnitBind08> | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_PLAYER_UNIT_BIND || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  const playerIndex = r.readBits(5);
+  const bipedObjectIndex = r.readBits(9);
+  const field2 = r.readUint32();
+  const parentObjectIndex = r.readBits(9);
+  const field4 = r.readUint16();
+  const weaponObjectIndices: [number, number, number, number] = [
+    r.readBits(9),
+    r.readBits(9),
+    r.readBits(9),
+    r.readBits(9),
+  ];
+  const activeWeaponIndex = r.readUint16();
+  const field7 = r.readUint16();
+  const field8 = r.readUint16();
+  return {
+    playerIndex,
+    bipedObjectIndex,
+    field2,
+    parentObjectIndex,
+    field4,
+    weaponObjectIndices,
+    activeWeaponIndex,
+    field7,
+    field8,
+  };
 }
 
 export interface Vec2 {

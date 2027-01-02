@@ -69,19 +69,24 @@ export function buildWeaponBindFields(p: PlayerWorldState): {
 
 export function buildPlayerWeaponCreatePackets(p: PlayerWorldState): SnapshotPacket[] {
   const netPlayerIndex = p.playerIndex + 1;
-  return p.weapons.map((w) => ({
-    msgId: 0x20,
-    payload: encodeWeaponCreate20({
-      definitionIndex: w.definitionIndex,
-      objectIndex: w.objectIndex,
-      playerIndex: netPlayerIndex,
-      parentObjectIndex: p.objectIndex,
-      position: p.position,
-      velocity: { x: 0, y: 0, z: 0 },
-      roundsLoaded: w.roundsLoaded,
-      roundsReserve: w.roundsReserve,
-    }),
-  }));
+  return p.weapons.map((w) => {
+    const ageDepletion = w.def.isBattery ? Math.max(0, Math.min(1, 1 - w.age)) : 0;
+    const ageQuantized = Math.max(0, Math.min(63, Math.round(ageDepletion * 63)));
+    return {
+      msgId: 0x20,
+      payload: encodeWeaponCreate20({
+        definitionIndex: w.definitionIndex,
+        objectIndex: w.objectIndex,
+        playerIndex: netPlayerIndex,
+        parentObjectIndex: p.objectIndex,
+        position: p.position,
+        velocity: { x: 0, y: 0, z: 0 },
+        roundsLoaded: w.roundsLoaded,
+        roundsReserve: w.roundsReserve,
+        field13: ageQuantized,
+      }),
+    };
+  });
 }
 
 /**
@@ -174,19 +179,25 @@ export function buildInitialSnapshotPlan(
   if (snapshotSteps >= 5) {
     for (const existing of existingPlayers) {
       if (existing.dead) continue;
+      const healthQuantized = Math.max(0, Math.min(7, Math.round(existing.bodyVitality * 7)));
+      const shieldQuantized = Math.max(0, Math.min(63, Math.round(existing.shieldVitality * 0x15)));
       unicastPackets.push({
         msgId: 0x1d,
         payload: encodeUnitCreate1d({
           objectIndex: existing.objectIndex,
           playerIndex: existing.playerIndex + 1,
+          facing: { x: Math.cos(existing.yaw), y: Math.sin(existing.yaw), z: 0 },
           changeColors: resolvePlayerArmorChangeColors(
             existing.colorIndex,
             existing.team,
             world.teamPlay,
           ),
           position: existing.position,
-          velocity: { x: 0, y: 0, z: 0 },
+          velocity: { x: existing.vx, y: existing.vy, z: existing.vz },
           grenades: existing.grenadeCounts,
+          healthQuantized,
+          shieldQuantized,
+          flag16: existing.shieldRechargeDelay > 0,
         }),
       });
     }
@@ -259,7 +270,7 @@ export function buildInitialSnapshotPlan(
           machineSlot: existing.playerIndex,
           playerDatum: (0xe1000000 + existing.playerIndex) >>> 0,
           playerIndex: netPlayerIndex,
-          playerInfo: 0,
+          playerInfo: existing.team,
         }),
       });
     }
@@ -354,7 +365,7 @@ export function buildInitialSnapshotPlan(
         machineSlot: spawned.playerIndex,
         playerDatum: (0xe1000000 + spawned.playerIndex) >>> 0,
         playerIndex: newNetPlayerIndex,
-        playerInfo: 0,
+        playerInfo: spawned.team,
       }),
     });
   }
@@ -373,11 +384,14 @@ export function buildInitialSnapshotPlan(
     broadcastPackets.push(...buildPlayerWeaponCreatePackets(spawned));
   }
   if (snapshotSteps >= 5) {
+    const healthQuantized = Math.max(0, Math.min(7, Math.round(spawned.bodyVitality * 7)));
+    const shieldQuantized = Math.max(0, Math.min(63, Math.round(spawned.shieldVitality * 0x15)));
     broadcastPackets.push({
       msgId: 0x1d,
       payload: encodeUnitCreate1d({
         objectIndex: spawned.objectIndex,
         playerIndex: newNetPlayerIndex,
+        facing: { x: Math.cos(spawned.yaw), y: Math.sin(spawned.yaw), z: 0 },
         changeColors: resolvePlayerArmorChangeColors(
           spawned.colorIndex,
           spawned.team,
@@ -386,6 +400,8 @@ export function buildInitialSnapshotPlan(
         position: spawned.position,
         velocity: { x: 0, y: 0, z: 0 },
         grenades: spawned.grenadeCounts,
+        healthQuantized,
+        shieldQuantized,
       }),
     });
   }

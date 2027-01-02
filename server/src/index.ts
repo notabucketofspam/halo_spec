@@ -286,6 +286,7 @@ function cleanupPeerSlot(id: string): void {
   pendingChallenges.delete(id);
   const slot = findSlotByPeer(id);
   if (slot) {
+    const wasConnected = (slot.flags & SLOT_FLAG_CONNECTED) !== 0;
     actionTickCounts.delete(slot.index);
     const removed = world.removePlayer(slot.index);
     slot.flags = 0;
@@ -301,14 +302,49 @@ function cleanupPeerSlot(id: string): void {
         broadcastReliable(encodeObjectDelete00(w.objectIndex));
       }
     }
+    if (wasConnected) {
+      broadcastConnectedReliable(buildServerInfo21Packet());
+    }
   }
   peers.delete(id);
+}
+
+function getConnectedSlots(): ClientSlot[] {
+  return slots.filter(
+    (s): s is ClientSlot => s !== null && (s.flags & SLOT_FLAG_CONNECTED) !== 0,
+  );
 }
 
 function getReadySlots(): ClientSlot[] {
   return slots.filter(
     (s): s is ClientSlot => s !== null && (s.flags & SLOT_FLAG_READY) !== 0,
   );
+}
+
+function buildServerInfo21Packet(): Buffer {
+  return encodeServerInfo21({
+    serverName: serverInfo.hostname,
+    mapName: serverInfo.mapname,
+    variantName: world.gameVariant.name ?? world.gametype,
+    gameVariant: world.gameVariant,
+    serverState,
+    maxPlayers: serverInfo.maxplayers,
+    flagsWord: serverInfo.password,
+    players: buildRosterArray(),
+  });
+}
+
+function broadcastConnectedReliable(
+  payload: Buffer,
+  filter?: (slot: ClientSlot) => boolean,
+): void {
+  for (const slot of getConnectedSlots()) {
+    if (filter && !filter(slot)) {
+      continue;
+    }
+    const peer = peers.get(slot.peerId);
+    peer?.sendReliablePayload(payload);
+  }
 }
 
 function broadcastReliable(payload: Buffer, filter?: (slot: ClientSlot) => boolean): void {
@@ -1367,22 +1403,14 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       `[JOIN] ${peer.id} slot=${slot.index} player=${slot.player.name} numplayers=${serverInfo.numplayers}/${serverInfo.maxplayers}`,
     );
 
-    // Send Channel 1 0x22, Channel 1 0x21, and Channel 0 0x0a
+    // Send Channel 1 0x22 unicast, broadcast updated Channel 1 0x21 roster to ALL
+    // connected peers (haloceded.exe:FUN_004cc5b0 -> FUN_004cc380 so existing clients
+    // populate roster[slot.index] with the new player's name/color/machineIndex before
+    // 0x07 arrives), and send Channel 0 0x0a unicast.
     const counter = protocolParamsCounter & 0x03;
     protocolParamsCounter = (protocolParamsCounter + 1) & 0x03;
     peer.sendReliablePayload(encodeProtocolParams22(counter));
-    peer.sendReliablePayload(
-      encodeServerInfo21({
-        serverName: serverInfo.hostname,
-        mapName: serverInfo.mapname,
-        variantName: world.gameVariant.name ?? world.gametype,
-        gameVariant: world.gameVariant,
-        serverState,
-        maxPlayers: serverInfo.maxplayers,
-        flagsWord: serverInfo.password,
-        players: buildRosterArray(),
-      }),
-    );
+    broadcastConnectedReliable(buildServerInfo21Packet());
     peer.sendReliablePayload(encodeBeginGame0a(0));
     return;
   }
@@ -1464,16 +1492,28 @@ function getOrCreatePeer(peerId: string, address: string, rport: number): Gt2Pee
         if (next === "connected") {
           const challenge = generateJoinChallenge();
           pendingChallenges.set(id, challenge);
+          // Allocate the client's machine slot BEFORE CH0 0x04 so fieldA carries its
+          // unique machineIndex (haloceded.exe:FUN_004cb290 -> haloce.exe:FUN_004dc8c0
+          // stores *DAT_006b7368 = fieldA, used by FUN_004e1110 to distinguish local vs
+          // remote players when 0x07 indexes into the 0x21 roster).
+          const existingSlot = findSlotByPeer(id);
+          let assignedSlot = existingSlot;
+          if (assignedSlot) {
+            assignedSlot.challenge = challenge;
+          } else {
+            assignedSlot = allocateFreeSlot(id, challenge);
+          }
+          const assignedMachineIndex = assignedSlot ? assignedSlot.index : 0;
           const session = peers.get(id);
           if (session) {
             logger.info(
               "lifecycle",
-              `[CH0 ->] 0x04 challenge=${challenge.toString("ascii")} map=${serverInfo.mapname}`,
+              `[CH0 ->] 0x04 challenge=${challenge.toString("ascii")} slot=${assignedMachineIndex} map=${serverInfo.mapname}`,
             );
             session.sendReliablePayload(
               encodeServerChallenge04({
                 challenge,
-                fieldA: 0,
+                fieldA: assignedMachineIndex,
                 fieldB: 0,
                 mapName: serverInfo.mapname,
               }),
