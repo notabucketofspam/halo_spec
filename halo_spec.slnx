@@ -1,6 +1,15 @@
 <Solution>
-  <Project Path="aaaaa.msbuildproj" Type="13b669be-bb05-4ddf-9536-439f39a36129" />
+  <Configurations>
+    <Platform Name="Any CPU" />
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="aaaaa.msbuildproj" Type="13b669be-bb05-4ddf-9536-439f39a36129">
+    <Platform Project="AnyCPU" />
+  </Project>
+  <Project Path="PortableEdition/PortableEdition.vcxproj" Id="5eb427cb-4a92-48c0-8dbe-a430801634b4" />
   <Project Path="server/server.esproj">
+    <Platform Project="AnyCPU" />
     <Build />
     <Deploy />
   </Project>
