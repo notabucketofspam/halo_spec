@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, it } from "node:test";
-import { appendCrc32 } from "../src/crypto/crc32.js";
+import { appendCrc32, verifyAndStripCrc32 } from "../src/crypto/crc32.js";
 import {
   deriveTeaKey,
   generateDhKeyPair,
@@ -10,10 +10,11 @@ import {
   gt2ChallengeTransform,
   isValidGt2Challenge,
 } from "../src/crypto/gt2_auth.js";
-import { teaEncryptPacket, type TeaKey } from "../src/crypto/tea.js";
+import { teaDecryptPacket, teaEncryptPacket, type TeaKey } from "../src/crypto/tea.js";
 import { decodeVehicleUpdate05, encodeVehicleUpdate05 } from "../src/game/messages.js";
 import {
   GT2_CTRL_ACK,
+  GT2_CTRL_CLOSE,
   GT2_CTRL_RANGE_ACK,
   GT2_MAGIC_0,
   GT2_MAGIC_1,
@@ -22,11 +23,14 @@ import {
   GT2_MSG_CONNECT_ACCEPT,
   GT2_MSG_RELIABLE_DATA,
   GT2_MSG_SERVER_CHALLENGE,
+  GT2_PACED_SEND_MAX_PER_TICK,
   GT2_RECV_REORDER_WINDOW,
   GT2_RETRANSMIT_BASE_MS,
   GT2_RETRANSMIT_MAX_MS,
   GT2_RETRANSMIT_MAX_PER_TICK,
   Gt2PeerSession,
+  type Gt2RetransmitInfo,
+  type Gt2StateChangeInfo,
   gt2SerialLessOrEqual,
   gt2SerialLessThan,
 } from "../src/net/gt2.js";
@@ -130,9 +134,12 @@ function connectPeer(initialClientSerial = 0): {
 }
 
 describe("GT2 reliable retransmission timer", () => {
-  it("retransmits unacked 0x00 frames after 250 ms with backoff up to 1000 ms and stops on 0x64 ACK", () => {
+  it("retransmits unacked 0x00 frames after 500 ms with backoff up to 2000 ms and stops on 0x64 ACK", () => {
     const { peer, sent } = connectPeer();
     const t0 = 10_000;
+
+    assert.equal(GT2_RETRANSMIT_BASE_MS, 500);
+    assert.equal(GT2_RETRANSMIT_MAX_MS, 2000);
 
     // Handshake used serials 0 (0x02) and 1 (0x04), so first 0x00 is serial 2.
     assert.equal(peer.getNextSendSerial(), 2);
@@ -142,33 +149,109 @@ describe("GT2 reliable retransmission timer", () => {
     assert.equal(sent[0].readInt16BE(3), 2);
     assert.equal(peer.getPendingReliableCount(), 1);
 
-    // Before 250 ms: no retransmit
+    // Before 500 ms: no retransmit
     assert.equal(peer.pollRetransmits(t0 + GT2_RETRANSMIT_BASE_MS - 1), 0);
     assert.equal(sent.length, 1);
 
-    // At +250 ms: 1st retransmit (retransmitCount -> 1, next backoff 500 ms)
-    assert.equal(peer.pollRetransmits(t0 + GT2_RETRANSMIT_BASE_MS), 1);
+    // At +500 ms: 1st retransmit (retransmitCount -> 1, next backoff 1000 ms)
+    const t1 = t0 + GT2_RETRANSMIT_BASE_MS;
+    assert.equal(peer.pollRetransmits(t1), 1);
     assert.equal(sent.length, 2);
     assert.equal(sent[1].readInt16BE(3), 2);
 
-    // At +250 + 499 ms: still waiting for 500 ms backoff
-    assert.equal(peer.pollRetransmits(t0 + 250 + 499), 0);
+    // At t1 + 999 ms: still waiting for 1000 ms backoff
+    assert.equal(peer.pollRetransmits(t1 + GT2_RETRANSMIT_BASE_MS * 2 - 1), 0);
     assert.equal(sent.length, 2);
 
-    // At +250 + 500 ms: 2nd retransmit (retransmitCount -> 2, next backoff 1000 ms)
-    assert.equal(peer.pollRetransmits(t0 + 250 + 500), 1);
+    // At t1 + 1000 ms: 2nd retransmit (retransmitCount -> 2, next backoff 2000 ms)
+    const t2 = t1 + GT2_RETRANSMIT_BASE_MS * 2;
+    assert.equal(peer.pollRetransmits(t2), 1);
     assert.equal(sent.length, 3);
 
-    // At +250 + 500 + 999 ms: waiting for 1000 ms cap
-    assert.equal(peer.pollRetransmits(t0 + 750 + 999), 0);
-    assert.equal(peer.pollRetransmits(t0 + 750 + GT2_RETRANSMIT_MAX_MS), 1);
+    // At t2 + 1999 ms: waiting for 2000 ms cap
+    assert.equal(peer.pollRetransmits(t2 + GT2_RETRANSMIT_MAX_MS - 1), 0);
+    assert.equal(peer.pollRetransmits(t2 + GT2_RETRANSMIT_MAX_MS), 1);
     assert.equal(sent.length, 4);
 
     // 0x64 ACK with expected_serial=3 clears serial 2 and stops retransmits
     peer.handleControlOrHandshake(buildAck0x64(3));
     assert.equal(peer.getPendingReliableCount(), 0);
-    assert.equal(peer.pollRetransmits(t0 + 10_000), 0);
+    assert.equal(peer.pollRetransmits(t0 + 20_000), 0);
     assert.equal(sent.length, 4);
+  });
+
+  it("retransmitted 0x00 frame decrypts cleanly with peer TEA key, passes CRC, and refreshes expected_serial without mutating original buffer", () => {
+    const rawSent: Buffer[] = [];
+    const retransmits: Gt2RetransmitInfo[] = [];
+    const peer = new Gt2PeerSession("172.56.32.185:1031", {
+      // Retain raw reference (no copy) to also verify pollRetransmits never mutates prior buffers in place
+      send: (buf) => rawSent.push(buf),
+      onRetransmit: (_id, info) => retransmits.push(info),
+    });
+
+    const clientChallenge = generateGt2Challenge(32);
+    const clientDh = generateDhKeyPair();
+    peer.handleControlOrHandshake(
+      buildReliableHeaderPacket(GT2_MSG_CLIENT_CHALLENGE, 0, 0, clientChallenge),
+    );
+    const serverChallenge = rawSent[0].subarray(39, 71);
+    const serverResp = gt2ChallengeTransform(serverChallenge);
+    peer.handleControlOrHandshake(
+      buildReliableHeaderPacket(
+        GT2_MSG_CLIENT_RESPONSE,
+        1,
+        1,
+        Buffer.concat([serverResp, clientDh.publicKey]),
+      ),
+    );
+    const serverPubKey = rawSent[1].subarray(7, 23);
+    const teaKey = deriveTeaKey(clientDh.privateExp, serverPubKey);
+    rawSent.length = 0;
+
+    const t0 = 100_000;
+    const originalPayload = Buffer.from("wan-retransmit-payload-check-0123456789", "ascii");
+    peer.sendReliablePayload(originalPayload, t0);
+    assert.equal(rawSent.length, 1);
+    const firstDatagram = rawSent[0];
+    assert.equal(firstDatagram[0], GT2_MAGIC_0);
+    assert.equal(firstDatagram[1], GT2_MAGIC_1);
+    assert.equal(firstDatagram[2], GT2_MSG_RELIABLE_DATA);
+    assert.equal(firstDatagram.readInt16BE(3), 2);
+    assert.equal(firstDatagram.readInt16BE(5), 2);
+
+    // Advance peer's expectedRecvSerial from 2 -> 3 by sending an incoming reliable 0x00
+    // with peerExpected=2 (so server's serial 2 remains unacked)
+    peer.handleControlOrHandshake(
+      buildEncryptedReliable0x00(2, 2, Buffer.from("client-msg", "ascii"), teaKey),
+    );
+    assert.equal(peer.getExpectedRecvSerial(), 3);
+    assert.equal(peer.getPendingReliableCount(), 1);
+    rawSent.length = 0; // discard 0x64 ACK
+
+    // Trigger 1st retransmit at +500 ms
+    const resentCount = peer.pollRetransmits(t0 + GT2_RETRANSMIT_BASE_MS);
+    assert.equal(resentCount, 1);
+    assert.equal(rawSent.length, 1);
+    assert.equal(retransmits.length, 1);
+    assert.equal(retransmits[0].serial, 2);
+    assert.equal(retransmits[0].retransmitCount, 1);
+    assert.equal(retransmits[0].ageMs, GT2_RETRANSMIT_BASE_MS);
+
+    const retransmitted = rawSent[0];
+    // Original buffer's expected_serial must NOT have been mutated in place
+    assert.equal(firstDatagram.readInt16BE(5), 2);
+    // Retransmitted datagram has valid GT2 header, same serial, refreshed expected_serial=3
+    assert.equal(retransmitted[0], GT2_MAGIC_0);
+    assert.equal(retransmitted[1], GT2_MAGIC_1);
+    assert.equal(retransmitted[2], GT2_MSG_RELIABLE_DATA);
+    assert.equal(retransmitted.readInt16BE(3), 2);
+    assert.equal(retransmitted.readInt16BE(5), 3);
+
+    // Single-pass TEA decrypt + CRC-32 validation recovers exact original payload
+    const decrypted = teaDecryptPacket(retransmitted.subarray(7), teaKey);
+    const verified = verifyAndStripCrc32(decrypted);
+    assert.ok(verified, "retransmitted 0x00 frame must pass TEA decrypt + CRC-32");
+    assert.deepEqual(verified, originalPayload);
   });
 
   it("stops retransmitting frames ACKed by 0x65 Range ACK and enforces per-tick burst cap", () => {
@@ -402,5 +485,154 @@ describe("WAN hygiene: sync05Seq 8-bit wrap & remote vehicle bandwidth trim", ()
     assert.match(indexSrc, /sync05Seq\s*=\s*\([^)]+\)\s*&\s*0xff/);
     assert.doesNotMatch(indexSrc, /encodeRemotePlayerVehiclePos28\(/);
     assert.match(indexSrc + "\n" + worldSrc, /isPlayerDrivingVehicle\(other\)/);
+  });
+});
+
+describe("WAN snapshot pacing, same-port reconnect guards, and lifecycle reason logging", () => {
+  it("drains an 80-packet initial snapshot across multiple sim ticks in exact serial order and preserves snapshotEndSerial gating", () => {
+    const { peer, teaKey, sent } = connectPeer();
+    const startSerial = peer.getNextSendSerial();
+    assert.equal(startSerial, 2);
+
+    const snapshotPayloads: Buffer[] = [];
+    for (let i = 0; i < 80; i++) {
+      snapshotPayloads.push(Buffer.from(`snap-pkt-${String(i).padStart(2, "0")}`, "ascii"));
+    }
+
+    const endSerial = peer.enqueuePacedReliablePayloads(snapshotPayloads);
+    assert.equal(endSerial, (startSerial + 79) & 0x7fff);
+    // Nothing blasted synchronously at t=0
+    assert.equal(sent.length, 0);
+    assert.equal(peer.getPacedReliableQueueLength(), 80);
+    assert.equal(peer.hasAckedThrough(endSerial!), false);
+
+    // Drain across 30 Hz sim ticks at GT2_PACED_SEND_MAX_PER_TICK (10 packets/tick)
+    const ticksExpected = Math.ceil(80 / GT2_PACED_SEND_MAX_PER_TICK);
+    let ticksRun = 0;
+    let nowMs = 20_000;
+    while (peer.getPacedReliableQueueLength() > 0) {
+      const drained = peer.drainPacedReliableQueue(GT2_PACED_SEND_MAX_PER_TICK, nowMs);
+      assert.ok(drained > 0 && drained <= GT2_PACED_SEND_MAX_PER_TICK);
+      ticksRun += 1;
+      nowMs += 33;
+    }
+    assert.equal(ticksRun, ticksExpected);
+    assert.equal(sent.length, 80);
+    assert.equal(peer.getPacedReliableQueueLength(), 0);
+    assert.equal(peer.getPendingReliableCount(), 80);
+    assert.equal(peer.hasAckedThrough(endSerial!), false);
+
+    // Verify every packet is in exact serial order and decrypts/verifies to the original payload
+    for (let i = 0; i < 80; i++) {
+      const pkt = sent[i];
+      assert.equal(pkt[0], GT2_MAGIC_0);
+      assert.equal(pkt[1], GT2_MAGIC_1);
+      assert.equal(pkt[2], GT2_MSG_RELIABLE_DATA);
+      assert.equal(pkt.readInt16BE(3), (startSerial + i) & 0x7fff);
+      const decrypted = teaDecryptPacket(pkt.subarray(7), teaKey);
+      const body = verifyAndStripCrc32(decrypted);
+      assert.ok(body);
+      assert.deepEqual(body, snapshotPayloads[i]);
+    }
+
+    // ACK through endSerial unlocks snapshotEndSerial gating
+    peer.handleControlOrHandshake(buildAck0x64((endSerial! + 1) & 0x7fff));
+    assert.equal(peer.hasAckedThrough(endSerial!), true);
+    assert.equal(peer.getPendingReliableCount(), 0);
+  });
+
+  it("clears pendingReliable, recvReorderBuffer, and queued paced snapshot frames on same-port 0x01 reconnect mid-snapshot", () => {
+    const { peer, teaKey, sent } = connectPeer();
+
+    // Enqueue 80 snapshot frames and drain 3 ticks (30 sent/pending, 50 still queued)
+    const snapshotPayloads = Array.from({ length: 80 }, (_, i) =>
+      Buffer.from(`mid-snap-${i}`, "ascii"),
+    );
+    peer.enqueuePacedReliablePayloads(snapshotPayloads);
+    for (let t = 0; t < 3; t++) {
+      peer.drainPacedReliableQueue(GT2_PACED_SEND_MAX_PER_TICK, 30_000 + t * 33);
+    }
+    assert.equal(peer.getPendingReliableCount(), 30);
+    assert.equal(peer.getPacedReliableQueueLength(), 50);
+
+    // Buffer an out-of-order incoming reliable frame (serial 3 while expecting 2)
+    peer.handleControlOrHandshake(
+      buildEncryptedReliable0x00(3, 2, Buffer.from("ooo-frame", "ascii"), teaKey),
+    );
+    sent.length = 0;
+
+    // Fresh 0x01 reconnect from the same ip:port
+    const newChallenge = generateGt2Challenge(32);
+    peer.handleControlOrHandshake(
+      buildReliableHeaderPacket(GT2_MSG_CLIENT_CHALLENGE, 0, 0, newChallenge),
+    );
+    assert.equal(peer.state, "awaiting_response");
+    assert.equal(peer.getPendingReliableCount(), 0);
+    assert.equal(peer.getPacedReliableQueueLength(), 0);
+    assert.equal(peer.getNextSendSerial(), 1); // 0x02 used serial 0
+    assert.equal(peer.getExpectedRecvSerial(), 1);
+
+    // Draining paced queue must send 0 old snapshot packets
+    assert.equal(peer.drainPacedReliableQueue(), 0);
+
+    // Stale 0x68 close from prior session must NOT tear down awaiting_response
+    peer.handleControlOrHandshake(Buffer.from([GT2_MAGIC_0, GT2_MAGIC_1, GT2_CTRL_CLOSE]));
+    assert.equal(peer.state, "awaiting_response");
+
+    // Completing the new 0x03 handshake succeeds cleanly
+    const pkt02 = sent[0];
+    assert.equal(pkt02[2], GT2_MSG_SERVER_CHALLENGE);
+    const serverChallenge = pkt02.subarray(39, 71);
+    const newDh = generateDhKeyPair();
+    peer.handleControlOrHandshake(
+      buildReliableHeaderPacket(
+        GT2_MSG_CLIENT_RESPONSE,
+        1,
+        1,
+        Buffer.concat([gt2ChallengeTransform(serverChallenge), newDh.publicKey]),
+      ),
+    );
+    assert.equal(peer.state, "connected");
+    assert.equal(peer.getPacedReliableQueueLength(), 0);
+    assert.equal(peer.getPendingReliableCount(), 0);
+  });
+
+  it("reports reason, pendingReliable, and idleMs on GT2 state transitions including disconnects", () => {
+    const transitions: Array<{ prev: string; next: string; info: Gt2StateChangeInfo }> = [];
+    const sent: Buffer[] = [];
+    const peer = new Gt2PeerSession("172.56.32.185:1031", {
+      send: (buf) => sent.push(Buffer.from(buf)),
+      onStateChange: (_id, prev, next, info) => transitions.push({ prev, next, info }),
+    });
+
+    const clientChallenge = generateGt2Challenge(32);
+    const clientDh = generateDhKeyPair();
+    peer.handleControlOrHandshake(
+      buildReliableHeaderPacket(GT2_MSG_CLIENT_CHALLENGE, 0, 0, clientChallenge),
+    );
+    const serverChallenge = sent[0].subarray(39, 71);
+    peer.handleControlOrHandshake(
+      buildReliableHeaderPacket(
+        GT2_MSG_CLIENT_RESPONSE,
+        1,
+        1,
+        Buffer.concat([gt2ChallengeTransform(serverChallenge), clientDh.publicKey]),
+      ),
+    );
+
+    // Send 3 unacked reliable frames then receive 0x68 close
+    peer.sendReliablePayload(Buffer.from([1, 2, 3, 4]));
+    peer.sendReliablePayload(Buffer.from([5, 6, 7, 8]));
+    peer.sendReliablePayload(Buffer.from([9, 10, 11, 12]));
+    peer.handleControlOrHandshake(Buffer.from([GT2_MAGIC_0, GT2_MAGIC_1, GT2_CTRL_CLOSE]));
+
+    assert.equal(transitions.length, 3);
+    assert.equal(transitions[0].info.reason, "client_challenge_0x01");
+    assert.equal(transitions[1].info.reason, "client_response_0x03");
+    assert.equal(transitions[2].prev, "connected");
+    assert.equal(transitions[2].next, "closed");
+    assert.equal(transitions[2].info.reason, "incoming_0x68_ctrl_close");
+    assert.equal(transitions[2].info.pendingReliable, 3);
+    assert.ok(transitions[2].info.idleMs >= 0);
   });
 });

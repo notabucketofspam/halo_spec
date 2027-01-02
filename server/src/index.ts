@@ -110,6 +110,7 @@ import {
   GT2_MAGIC_0,
   GT2_MAGIC_1,
   GT2_MSG_CLIENT_CHALLENGE,
+  GT2_PACED_SEND_MAX_PER_TICK,
   Gt2PeerSession,
 } from "./net/gt2.js";
 import { QR1_MAGIC, handleQr1Packet } from "./net/qr1.js";
@@ -252,6 +253,9 @@ function rejectClient(peer: Gt2PeerSession, reasonCode: number): void {
 }
 
 function isPeerSnapshotSynced(slot: ClientSlot, peer: Gt2PeerSession): boolean {
+  if (peer.getPacedReliableQueueLength() > 0) {
+    return false;
+  }
   if (slot.postSnapshotSeen) {
     return true;
   }
@@ -280,6 +284,8 @@ function logUnreliableTx(
 
 function cleanupPeerSlot(id: string): void {
   pendingChallenges.delete(id);
+  const existingPeer = peers.get(id);
+  existingPeer?.dispose();
   const slot = findSlotByPeer(id);
   if (slot) {
     const wasConnected = (slot.flags & SLOT_FLAG_CONNECTED) !== 0;
@@ -1323,7 +1329,11 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
 
   if (frame.packetType === CH0_PKT_CLIENT_PING) {
     const pingSlot = findSlotByPeer(peer.id);
-    if (pingSlot && (pingSlot.flags & SLOT_FLAG_READY) !== 0) {
+    if (
+      pingSlot &&
+      (pingSlot.flags & SLOT_FLAG_READY) !== 0 &&
+      peer.getPacedReliableQueueLength() === 0
+    ) {
       pingSlot.postSnapshotSeen = true;
     }
     const ping = parseClientPing01(frame.payload);
@@ -1452,23 +1462,29 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       cli.snapshotSteps,
       playerColor,
     );
+    const pacedPayloads: Buffer[] = [];
     for (const pkt of plan.unicastPackets) {
-      sendSnapshotPacket((b) => peer.sendReliablePayload(b), pkt.msgId, pkt.payload);
+      sendSnapshotPacket((b) => pacedPayloads.push(b), pkt.msgId, pkt.payload);
     }
     for (const pkt of plan.broadcastPackets) {
       sendSnapshotPacket(
         (b) => {
-          peer.sendReliablePayload(b);
+          pacedPayloads.push(b);
           broadcastReliable(b);
         },
         pkt.msgId,
         pkt.payload,
       );
     }
-    // Mark peer ready ONLY after CH0 0x1a and the entire initial snapshot have been queued.
-    // Unreliable ticks remain gated until the client ACKs snapshotEndSerial
-    // OR sends its first post-snapshot packet (CH0 0x01 / CH1 0x0d).
-    slot.snapshotEndSerial = (peer.getNextSendSerial() - 1) & 0x7fff;
+    // Queue the initial world snapshot for paced WAN-safe draining (8-10 pkts per 30 Hz sim tick)
+    // in strict serial order instead of blasting all ~80 UDP packets synchronously at t=0.
+    // Unreliable ticks remain gated until the paced snapshot finishes draining AND is ACKed
+    // (or client post-snapshot traffic arrives after the queue drains).
+    const snapshotEndSerial = peer.enqueuePacedReliablePayloads(pacedPayloads);
+    slot.snapshotEndSerial =
+      snapshotEndSerial !== undefined
+        ? snapshotEndSerial
+        : (peer.getNextSendSerial() - 1) & 0x7fff;
     slot.postSnapshotSeen = false;
     slot.flags |= SLOT_FLAG_READY;
   }
@@ -1486,8 +1502,14 @@ function getOrCreatePeer(peerId: string, address: string, rport: number): Gt2Pee
         logPacket("wire", "->", peerId, data.length, "GT2");
         socket.send(data, rport, address);
       },
-      onStateChange(id, prev, next) {
-        logger.info("lifecycle", `[GT2] ${id}: ${prev} -> ${next}`);
+      onStateChange(id, prev, next, info) {
+        logger.info(
+          "lifecycle",
+          `[GT2] ${id}: ${prev} -> ${next} reason=${info.reason} pendingReliable=${info.pendingReliable} idleMs=${info.idleMs}`,
+        );
+        if (peers.get(id) !== peer) {
+          return;
+        }
         if (next === "connected") {
           const challenge = generateJoinChallenge();
           pendingChallenges.set(id, challenge);
@@ -1521,6 +1543,12 @@ function getOrCreatePeer(peerId: string, address: string, rport: number): Gt2Pee
         } else if (next === "closed") {
           cleanupPeerSlot(id);
         }
+      },
+      onRetransmit(id, info) {
+        logger.info(
+          "lifecycle",
+          `[GT2] ${id}: retransmit serial=${info.serial} retransmitCount=${info.retransmitCount} ageMs=${info.ageMs}`,
+        );
       },
       onGamePayload(id, payload, _reliable) {
         const session = peers.get(id);
@@ -1600,16 +1628,20 @@ socket.on("message", (msg, rinfo) => {
       return;
     }
 
-    // 0x68 ('h') unconnected/ignore
-    if (msg[2] === GT2_CTRL_CLOSE && !peers.has(peerId)) {
-      logPacket("wire", "<-", peerId, msg.length, "GT2", "unconnected_close");
-      return;
+    // 0x68 ('h') unconnected/stale close: ignore unless peer is actively connected
+    if (msg[2] === GT2_CTRL_CLOSE) {
+      const existingPeer = peers.get(peerId);
+      if (!existingPeer || existingPeer.state !== "connected") {
+        logPacket("wire", "<-", peerId, msg.length, "GT2", "unconnected_close");
+        return;
+      }
     }
 
     let peer: Gt2PeerSession | undefined;
     if (msg[2] === GT2_MSG_CLIENT_CHALLENGE) {
       const existingPeer = peers.get(peerId);
       if (existingPeer && existingPeer.state === "connected") {
+        existingPeer.dispose();
         cleanupPeerSlot(peerId);
       }
       peer = getOrCreatePeer(peerId, rinfo.address, rinfo.port);
@@ -1655,6 +1687,17 @@ function runOneSimTick(): void {
   if (ready.length === 0) {
     return;
   }
+
+  // Drain paced initial world snapshot reliable frames at a steady WAN-safe rate
+  // (GT2_PACED_SEND_MAX_PER_TICK per 30 Hz sim tick) in strict serial order.
+  const nowMs = Date.now();
+  for (const slot of ready) {
+    const peer = peers.get(slot.peerId);
+    if (peer && peer.state === "connected" && peer.getPacedReliableQueueLength() > 0) {
+      peer.drainPacedReliableQueue(GT2_PACED_SEND_MAX_PER_TICK, nowMs);
+    }
+  }
+
   world.advanceGameTick();
   world.stepRespawns();
   world.stepVehicles();

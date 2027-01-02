@@ -32,9 +32,10 @@ export const GT2_CTRL_CLOSE = 0x68;
 // 15-bit GT2 serial arithmetic & reliable transport bounds
 export const GT2_SERIAL_MASK = 0x7fff;
 export const GT2_SERIAL_HALF = 0x4000;
-export const GT2_RETRANSMIT_BASE_MS = 250;
-export const GT2_RETRANSMIT_MAX_MS = 1000;
+export const GT2_RETRANSMIT_BASE_MS = 500;
+export const GT2_RETRANSMIT_MAX_MS = 2000;
 export const GT2_RETRANSMIT_MAX_PER_TICK = 8;
+export const GT2_PACED_SEND_MAX_PER_TICK = 10;
 export const GT2_RECV_REORDER_WINDOW = 32;
 
 /** Normalizes a 15-bit GT2 serial into [0, 0x7fff]. */
@@ -55,16 +56,32 @@ export function gt2SerialLessOrEqual(a: number, b: number): boolean {
 }
 
 interface PendingReliableFrame {
-  packet: Buffer;
+  encryptedPayload: Buffer;
+  firstSentAtMs: number;
   lastSentAtMs: number;
   retransmitCount: number;
 }
 
 export type Gt2State = "closed" | "awaiting_response" | "connected";
 
+export interface Gt2StateChangeInfo {
+  reason: string;
+  pendingReliable: number;
+  idleMs: number;
+}
+
+export interface Gt2RetransmitInfo {
+  serial: number;
+  retransmitCount: number;
+  ageMs: number;
+  expectedSerial: number;
+  pendingReliable: number;
+}
+
 export interface Gt2PeerCallbacks {
   send(data: Buffer): void;
-  onStateChange?(peerId: string, prev: Gt2State, next: Gt2State): void;
+  onStateChange?(peerId: string, prev: Gt2State, next: Gt2State, info: Gt2StateChangeInfo): void;
+  onRetransmit?(peerId: string, info: Gt2RetransmitInfo): void;
   onGamePayload?(peerId: string, payload: Buffer, reliable: boolean): void;
   verbose?: boolean;
   onLog?(line: string): void;
@@ -91,6 +108,7 @@ export class Gt2PeerSession {
   private readonly callbacks: Gt2PeerCallbacks;
 
   state: Gt2State = "closed";
+  private lastClientChallenge: Buffer | null = null;
   private serverChallenge: Buffer | null = null;
   private dhKeyPair: DhKeyPair | null = null;
   private teaKey: TeaKey | null = null;
@@ -99,6 +117,7 @@ export class Gt2PeerSession {
   private peerExpectedSerial = 0;
   private expectedRecvSerial = 0;
   private pendingReliable = new Map<number, PendingReliableFrame>();
+  private pacedReliableQueue: Buffer[] = [];
   private recvReorderBuffer = new Map<number, Buffer>();
   private closeTimer: ReturnType<typeof setTimeout> | null = null;
   private lastRecvTime: number;
@@ -121,6 +140,30 @@ export class Gt2PeerSession {
   /** Number of unacknowledged outgoing reliable `0x00` frames awaiting ACK. */
   getPendingReliableCount(): number {
     return this.pendingReliable.size;
+  }
+
+  /** Number of queued paced reliable payloads waiting to be drained across sim ticks. */
+  getPacedReliableQueueLength(): number {
+    return this.pacedReliableQueue.length;
+  }
+
+  /** Clears any queued paced reliable payloads without sending them. */
+  clearPacedReliableQueue(): void {
+    this.pacedReliableQueue.length = 0;
+  }
+
+  /**
+   * Cancels timers and clears all reliable/reorder/paced queues without firing `onStateChange`.
+   * Used when tearing down a superseded session on a same-port reconnect.
+   */
+  dispose(): void {
+    if (this.closeTimer) {
+      clearTimeout(this.closeTimer);
+      this.closeTimer = null;
+    }
+    this.pendingReliable.clear();
+    this.recvReorderBuffer.clear();
+    this.pacedReliableQueue.length = 0;
   }
 
   /** Returns true once the peer has ACKed `serial` (i.e. `expected_serial > serial` mod 0x8000). */
@@ -190,18 +233,25 @@ export class Gt2PeerSession {
     this.closeTimer.unref?.();
   }
 
-  private setState(next: Gt2State, reason?: string): void {
+  private setState(next: Gt2State, reason: string): void {
     if (this.state !== next) {
       const prev = this.state;
+      const pendingBeforeClear = this.pendingReliable.size;
+      const idleMs = Math.max(0, Date.now() - this.lastRecvTime);
       this.state = next;
       if (next === "closed") {
         this.pendingReliable.clear();
         this.recvReorderBuffer.clear();
-        if (reason) {
-          this.logVerbose(`[!] ${this.id} GT2 ${prev} -> closed reason=${reason}`);
-        }
+        this.pacedReliableQueue.length = 0;
+        this.logVerbose(
+          `[!] ${this.id} GT2 ${prev} -> closed reason=${reason} pendingReliable=${pendingBeforeClear} idleMs=${idleMs}`,
+        );
       }
-      this.callbacks.onStateChange?.(this.id, prev, next);
+      this.callbacks.onStateChange?.(this.id, prev, next, {
+        reason,
+        pendingReliable: pendingBeforeClear,
+        idleMs,
+      });
     }
   }
 
@@ -230,7 +280,8 @@ export class Gt2PeerSession {
 
     if (msgType === GT2_MSG_RELIABLE_DATA) {
       this.pendingReliable.set(serial, {
-        packet: pkt,
+        encryptedPayload: Buffer.from(payload),
+        firstSentAtMs: nowMs,
         lastSentAtMs: nowMs,
         retransmitCount: 0,
       });
@@ -269,8 +320,11 @@ export class Gt2PeerSession {
 
   /**
    * Resends unacknowledged reliable `0x00` frames whose age exceeds their backoff
-   * timeout (250 ms base, backed off to 500 ms and capped at 1000 ms), limited to
+   * timeout (500 ms base, backed off to 1000 ms and capped at 2000 ms), limited to
    * `maxPerTick` frames per call to avoid burst flooding.
+   * Rebuilds a fresh 7-byte plaintext GT2 header with refreshed `expected_serial`
+   * around the immutable single-pass TEA-encrypted payload (whose inner CRC-32
+   * covers only the plaintext game payload).
    */
   pollRetransmits(nowMs = Date.now(), maxPerTick = GT2_RETRANSMIT_MAX_PER_TICK): number {
     if (this.state !== "connected" || this.pendingReliable.size === 0 || maxPerTick <= 0) {
@@ -283,13 +337,28 @@ export class Gt2PeerSession {
         GT2_RETRANSMIT_BASE_MS << Math.min(entry.retransmitCount, 2),
       );
       if (nowMs - entry.lastSentAtMs >= timeoutMs) {
-        entry.packet.writeInt16BE(this.expectedRecvSerial, 5);
+        const pkt = Buffer.allocUnsafe(7 + entry.encryptedPayload.length);
+        pkt[0] = GT2_MAGIC_0;
+        pkt[1] = GT2_MAGIC_1;
+        pkt[2] = GT2_MSG_RELIABLE_DATA;
+        pkt.writeInt16BE(serial, 3);
+        pkt.writeInt16BE(this.expectedRecvSerial, 5);
+        entry.encryptedPayload.copy(pkt, 7);
+
+        const ageMs = Math.max(0, nowMs - entry.firstSentAtMs);
         entry.lastSentAtMs = nowMs;
         entry.retransmitCount += 1;
         this.logVerbose(
-          `[->] ${this.id} len=${entry.packet.length} GT2 retransmit #${entry.retransmitCount} serial=${serial} expected_serial=${this.expectedRecvSerial}`,
+          `[->] ${this.id} len=${pkt.length} GT2 retransmit #${entry.retransmitCount} serial=${serial} expected_serial=${this.expectedRecvSerial} ageMs=${ageMs}`,
         );
-        this.callbacks.send(entry.packet);
+        this.callbacks.onRetransmit?.(this.id, {
+          serial,
+          retransmitCount: entry.retransmitCount,
+          ageMs,
+          expectedSerial: this.expectedRecvSerial,
+          pendingReliable: this.pendingReliable.size,
+        });
+        this.callbacks.send(pkt);
         resent += 1;
         if (resent >= maxPerTick) {
           break;
@@ -299,10 +368,7 @@ export class Gt2PeerSession {
     return resent;
   }
 
-  /**
-   * Sends a reliable encrypted game payload (msg_type 0x00).
-   */
-  sendReliablePayload(payload: Uint8Array, nowMs = Date.now()): void {
+  private sendReliablePayloadNow(payload: Uint8Array, nowMs = Date.now()): void {
     if (this.state !== "connected" || !this.teaKey) {
       return;
     }
@@ -310,6 +376,76 @@ export class Gt2PeerSession {
     const encrypted = teaEncryptPacket(withCrc, this.teaKey);
     const pkt = this.buildReliablePacket(GT2_MSG_RELIABLE_DATA, encrypted, nowMs);
     this.callbacks.send(pkt);
+  }
+
+  /**
+   * Sends a reliable encrypted game payload (msg_type 0x00).
+   * If a paced reliable burst (e.g., initial world snapshot) is currently draining,
+   * appends to the paced queue to preserve strict FIFO serial order.
+   */
+  sendReliablePayload(payload: Uint8Array, nowMs = Date.now()): void {
+    if (this.state !== "connected" || !this.teaKey) {
+      return;
+    }
+    if (this.pacedReliableQueue.length > 0) {
+      this.pacedReliableQueue.push(Buffer.from(payload));
+      return;
+    }
+    this.sendReliablePayloadNow(payload, nowMs);
+  }
+
+  /**
+   * Enqueues one reliable payload for paced transmission across sim ticks.
+   * Returns the 15-bit GT2 serial number that will be assigned to it when drained,
+   * or -1 if the session is not connected.
+   */
+  enqueuePacedReliablePayload(payload: Uint8Array): number {
+    if (this.state !== "connected" || !this.teaKey) {
+      return -1;
+    }
+    this.pacedReliableQueue.push(Buffer.from(payload));
+    return (this.sendSerial + this.pacedReliableQueue.length - 1) & GT2_SERIAL_MASK;
+  }
+
+  /**
+   * Enqueues a batch of reliable payloads (e.g., initial world snapshot) for paced
+   * transmission in strict serial order. Returns the 15-bit serial number of the
+   * final enqueued packet, or undefined if empty / not connected.
+   */
+  enqueuePacedReliablePayloads(payloads: readonly Uint8Array[]): number | undefined {
+    if (this.state !== "connected" || !this.teaKey || payloads.length === 0) {
+      return undefined;
+    }
+    let lastSerial: number | undefined;
+    for (const payload of payloads) {
+      lastSerial = this.enqueuePacedReliablePayload(payload);
+    }
+    return lastSerial;
+  }
+
+  /**
+   * Drains up to `maxPackets` queued paced reliable payloads in strict serial order.
+   * Returns the number of packets transmitted on this call.
+   */
+  drainPacedReliableQueue(
+    maxPackets = GT2_PACED_SEND_MAX_PER_TICK,
+    nowMs = Date.now(),
+  ): number {
+    if (
+      this.state !== "connected" ||
+      !this.teaKey ||
+      this.pacedReliableQueue.length === 0 ||
+      maxPackets <= 0
+    ) {
+      return 0;
+    }
+    let sent = 0;
+    while (sent < maxPackets && this.pacedReliableQueue.length > 0) {
+      const payload = this.pacedReliableQueue.shift()!;
+      this.sendReliablePayloadNow(payload, nowMs);
+      sent += 1;
+    }
+    return sent;
   }
 
   /**
@@ -390,6 +526,12 @@ export class Gt2PeerSession {
     }
 
     if (msgType === GT2_CTRL_CLOSE) {
+      if (this.state !== "connected") {
+        this.logVerbose(
+          `[!] ${this.id} GT2 0x68 ignored in state=${this.state} (stale close)`,
+        );
+        return;
+      }
       this.setState("closed", "incoming_0x68_ctrl_close");
       return;
     }
@@ -422,16 +564,29 @@ export class Gt2PeerSession {
         return;
       }
       const clientChallengeResponse = gt2ChallengeTransform(clientChallenge);
-      if (this.state === "awaiting_response" && this.serverChallenge && this.dhKeyPair) {
+      if (
+        this.state === "awaiting_response" &&
+        this.serverChallenge &&
+        this.dhKeyPair &&
+        this.lastClientChallenge &&
+        this.lastClientChallenge.equals(clientChallenge)
+      ) {
         this.logVerbose(
           `[!] ${this.id} GT2 0x01 duplicate in awaiting_response: reusing serverChallenge`,
         );
       } else {
+        if (this.closeTimer) {
+          clearTimeout(this.closeTimer);
+          this.closeTimer = null;
+        }
+        this.teaKey = null;
         this.sendSerial = 0;
         this.peerExpectedSerial = 0;
         this.expectedRecvSerial = (serial + 1) & GT2_SERIAL_MASK;
         this.pendingReliable.clear();
         this.recvReorderBuffer.clear();
+        this.pacedReliableQueue.length = 0;
+        this.lastClientChallenge = Buffer.from(clientChallenge);
         this.serverChallenge = generateGt2Challenge(32);
         this.dhKeyPair = generateDhKeyPair();
       }
@@ -441,7 +596,7 @@ export class Gt2PeerSession {
       this.logVerbose(
         `[->] ${this.id} len=${pkt.length} GT2 msg_type=${fmtHexByte(GT2_MSG_SERVER_CHALLENGE)} [7:39]=${pkt.subarray(7, 39).toString("hex")} [39:71]=${pkt.subarray(39, 71).toString("hex")}`,
       );
-      this.setState("awaiting_response");
+      this.setState("awaiting_response", "client_challenge_0x01");
       this.callbacks.send(pkt);
       return;
     }
@@ -483,7 +638,7 @@ export class Gt2PeerSession {
 
       const acceptPkt = this.buildReliablePacket(GT2_MSG_CONNECT_ACCEPT, this.dhKeyPair.publicKey);
       this.callbacks.send(acceptPkt);
-      this.setState("connected");
+      this.setState("connected", "client_response_0x03");
       return;
     }
 
