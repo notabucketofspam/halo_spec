@@ -27,4 +27,4 @@ This directory contains the consolidated physics specification and numbered diag
 
 ## Completed Status
 
-All 14 diagnostic/RE passes (`01_`–`14_`) are documented, and Phases 1–10B are implemented across biped movement/collision, health/damage/respawn, vehicles, weapons/projectiles/melee/grenades, pickups, and gametypes (see [HALO_CE_PHYSICS_SPEC.md](HALO_CE_PHYSICS_SPEC.md) §6).
+All 14 diagnostic/RE passes (`01_`–`14_`) are documented and consolidated into the 3-pillar specifications; deferred engine features are tracked in [HALO_CE_PHYSICS_SPEC.md](HALO_CE_PHYSICS_SPEC.md#9-deferred--out-of-scope-engine-features) §9.

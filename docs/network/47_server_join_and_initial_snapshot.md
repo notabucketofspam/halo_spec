@@ -30,7 +30,7 @@ When a client sends Channel 0 packet `0x0e` (`message_client_join_game_request_p
 3. Decodes `0x0e` via `FUN_004bcc50(0x5aa490, ..., 3)`.
 4. Validates accepting clients (`(server + 6) & 1`), version match (`FUN_0048db50`), free slot (`FUN_004cb3f0`), 16-byte hash (`FUN_004cb0b0`), password (`FUN_004cb200`), and admission/ban checks (`FUN_004c9f70`, `FUN_004ca120`).
 5. **Calls `FUN_004cc5b0(server)`** (Channel 1, priority 3):
-   - First calls **`FUN_004d89f0()`**, which (when `DAT_00620a10 == 1`) bumps the 2-bit counter `DAT_00620a14` (`(old + 1) & 3`), builds protocol parameters (`FUN_004d8af0`, `FUN_004d8c40`), serializes **`0x22`** (`FUN_004d93e0(..., 0x22, ...)`), and broadcasts it via `FUN_004cc380(server, 1, &DAT_006d8d00, 1, 0, 1, 3)`.
+   - First calls **`FUN_004d89f0()`**, which is gated on `DAT_00620a10 == 1` (**permanently `0` in retail `haloceded.exe`** — so `0x22` is **never transmitted** in retail). In debug builds with `DAT_00620a10 == 1`, it would bump the 2-bit counter `DAT_00620a14`, serialize `0x22`, and broadcast it. **Do not send `0x22` to retail `haloce.exe`:** its handler `FUN_004ef910` is gated on `DAT_006b8240 == 1` (also `0` in retail), causing `FUN_004decc0` to return `0` and intermittently trigger GT2 `0x68` over WAN when `0x22` and `0x21` split across client frames in `FUN_004de5d0`.
    - Then serializes **`0x21`** (server info & initial player roster, `FUN_004d93e0(..., 0x21, ...)`) and broadcasts it via `FUN_004cc380(server, 1, &DAT_006d8d00, 1, 0, 1, 3)`.
 6. Sets `*(uint *)(*client + 0xa88)` to `local_29` (or `4` when `DAT_0059a426 == 0`).
 7. **Calls `FUN_004c9330(uVar3, &local_124)`**, which wraps the pre-game Game message (`FUN_004bcd60` + `FUN_00440f90(..., 3, len)`) and sends it **unicast on Channel 0, priority 3** via `FUN_004cc2f0(0, puVar5, (*puVar5 >> 4) << 3, 1, 0, 1, 3)`.
@@ -64,16 +64,15 @@ Inside **`FUN_004ca570(server, client)`**, the server transitions the client to 
 
 ### Mandatory vs. Optional Messages for Vanilla `haloce.exe`
 - **Mandatory to finish loading & start sending `0x0d`:**
-  1. Channel 1 **`0x22`** (protocol parameters — establishes initial 2-bit counter `DAT_00620a14`)
-  2. Channel 1 / Channel 0 **`0x21`** (server name, map name, game variant, initial player roster)
-  3. Channel 0 pre-game class `3` response from `FUN_004c9330`
-  4. Channel 1 **`0x07`** (player add/sync for existing players and self)
-  5. Channel 1 **`0x1d`** (biped creation) + **`0x08`** (binds `player_index` to spawned biped `object_index` and weapons)
+  1. Channel 1 **`0x21`** (server name, map name, game variant, initial player roster) — **do NOT send `0x22`** (`DAT_00620a10 == 0` / `DAT_006b8240 == 0` in retail)
+  2. Channel 0 **`0x0a`** (`message_server_begin_game_packet`, class `2`, via `FUN_004c9330`)
+  3. Channel 1 **`0x07`** (player add/sync for existing players and self)
+  4. Channel 1 **`0x1d`** (biped creation) + **`0x08`** (binds `player_index` to spawned biped `object_index` and weapons)
 - **Recommended / standard in vanilla:** `0x36` (MOTD), `0x1c`–`0x20` (world vehicles/items/weapons), `0x10`–`0x14` + `0x15` (scoreboards/stats).
 
 ### Sequence / Baseline Initialization
-- **`0x22` parameter counter:** `DAT_00620a14` is a 2-bit rolling counter (`0..3`), incremented in `FUN_004d89f0` before sending `0x22`.
-- **`update_id` / `baseline_id` / `sequence_number`:** Initialized per player slot before `0x27`–`0x2a` updates begin (header widths documented in `docs/21_player_tracking_and_roster.md`: `update_id` = 6 bits, `remote_player_action_update_baseline_id` = 3 bits, `remote_player_update_sequence_number` = 4 bits).
+- **`0x22` parameter counter (compiled off in retail):** `DAT_00620a14` is only incremented when `DAT_00620a10 == 1` (never set in retail).
+- **`update_id` / `baseline_id` / `sequence_number`:** Initialized per player slot before `0x27`–`0x2a` updates begin (verified widths in `HALO_CE_NETWORK_SPEC.md` §4.2: `update_id` = `6` bits, `remote_player_action_update_baseline_id` = **`1` bit**, `remote_player_update_sequence_number` = **`3` bits**).
 
 ---
 
@@ -96,9 +95,8 @@ sequenceDiagram
     participant S as haloceded.exe
     C->>S: Ch0 0x0e (join game request, class 3)
     Note over S: FUN_004ccb80 validates version, slot, hash, password, bans
-    S->>C: Ch1 0x22 (FUN_004d89f0 protocol params, prio 3)
     S->>C: Ch1 0x21 (FUN_004cc5b0 server info & roster, prio 3)
-    S->>C: Ch0 class 3 pre-game state (FUN_004c9330, prio 3)
+    S->>C: Ch0 0x0a (begin game confirmation, FUN_004c9330, prio 3)
     Note over C: Loads map & precaches assets
     C->>S: Ch0 class 5 ready packet (FUN_004cd230)
     Note over S: FUN_004ca570 sets client+0x0e |= 4
@@ -118,9 +116,8 @@ sequenceDiagram
 
 - [ ] Accept `0x0e` on Channel 0 (validate protocol version, free slot, password if required).
 - [ ] Mark client slot connected (bit `1` / `0x02`).
-- [ ] Send **`0x22`** (Channel 1, priority 3) with a valid 2-bit parameter index (`0..3`).
-- [ ] Send **`0x21`** (Channel 1, priority 3) with server name, map name, game variant, and current 16-slot player roster.
-- [ ] Send Channel 0 pre-game class `3` confirmation (`FUN_004c9330` equivalent).
+- [ ] Send **`0x21`** (Channel 1, priority 3) with server name, map name, game variant, and current 16-slot player roster. (Do **not** send **`0x22`**; it is compiled off in retail.)
+- [ ] Send Channel 0 **`0x0a`** (`message_server_begin_game_packet`, `FUN_004c9330` equivalent).
 - [ ] Wait for client's Channel 0 class `5` ready packet.
 - [ ] Mark client slot map-loaded/ready (bit `2` / `0x04`) and ensure `server_state == 1`.
 - [ ] Send **`0x36`** MOTD (optional/recommended) on Channel 1.

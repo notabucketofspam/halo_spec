@@ -52,6 +52,7 @@ This key is used with `halom` for QR2 challenge-response authentication and SB2 
 | `0x02` | `PACKET_ECHO` | inline | Echoes up to 32 bytes back with packet type `0x05` (`PACKET_ECHO_RESPONSE`) |
 | `0x04` | `PACKET_ADDERROR` | `qrec[0x27]` | Validates 4-byte instance key, invokes `adderror_callback(errorcode, errmsg, userdata)` |
 | `0x06` | `PACKET_CLIENT_MESSAGE` | `FUN_0052c980` | Validates 4-byte instance key, sends `0x07` (`PACKET_CLIENT_MESSAGE_ACK`) |
+| `0x08` | `PACKET_KEEPALIVE` | `FUN_0052ccf0` | Outbound 5-byte datagram (`0x08 <4-byte instance_key>`) sent every `20,000 ms` |
 
 ---
 
@@ -111,12 +112,14 @@ Offset  Size  Value / Meaning
 - `0x35` (`53`): `game_flags`
 - `0x36` (`54`): `game_classic`
 
-### Server Keys (`serverkey_callback`, `FUN_00529940`)
+### Server Keys (`serverkey_callback`, `FUN_00529940`, key ID table `0x005711b8`)
 
 | Key ID | Name | Type | Notes |
 | --- | --- | --- | --- |
 | `0x01` (`1`) | `hostname` | string | Defaults to `"HALO SERVER"` |
-| `0x03` (`3`) | `hostport` | string | Game port (from `FUN_0052a050`) |
+| `0x02` (`2`) | `gamename` | string | Game identifier (`"halom"`) |
+| `0x03` (`3`) | `gamever` | string | Game version string (`"01.00.10.0621"`) |
+| `0x04` (`4`) | `hostport` | string | Game port (from `FUN_0052a050`) |
 | `0x05` (`5`) | `mapname` | string | Current map name (`server + 0x8c`) |
 | `0x06` (`6`) | `gametype` | string | `CTF` (1), `Slayer` (2), `Oddball` (3), `King` (4), `Race` (5) |
 | `0x07` (`7`) | `gamevariant` | string | Gametype variant name |
@@ -141,8 +144,8 @@ Offset  Size  Value / Meaning
 
 ## 5. Master Server Heartbeat & List Discovery
 
-### Heartbeat (`FUN_0052d0a0`)
-Sent over UDP to `s1.master.hosthpc.com:27900` with packet type `0x03` (`PACKET_HEARTBEAT`):
+### Heartbeat & Keepalive (`FUN_0052d0a0`, `FUN_0052ccf0`, `FUN_0052d570`)
+Sent over UDP to `s1.master.hosthpc.com:27900` with packet type `0x03` (`PACKET_HEARTBEAT`) every `60,000 ms` (plus `0x08` 5-byte keepalive every `20,000 ms`, `statechanged = 1` updates throttled to `>= 10,000 ms`, and `statechanged = 3` challenge retries every `10,000 ms` up to `3` retries):
 - Header: `0x03 <4-byte server_instance_key>`
 - Key-value pairs (null-terminated):
   - `localip0`..`localip4` (up to 5 local interface IPs from `DAT_005af388`)

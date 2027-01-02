@@ -1,5 +1,7 @@
 # Halo CE Documentation Suite Audit Report
 
+> **Historical Snapshot (2026-12-25):** This report is preserved as a point-in-time read-only audit from 2026-12-25. Many of the doc discrepancies (`D-*`) and server gaps (`S-*`, `B-*`) recorded below have since been resolved; refer to [README.md](../README.md) and the 3-pillar master specs ([HALO_CE_NETWORK_SPEC.md](network/HALO_CE_NETWORK_SPEC.md), [HALO_CE_PHYSICS_SPEC.md](physics/HALO_CE_PHYSICS_SPEC.md), [HALO_CE_GAMEPLAY_SPEC.md](gameplay/HALO_CE_GAMEPLAY_SPEC.md)) for current status.
+
 **Audit Scope:** Read-only audit across `docs/physics/` (`HALO_CE_PHYSICS_SPEC.md`, `README.md`, `01_`–`13_`) and `docs/network/` (`HALO_CE_NETWORK_SPEC.md`, `01_`–`47_`).  
 **Date:** 2026-12-25  
 **Constraint:** No `server/` source files or existing documentation files were modified.

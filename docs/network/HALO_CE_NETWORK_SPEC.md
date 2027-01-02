@@ -127,16 +127,24 @@ The game server listens on a single UDP socket (default port `2302`, configurabl
    | Type | Name | Payload Layout | Behavior |
    | --- | --- | --- | --- |
    | `0x64` | Standalone ACK | `expected_serial_number` (2B BE `int16`) | Drops acknowledged reliable packets from send queue. |
-   | `0x65` | Range ACK | `range_start` (2B BE `int16`), optional `range_end` (2B BE `int16`) | Acknowledges inclusive serial range `[start, end]`. |
+   | `0x65` | Range ACK | `range_start` (2B BE `int16`), optional `range_end` (2B BE `int16`) | Acknowledges inclusive serial range `[start, end]`, preserving unacknowledged gaps outside `[start, end]`. |
    | `0x66` | Ping Request | arbitrary payload | Rewrites byte `+0x02` to `0x67` and echoes datagram verbatim. |
    | `0x67` | Pong Response | `magic` (4B LE `"time"` / `0x656D6974`), `timestamp` (4B LE `uint32`) | Computes RTT against `GetTickCount()`. |
    | `0x68` | Control / Disconnect | empty (`0` B) | Signals connection close. |
 
-7. **Channels:**
+7. **GT2 Reliable Transport & WAN Hardening (`server/src/net/gt2.ts`):**
+   - **15-bit Serial Arithmetic:** `serial_number` and `expected_serial_number` are 15-bit unsigned counters (`0..0x7FFF`, mask `0x7FFF`) compared using modular half-window arithmetic (`0x4000`).
+   - **Out-of-Order Receive Reorder Buffer:** Incoming reliable `0x00` frames with future serials within a bounded `32`-frame window (`GT2_RECV_REORDER_WINDOW = 32`) are decrypted, CRC32-verified, buffered, and delivered in strict serial order once the missing gap arrives; duplicate or already-delivered serials are ACKed (`0x64`) and suppressed without re-dispatch.
+   - **Immutable Ciphertext Retransmits & Backoff:** Unacknowledged outgoing reliable `0x00` frames are retransmitted with exponential backoff (`500 ms` base → `1000 ms` → `2000 ms` cap, up to `8` retransmits per tick per peer). Each retransmit rebuilds a fresh 7-byte plaintext GT2 header (with refreshed `expected_serial_number`) around the original immutable TEA-encrypted payload (whose inner CRC-32 covers only the plaintext game body).
+   - **Paced Initial Snapshot Queue:** Large reliable bursts (such as the post-`0x1a` initial world snapshot) are enqueued and drained at up to `10` reliable packets per 30 Hz simulation tick (`GT2_PACED_SEND_MAX_PER_TICK = 10`), preserving strict FIFO serial order with subsequent reliable sends and gating per-client live sync until the snapshot queue drains.
+   - **Always-On Pre-Ready Transport Polling:** `pollGt2TransportPeers()` runs inactivity timeouts (`15,000 ms`), paced reliable queue draining, and reliable retransmit timers whenever any peer is present, independent of world simulation readiness (0 ready players).
+   - **Same-Port Reconnect & Stale-Close Guards:** A fresh `0x01` Client Challenge with a new client challenge cleanly disposes any superseded session's timers/queues before starting a new handshake (while duplicate `0x01` retransmits in `awaiting_response` reuse the existing `server_challenge`). Incoming `0x68` closes are ignored outside the `connected` state, and disconnect telemetry records true pre-packet `idleMs` and elapsed `connectedMs`.
+
+8. **Channels:**
    - **Channel 0 (Pre-Game / Reliable Control):** Carries 12-bit-framed `network_game_messages_group` packets (challenge `0x04`, rejection `0x06`, begin game `0x0a`, join request `0x0e`, client loaded `0x1a`, and reconnect `0x21` `message_server_reconnect_packet`).
    - **Channel 1 (Reliable In-Game Bitstream):** Carries bitstream messages (`0x00`–`0x38`) for world snapshots, player lifecycle, chat, scoreboards, RCON, MOTD, and game-engine state transitions.
    - **Channel 2 (In-Game State Updates):** Carries high-frequency bitstream state updates (e.g., `0x0d` client inputs, `0x23`/`0x26`/`0x29`/`0x2a` player updates).
-8. **Priority & Reliability:** Control and lifecycle messages are sent reliably at priority `3` (RCON `0x38` uses priority `9`).
+9. **Priority & Reliability:** Control and lifecycle messages are sent reliably at priority `3` (RCON `0x38` uses priority `9`).
 
 ### 1.3 Channel 0 Outer Framing (12-Bit Frame Prefix & 16-Bit Sub-Packet Header)
 
@@ -180,7 +188,7 @@ In addition to `0x0e` (documented in [§3.1](#31-pre-game-join-request-0x0e-chan
 
 | `packet_type` | Class | Name | Wire Fields (after 1B version, before trailing 1B `packet_type`) |
 | --- | --- | --- | --- |
-| `0x01` (`1`) | `0` *(unreliable)* | `message_client_ping_packet` | `client_time` (`uint32` BE, `4` B). Sent post-`0x1a` with `outer_mode = 0`, flags nibble `0xC`. |
+| `0x01` (`1`) | `0` *(unreliable)* | `message_client_ping_packet` | `client_time` (`uint32` BE, `4` B). Sent post-`0x1a` every `3000` ms with `outer_mode = 0`, flags nibble `0xC` for client-side clock-offset estimation (`conn+0xad8`); does **not** update F1 scoreboard ping (which uses Channel 1 `0x35` ↔ `0x34`). |
 | `0x03` (`3`) | `0` *(unreliable)* | `message_server_pong_packet` (`FUN_004ccac0`) | **14-byte decrypted body:** `2` B outer prefix (`frame_len = 14`, `outer_mode = 0`) + nibble-shifted `12` B sub-packet (`2` B header `flags = 0xC`, `1` B version, `client_time` `uint32` BE echoed from `0x01`, `server_time` `uint32` BE monotonic ms from `QueryPerformanceCounter`, `1` B `packet_type = 0x03`). |
 | `0x04` (`4`) | `2` | `message_server_new_client_challenge_packet` | `challenge` (`bytes[8]`, null-padded), `sv_public` (`1` B: `DAT_0059a426` in `haloceded.exe` `FUN_004cb290`; `haloce.exe` `FUN_004df050` sets `DAT_00636a08 = (uint)(sv_public == 1)` — `0` = high-precision LAN/PC mode, `1` = compressed public Internet mode), `field_a` (`uint32` BE), `field_b` (`uint32` BE), `map_name` (null-terminated C string, up to 127 B). |
 | `0x06` (`6`) | `2` | `message_server_machine_rejected_packet` | `reason_code` (`uint32` BE; see [§3.5](#35-kick-ban--rejection-reason-codes-0x000x07)). |
@@ -237,17 +245,19 @@ Minimal "all info" query (10 bytes): `FE FD 00 01 02 03 04 FF FF FF`.
 | `0x00` | `PACKET_QUERY` | Responds with `0x00 <instance_key>` followed by null-terminated server key/value pairs (`\0`-terminated), player count + key names + rows, and team count + key names + rows. |
 | `0x01` | `PACKET_CHALLENGE` | Master server challenge (`0xFE 0xFD 0x01 <instance_key> <challenge>\0`, `1 <= len <= 65`). Server responds with `0x01 <instance_key> <base64_response>\0`. |
 | `0x02` | `PACKET_ECHO` | Echoes up to 32 bytes back with type `0x05` (`PACKET_ECHO_RESPONSE`). |
-| `0x03` | `PACKET_HEARTBEAT` | Server → `s1.master.hosthpc.com:27900`: `0x03 <4-byte server_instance_key>` + null-terminated pairs (`localip0`..`localip4`, `localport`, `natneg`, optional `statechanged` in `{1, 2, 3}`, `gamename="halom"`). If `statechanged == 2`, terminates with `\0`; otherwise appends all server/player/team keys. |
+| `0x03` | `PACKET_HEARTBEAT` | Server → `s1.master.hosthpc.com:27900`: `0x03 <4-byte server_instance_key>` + null-terminated pairs (`localip0`..`localip4`, `localport`, `natneg`, optional `statechanged` in `{1, 2, 3}`, `gamename="halom"`). If `statechanged == 2` (shutdown), terminates immediately after `gamename\0halom\0\0`; otherwise appends all server, player (`uint16be` count + `player_`/`score_`/`ping_`/`team_`), and team (`uint16be` count + `team_t`/`score_t`) sections. Sent periodically every `60,000 ms`, on state change (throttled to `>= 10,000 ms`), and on challenge retry (`statechanged = 3` every `10,000 ms`, max `3` retries). |
 | `0x04` | `PACKET_ADDERROR` | Validates 4-byte instance key and reports error code + message. |
 | `0x06` | `PACKET_CLIENT_MESSAGE` | Validates 4-byte instance key and replies `0x07` (`PACKET_CLIENT_MESSAGE_ACK`). |
+| `0x08` | `PACKET_KEEPALIVE` | Server → `s1.master.hosthpc.com:27900`: 5-byte datagram (`0x08 <4-byte server_instance_key>`) sent every `20,000 ms` (`FUN_0052ccf0`). |
 
-#### Registered QR2 Server Keys
+#### Registered QR2 Server Keys (`haloceded.exe:0x005711b8`)
 
 | Key ID | Name | Type | Description |
 | --- | --- | --- | --- |
 | `0x01` | `hostname` | string | Server name (default `"HALO SERVER"`). |
-| `0x02` | `gamever` | string | Game version string (e.g., `"01.00.10.0621"`). |
-| `0x03` | `hostport` | string | Game UDP port. |
+| `0x02` | `gamename` | string | Game identifier (`"halom"`). |
+| `0x03` | `gamever` | string | Game version string (e.g., `"01.00.10.0621"`). |
+| `0x04` | `hostport` | string | Game UDP port (e.g., `"2302"`). |
 | `0x05` | `mapname` | string | Current map name. |
 | `0x06` | `gametype` | string | `CTF`, `Slayer`, `Oddball`, `King`, or `Race`. |
 | `0x07` | `gamevariant` | string | Active game variant name. |
@@ -277,7 +287,7 @@ Retail `haloce.exe` sends a 6-byte ASCII `\query` datagram (`5C 71 75 65 72 79`)
   3. Team keys (`keytype = 2`), formatted as `<key><index>`.
 - **Trailer:** `\final\\queryid\1.1` — `FUN_0052c930` appends `"final\\\\queryid\\1.1"` via `FUN_0052bfb0` and then decrements `outbuf->len` by `1` to strip the trailing `\0`. There is **no** trailing null byte on the wire.
 
-Example response (0 players, captured verbatim from `haloceded.exe`):
+Example response (0 players, captured verbatim from `haloceded.exe`; note `hostport` is populated with the bound UDP port, e.g. `2302`, in `server/src/net/qr1.ts`):
 ```text
 \hostname\My Halo CE Server\gamever\01.00.10.0621\hostport\\maxplayers\16\password\0\mapname\bloodgulch\dedicated\1\gamemode\openplaying\game_classic\0\numplayers\0\gametype\Slayer\teamplay\0\gamevariant\Slayer\fraglimit\25\player_flags\1128271876,2\game_flags\26\final\\queryid\1.1
 ```
@@ -540,7 +550,6 @@ sequenceDiagram
     S->>C: Ch0 0x04 (server challenge & map_name)
     C->>S: Ch0 0x0e (join request, class 3)
     Note over S: Validate checksum, hash, password, slots, bans
-    S->>C: Ch1 0x22 (protocol parameters, 2-bit counter 0..3)
     S->>C: Ch1 0x21 (server info & 16-slot initial roster)
     S->>C: Ch0 0x0a (begin game confirmation, class 2)
     Note over C: Load map & precache assets (sets DAT_006b47b0 = 1)
@@ -558,6 +567,11 @@ sequenceDiagram
     S->>C: Ch1/2 0x23 / 0x24 / 0x26 / 0x29 (periodic state updates)
 ```
 
+> **Pre-Game `CH1 0x22` (`parameters_protocol`) Is Compiled Off in Retail & Must NOT Be Sent:**
+> - In retail `haloce.exe`, `FUN_004ef910` (the `CH1 0x22` handler) is gated on `DAT_006b8240 == 1`, which is permanently `0` (0 writes in the binary). Likewise, retail `haloceded.exe:FUN_004d89f0` is gated on `DAT_00620a10 == 0` and **never transmits `0x22`**.
+> - If a custom server sends `CH1 0x22`, `FUN_004ef910` returns without calling `FUN_004efea0`/`FUN_004eff80`, leaving `local_97 == 0` so `FUN_004decc0` invokes `FUN_004dc740` and returns `0`. When `0x22` and `0x21` split across client frames in `FUN_004de5d0` (common over WAN jitter, often masked on localhost), the client intermittently disconnects with GT2 `0x68` ("Lost network connection.").
+> - **Pre-ready Channel 1 Gate (`server/src/game/pregame.ts`):** Before `CH0 0x1a` (`ready`) is received, all outbound Channel 0 frames (`outer_mode == 0`) are permitted, while outbound Channel 1 frames (`outer_mode == 1`, reliable and unreliable) are strictly gated to **`CH1 0x21` (Server Info) only**.
+
 Exact `haloceded.exe` post-`CH0 0x1a` sequence (`FUN_004cd230` → `FUN_004ca570`):
 1. **Mark slot ready & send MOTD:** Sets client slot bit `2` (`*(uint16 *)(slot + 0xe) |= 0x04`), immediately enabling broadcasts via `FUN_004cc440` (which gates on `(flags & 0x06) == 0x06`), then sends **`0x36` (MOTD)** unicast (`FUN_004d1b70` → `FUN_004cc2f0`, Ch1 reliable, prio `3`).
 2. **Server state & player registration:** If `server_state != 1` and all active client slots (`0..15`) have bit `2` (`0x04`) set, sets `server_state = 1`. Registers the joining machine's player(s), sets `*(uint8 *)(slot + 0x50) = 1`, and adds them to the `0x15` stats table (`DAT_005bd898`).
@@ -572,7 +586,7 @@ Exact `haloceded.exe` post-`CH0 0x1a` sequence (`FUN_004cd230` → `FUN_004ca570
 > **Intentional Server Improvements vs. Retail (`server/`):**
 > - **Immediate post-`CH0 0x1a` join snapshot spawn:** Immediately after sending the initial world snapshot and broadcasting the new player's `0x07` + `0x15`, `server/` spawns the joining player's weapons (`0x20`), biped (`0x1d`), and unit bind (`0x08`) within the same join flow rather than waiting for a subsequent respawn tick, reducing join-to-playable latency.
 > - **Full-update (`hf = 0`) strategy:** For state updates where retail uses `hf = 1` delta compression (`0x03`, `0x04`, `0x05`, `0x15`, `0x26`, `0x29`, `0x2a`, etc.), `server/` intentionally emits full (`hf = 0`) packets to eliminate baseline-desync drops, avoid `0x03` `hf = 1` battery-age quirks, and guarantee stateless recovery after packet loss.
-> - **30 Hz `0x29` remote player updates:** Broadcasts `0x29` remote player state updates at full 30 Hz (every simulation tick) instead of throttling to lower retail rates, providing smoother remote movement and aim interpolation at negligible LAN/modern-internet bandwidth cost.
+> - **30 Hz `0x29` / `0x2a` remote player updates:** Routes remote player updates (`0x29` on-foot at 30 Hz, and `0x2a` on vehicle sync ticks with `0x26` between them) only to other synced peers, using per-player sequence tracking and `update_tick_count = 1` for smooth remote movement and aim interpolation.
 
 Client slot state flags:
 - Bit `1` (`0x02`): Connected / joined (pre-game `0x0e` accepted).
@@ -628,14 +642,15 @@ Numeric rejection codes are **not** placed inside GT2 close packets. Instead, th
   3. **Optional `num_fields` Presence Bitmask:** Present **only** when `header_flag == 1`. 1 bit per body field (read before the header table for each element in `FUN_004f0980`).
   4. **Optional Header Table:** Present **only** when the descriptor defines a non-empty header table (`H_OBJ`, `H_UNIT`, `H_VEH`, `H_0D`, `H_CTF`, `H_PSTAT`, `H_ACT`, `H_RPOS`, `H_RP`). Header fields are **always** packed/unpacked with `param_2 == 0` (no baseline) in `FUN_004f0510` / `FUN_004f0ba0`.
   5. **Body Fields:** Every field (when `header_flag == 0`, unpacked with `param_2 == 0` via `FUN_004efea0`) or only fields whose presence bit is `1` (when `header_flag == 1`, unpacked with `param_2 != 0` baseline via `FUN_004eff10` / `FUN_004f0ae0`), in descriptor order.
-- **`haloce.exe` GT2 `0x68` (`FUN_004dc740`) Disconnect Triggers During Join `[Verified: haloce.exe:0x004dc740, 0x004de3d0, 0x004de5d0, 0x004dea80, 0x004decc0, 0x004dd760, 0x004f0780, 0x004f0980, 0x004f0ae0]`:**
-  - `FUN_004dc740()` (which sets `client_state+0xf20 = 1` and closes GT2 with `0x68`) has **only 5 callers** in `haloce.exe`: **`FUN_004decc0` (`0x004deddb`)** for Channel 1 bitstream frames, and 4 legacy Channel 0 class `4` handlers (`FUN_004dd160` @ `0x004dd1de`, `FUN_004df5e0` @ `0x004df671`, `FUN_004df690` @ `0x004df710`, `FUN_004df730` @ `0x004df7d3`).
-  - **No Channel 1 message handler (`0x36`, `0x1d`, `0x20`, `0x08`, `0x23`, `0x26`, etc.) calls `FUN_004dc740()` directly.** A Channel 1 packet triggers `0x68` **only** when `FUN_004decc0` hits one of these exact failures:
+- **`haloce.exe` `FUN_004dc740` & GT2 `0x68` Disconnect Triggers During Join `[Verified: haloce.exe:0x004dc740, 0x004de3d0, 0x004de5d0, 0x004dea80, 0x004decc0, 0x004dd760, 0x004f0780, 0x004f0980, 0x004f0ae0, 0x005b9430, 0x005c1ec0, 0x005bd860]`:**
+  - `FUN_004dc740()` does **not** send GT2 `0x68` directly; it sets `*(byte *)(client + 0xf20) = 1` to flag the client connection for teardown. The actual GT2 `0x68` close packet is transmitted on the subsequent GT2 teardown path via `haloce.exe:0x005b9430` (`gt2CloseConnectionHard`) → `0x005c1ec0` (`gti2CloseConnection`) → `0x005bd860` (`gti2SendClosed`).
+  - `FUN_004dc740()` has **only 5 callers** in `haloce.exe`: **`FUN_004decc0` (`0x004deddb`)** for Channel 1 bitstream frames, and 4 legacy Channel 0 class `4` handlers (`FUN_004dd160` @ `0x004dd1de`, `FUN_004df5e0` @ `0x004df671`, `FUN_004df690` @ `0x004df710`, `FUN_004df730` @ `0x004df7d3`).
+  - **No Channel 1 message handler (`0x36`, `0x1d`, `0x20`, `0x08`, `0x23`, `0x26`, etc.) calls `FUN_004dc740()` directly.** A Channel 1 packet triggers `FUN_004dc740()` (and subsequent GT2 `0x68`) **only** when `FUN_004decc0` hits one of these exact failures:
     1. **Source address mismatch** (`local_cc[0] != *param_3`).
     2. **Base header failure (`FUN_004efda0` → `FUN_004f0780`):** Fewer than `10` bits remaining in the frame (`7`b header + `3`b lookahead, or `13`b if `DAT_006b8240 == 1`), `message_type > 0x38`, or `element_count` outside `1..max_count`.
     3. **Presence mask / header table failure (`FUN_004efe20` → `FUN_004f0980` / `FUN_004f0ba0`):** Bitstream EOF before the presence mask or header table completes.
     4. **Unhandled state/opcode or body-unpack failure (`local_98 != 1 || local_97 != 1` after `FUN_004dd760`):**
-       - **Pre-load timing (`DAT_006b47b0 != 1`):** Before the client finishes map load (`DAT_006b47b0 == 1`), `FUN_004dd760` only dispatches `{0x06, 0x0b, 0x0f, 0x1a, 0x21, 0x22, 0x35}`. Sending any in-game snapshot packet (`0x36`, `0x1c`–`0x20`, `0x07`, `0x08`, `0x10`–`0x15`, `0x23`, `0x26`, etc.) before `CH0 0x1a` leaves `local_97 == 0` and immediately triggers `0x68`.
+       - **Pre-load timing (`DAT_006b47b0 != 1`):** Before the client finishes map load (`DAT_006b47b0 == 1`), `FUN_004dd760` only dispatches `{0x06, 0x0b, 0x0f, 0x1a, 0x21, 0x22, 0x35}` — and `0x22` (`FUN_004ef910`) is compiled off in retail (`DAT_006b8240 == 0`), so sending `0x22` leaves `local_97 == 0` and causes `FUN_004decc0` to call `FUN_004dc740` and return `0` (intermittently triggering `0x68` over WAN when `0x22` and `0x21` split across frames in `FUN_004de5d0`). Sending any in-game snapshot packet (`0x36`, `0x1c`–`0x20`, `0x07`, `0x08`, `0x10`–`0x15`, `0x23`, `0x26`, etc.) before `CH0 0x1a` likewise leaves `local_97 == 0` and triggers teardown. Only `CH1 0x21` should be sent pre-ready.
        - **Server-only opcodes (`0x0d`, `0x34`, `0x37`):** Hit `default:` in `FUN_004dd760`, leaving `local_97 == 0` → `0x68`.
        - **Body codec returns `< 1` (`FUN_004f0ae0` → `FUN_004efea0`/`FUN_004eff10`):** Caused by bitstream EOF (`frame_len` too short or `DAT_00636a08` mode mismatch on Kind 21/22/26 codecs). Note: **`fixed_width_normal_8bit` (`0x004ee380`), `point3d` (`0x004ed930`), and `locality_reference_position` (`0x004ee7e0`) perform NO value-range rejection** and never trigger `0x68` on degenerate angles or coordinates (parallel `forward`/`up` in `0x1d`/`0x20` only degrades basis math in `FUN_004052c0`/`FUN_00401990`).
     5. **Trailing-bytes trap (`FUN_004de5d0`, `while (remaining_bits > 7)`):** If `frame_len` is even 1 byte larger than `ceil((12 + msg_bits) / 8)` (or a `DAT_00636a08` mode mismatch / oversized `Kind 5` string length in `0x004ec7b0` leaves unread bytes), `FUN_004de5d0` starts another loop iteration on the trailing bytes, failing in `FUN_004f0780` (`< 10` bits) or `FUN_004deb00` and triggering `0x68`.
@@ -784,7 +799,7 @@ Numeric rejection codes are **not** placed inside GT2 close packets. Instead, th
 | `0x18` | `24` | `0x00623048` / `0x00598a08` | `1` | *(empty, `0`)* | `3` | Multiplayer kill / death / betrayal / HUD event (`69`b, unicast, `hf == 0` only). |
 | `0x19` | `25` | `0x00623918` / `0x005992d8` | `1` | *(empty, `0`)* | `1` | Multiplayer sound event (`integer_large`, `32`b `globals.globals` `multiplayer_information.sounds` index, `hf == 0` only). |
 | `0x1a` | `26` | `0x00623d10` / `0x005996d0` | `1` | *(empty, `0`)* | `2` | Player team change (broadcast). |
-| `0x1b` | `27` | `0x006363c8` / `0x005abda0` | `1` | *(empty, `0`)* | `3` | Unit active-weapon / boolean state update (`19`b body; `38`b / `5`B framed). |
+| `0x1b` | `27` | `0x006363c8` / `0x005abda0` | `1` | *(empty, `0`)* | `3` | Unit drop weapon (`19`b body; `38`b / `5`B framed, `hf == 0` only). |
 | `0x1c` | `28` | `0x00636150` / `0x005abb28` | `1` | *(empty, `0`)* | `15` | Vehicle / unit-with-weapons creation (`FUN_00575810`). |
 | `0x1d` | `29` | `0x00636588` / `0x005abf60` | `1` | *(empty, `0`)* | `17` | Unit / biped creation (`FUN_0055e5d0`). |
 | `0x1e` | `30` | `0x006315f0` / `0x005a6f90` | `1` | *(empty, `0`)* | `11` | Projectile / grenade creation (`FUN_004c4060`). |
@@ -1000,7 +1015,7 @@ Numeric rejection codes are **not** placed inside GT2 close packets. Instead, th
   - `[5..6]` `integer_medium × 2` (flags/password word, `current_player_count`)
   - `[7]` `network_game_players` (Kind 8 array, 16 × `network_player`: `[name (4-bit len + UTF-16LE, max 12), integer_medium × 2, integer_small × 4 (machine_index, controller_index, team, player_list_index)]`)
   - `[8..10]` `integer_large × 3`
-- **`0x22` (Protocol Params):** `[integer_small, parameters_protocol_array]`
+- **`0x22` (Protocol Params — Compiled Off in Retail):** `[integer_small, parameters_protocol_array]` — Gated on `haloce.exe:DAT_006b8240 == 1` / `haloceded.exe:DAT_00620a10 == 1` (both permanently `0` in retail). Never transmitted by retail `haloceded.exe`, and must **not** be sent during retail joins (see §3.3 & §4.1).
 - **`0x23` (Local Player Position, `[Verified: haloce.exe:0x00635000, 0x004e8ca0, 0x004ea2c0, 0x004ea260, 0x004ea870, 0x004ea900, haloceded.exe:0x005aa9d8, 0x00470d80, 0x004d4290, 0x004d4c90, 0x0059a408]`):** `[local_player_update_sequence_number (5b), update_id (6b), point3d (96b abs)]`. **Requires `header_flag == 0` (`126`b / `16`B framed):** `FUN_004e8ca0` checks `*(int *)*in_EAX == 0` (`hf == 0`) and discards any `hf == 1` delta `0x23` via `FUN_004eff80()`. The 5-bit `local_player_update_sequence_number` uses a mod-32 half-range sliding window (`0x004ea2c0`: `delta` in `1..15` accepted, duplicates/out-of-window discarded). There is **no position-error threshold**: once accepted, `FUN_004ea260` invokes `FUN_004ea900(..., param_6 = 0)`, which looks up and prunes the prediction queue up to `update_id` (`0x004ea870`), skips rewind if seated in any vehicle (`biped+0x11c != -1`, since `0x00570410` fails for passengers and `param_6 == 0` fails for drivers) or in vehicle enter/exit animation (`biped+0x2a3 == 0x1a` or `0x1b`), otherwise restores recorded biped state, overwrites `biped+0x5c..0x64` with the server's `0x23` position, and replays all unacknowledged inputs forward (`FUN_00565a70` + `FUN_0055c560`).
   - **Server cadence, `update_id` & vehicle gating (`haloceded.exe:0x00458a80` → `0x00470ee0` → `0x00470d80` → `0x004d4290` → `0x004d4c90`):** Sent **unreliable** on Channel 1 (`hf == 0`) once every **`local_player_update_rate = 15` ticks (`500 ms` = 2 Hz, `haloceded.exe:0x0059a408`)** (or immediately on first ack when `player+0xec == -1`), gated on `0 <= player+0xf4 < 64` (populated by `0x00470d80` from `unit+0x4bc` when `unit+0x4b8 == 1`, set by `0x00515980` when draining `0x0d` inputs). **Suppressed only for vehicle drivers, NOT passengers:** `0x004d4290` routes to `0x24` (`0x004d4da0`) only when `FUN_004717b0` (`seat.flags & 0x04`, driver seat) is true and `use_new_vehicle_update_scheme != 0` (`0x0059a425`); passengers fall through to `0x004d4c90` (`0x23`, with `player+0xf8..0x100` holding the parent vehicle's `object+0x5c`), which `haloce.exe:0x004ea900` silently ignores while seated. Every captured on-foot `0x23` in `captures/halo_move.pcap` (38/38) carries `update_id = N - 1` (one tick behind the most recent `0x0d` `update_id = N`) and the authoritative position from tick `N - 1`.
   - **Ground movement integration (`FUN_00560490` / `FUN_00562490`, verified in `captures/halo_move.pcap`):** Horizontal velocity ramps toward desired velocity by `0.32 / 30` wu/tick (`GROUND_ACCEL_PER_TICK`), with max forward speed `0.075` wu/tick (`2.25` wu/s) and back/strafe speed `2.0 / 30` wu/tick (`2.0` wu/s), matching `haloceded.exe` (`0.44867` vs `0.44838` over 9 ticks, `0.075` steady-state).
@@ -1219,7 +1234,7 @@ Gametype overrides: **Race** uses `0x16` (lap/flag progress), `0x20`–`0x25` (l
 - [ ] Compute the dynamic `.map` checksum (§3.2) and cyclically XOR it with the join challenge.
 - [ ] Build the 72-byte CD-key `response` string (§2.5) and send Channel 0 `0x0e` join request.
 - [ ] Handle Channel 0 `message_server_machine_rejected_packet` codes `0x00`–`0x07` before the 1000 ms teardown.
-- [ ] Process Channel 1 `0x22` and `0x21`, load map, and send Channel 0 class `5` ready packet.
+- [ ] Process Channel 1 `0x21` and Channel 0 `0x0a`, load map, and send Channel 0 class `5` ready packet (`0x1a`). (Do not expect `CH1 0x22` from retail servers.)
 - [ ] Track world objects from `0x1c`–`0x20` (delete on `0x00`), players from `0x07`/`0x08`, combat/HUD from `0x18`, chat from `0x0f`, and scoreboards from `0x10`–`0x15`.
 - [ ] Stream `0x0d` input updates during `game_engine_state == 0`; pause `0x0d` on `0x16` (`1`/`2`/`3`).
 - [ ] On mid-session Channel 1 `0x21` + Channel 0 `0x0a`, reset entity/delta/scoreboard/roster baselines and re-send ready **without** dropping GT2.
@@ -1228,11 +1243,11 @@ Gametype overrides: **Race** uses `0x16` (lap/flag progress), `0x20`–`0x25` (l
 ### 6.2 Minimum Viable Server Checklist
 
 - [ ] Listen on UDP `2302` with full demultiplexer (`;`, `\`, `0xFE 0xFD`, `0xFE 0xFE`).
-- [ ] Implement QR2 `PACKET_QUERY` (`0x00`), `PACKET_CHALLENGE` (`0x01` with `gsseckey` + GameSpy Base64), and periodic `PACKET_HEARTBEAT` (`0x03`) to `s1.master.hosthpc.com:27900`.
+- [ ] Implement QR2 `PACKET_QUERY` (`0x00`), `PACKET_CHALLENGE` (`0x01` with `gsseckey` + GameSpy Base64), periodic `PACKET_HEARTBEAT` (`0x03`, 60 s) + `PACKET_KEEPALIVE` (`0x08`, 20 s) to `s1.master.hosthpc.com:27900`, and legacy QR1 (`\`) replies.
 - [ ] (Optional) Implement `gcd` UDP `29910` `"gamespy"`-XORed auth (`\auth\`, `\disc\`, `\uon\`/`\uoff\`, `\ucount\`, 2000 ms retry, 3-attempt fail-open).
 - [ ] After GT2 connect accept, send Channel 0 0x04 (message_server_new_client_challenge_packet, class 2) with the join challenge string and map_name.
 - [ ] Validate Channel 0 `0x0e` (server state, `.map` checksum, 16-byte hash, password, slot availability, bans). Emit Channel 0 rejection `0x00`–`0x07` + 1000 ms delayed GT2 close on failure.
-- [ ] Mark client slot connected (bit `1`), send Channel 1 `0x22` (2-bit counter `0..3`), Channel 1 `0x21` (server info + 16-slot roster), and Channel 0 0x0a confirmation (message_server_begin_game_packet, class 2).
+- [ ] Mark client slot connected (bit `1`), send Channel 1 `0x21` (server info + 16-slot roster) and Channel 0 `0x0a` confirmation (`message_server_begin_game_packet`, class 2). Do **not** send `CH1 0x22` (compiled off in retail) or any other Channel 1 opcodes before `CH0 0x1a`.
 - [ ] Wait for Channel 0 class `5` ready packet, mark client ready (bit `2`), ensure `server_state = 1`.
 - [ ] Send Channel 1 `0x36` (MOTD), `0x1c`–`0x20` (active world objects), `0x07`/`0x15`/`0x08` (existing players), and active scoreboard (`0x10`–`0x14`).
 - [ ] Broadcast `0x07`/`0x15` for the new player to others, spawn their biped with `0x1d` + `0x08`.
