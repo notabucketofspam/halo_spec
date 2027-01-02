@@ -397,9 +397,10 @@ describe("WAN hygiene: sync05Seq 8-bit wrap & remote vehicle bandwidth trim", ()
 
     // Verify index.ts uses & 0xff for sync05Seq (never % 255) and trims redundant 0x28 / seated-driver 0x29
     const indexSrc = readFileSync(resolve(import.meta.dirname, "../src/index.ts"), "utf8");
+    const worldSrc = readFileSync(resolve(import.meta.dirname, "../src/game/world.ts"), "utf8");
     assert.doesNotMatch(indexSrc, /sync05Seq\s*=\s*\([^)]+\)\s*%\s*255/);
     assert.match(indexSrc, /sync05Seq\s*=\s*\([^)]+\)\s*&\s*0xff/);
     assert.doesNotMatch(indexSrc, /encodeRemotePlayerVehiclePos28\(/);
-    assert.match(indexSrc, /isPlayerDrivingVehicle\(other\)/);
+    assert.match(indexSrc + "\n" + worldSrc, /isPlayerDrivingVehicle\(other\)/);
   });
 });

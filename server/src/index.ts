@@ -61,9 +61,6 @@ import {
   encodeProjectileCreate1e,
   encodeProjectileDetonate30,
   encodeRaceScoreboard14,
-  encodeRemotePlayerActionUpdate26,
-  encodeRemotePlayerState29,
-  encodeRemotePlayerVehicleState2a,
   encodeSlayerScoreboard10,
   encodeSoundEvent19,
   encodeUnitCreate1d,
@@ -181,8 +178,6 @@ const MOTD_TEXT = "Welcome to Clean-Room Halo CE TS Server";
 
 let serverState = 0; // 0 = loading, 1 = active
 let protocolParamsCounter = 0;
-let actionUpdate26Seq = 0;
-const actionTickCounts = new Map<number, number>();
 const slots: (ClientSlot | null)[] = Array.from({ length: MAX_SLOTS }, () => null);
 const peers = new Map<string, Gt2PeerSession>();
 const pendingChallenges = new Map<string, Buffer>();
@@ -287,7 +282,6 @@ function cleanupPeerSlot(id: string): void {
   const slot = findSlotByPeer(id);
   if (slot) {
     const wasConnected = (slot.flags & SLOT_FLAG_CONNECTED) !== 0;
-    actionTickCounts.delete(slot.index);
     const removed = world.removePlayer(slot.index);
     slot.flags = 0;
     slot.snapshotEndSerial = undefined;
@@ -1461,11 +1455,6 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
         pkt.payload,
       );
     }
-    if (plan.initialAction26) {
-      actionTickCounts.set(plan.spawned.playerIndex, 1);
-      peer.sendReliablePayload(plan.initialAction26.payload);
-      actionTickCounts.set(plan.spawned.playerIndex, 2);
-    }
     // Mark peer ready ONLY after CH0 0x1a and the entire initial snapshot have been queued.
     // Unreliable ticks remain gated until the client ACKs snapshotEndSerial
     // OR sends its first post-snapshot packet (CH0 0x01 / CH1 0x0d).
@@ -1662,163 +1651,95 @@ function runOneSimTick(): void {
   world.stepEquipmentSpawners();
   world.stepGametypeWorld();
   flushWorldEvents();
-  const allPlayers = world.getAllPlayers();
 
+  simTickCount += 1;
+
+  const syncedPeersBySlot = new Map<number, Gt2PeerSession>();
+  const syncedObserverSlots: number[] = [];
   for (const slot of ready) {
     const peer = peers.get(slot.peerId);
-    const self = world.getPlayer(slot.index);
-    if (!peer || !self) {
+    if (!peer || !isPeerSnapshotSynced(slot, peer)) {
       continue;
     }
-    if (!isPeerSnapshotSynced(slot, peer)) {
-      continue;
-    }
-
-    // Emit 30 Hz unreliable 0x26 to keep DAT_00692ea0 advancing in haloce.exe.
-    if (cli.snapshotSteps >= 7) {
-      const slotTick = actionTickCounts.get(slot.index) ?? 1;
-      const pkt26 = encodeRemotePlayerActionUpdate26(actionUpdate26Seq, 0, 0, {
-        playerIndex: self.playerIndex + 1,
-        updateTickCount: slotTick,
-        controlFlags: self.controlFlags,
-        aimNormal: world.aimNormal(self),
-        digitalThrottle: self.digitalThrottle,
-        weaponIndex: self.weaponIndex,
-        grenadeIndex: self.grenadeIndex,
-      });
-      if (logger.isEnabled("debug", "sync")) {
-        logger.debug(
-          "sync",
-          `[0x26 ->] ${peer.id} slot=${self.playerIndex} seq=${actionUpdate26Seq} tick=${slotTick} obj=${self.objectIndex}`,
-        );
-      }
-      logUnreliableTx(0x26, peer.id, pkt26, self.objectIndex);
-      peer.sendUnreliablePayload(pkt26);
-      actionTickCounts.set(slot.index, (slotTick + 1) & 0x1f);
-    }
-
-    for (const other of allPlayers) {
-      if (other.playerIndex === self.playerIndex) {
-        continue;
-      }
-      // Skip 0x29 on-foot updates for seated drivers already synced via 0x2a.
-      if (world.isPlayerDrivingVehicle(other)) {
-        continue;
-      }
-      const pkt29 = encodeRemotePlayerState29({
-        playerIndex: other.playerIndex + 1,
-        updateId: other.updateId,
-        baselineId: other.baselineId,
-        remoteSeq: other.remoteSeq,
-        updateTickCount: other.updateTickCount,
-        controlFlags: other.controlFlags,
-        aimNormal: world.aimNormal(other),
-        digitalThrottle: other.digitalThrottle,
-        weaponIndex: other.weaponIndex,
-        grenadeIndex: other.grenadeIndex,
-        position: other.position,
-      });
-      if (logger.isEnabled("debug", "sync")) {
-        logger.debug(
-          "sync",
-          `[0x29 ->] ${peer.id} target=${other.playerIndex} obj=${other.objectIndex} pos=(${other.position.x.toFixed(3)},${other.position.y.toFixed(3)},${other.position.z.toFixed(3)})`,
-        );
-      }
-      logUnreliableTx(0x29, peer.id, pkt29, other.objectIndex);
-      peer.sendUnreliablePayload(pkt29);
-    }
+    syncedPeersBySlot.set(slot.index, peer);
+    syncedObserverSlots.push(slot.index);
   }
-  simTickCount += 1;
-  actionUpdate26Seq = (actionUpdate26Seq + 1) & 0x3f;
 
-  const allVehicles = world.getAllVehicles();
   const sendLocalVehicle = simTickCount % LOCAL_PLAYER_VEHICLE_UPDATE_RATE === 0;
   const sendRemoteVehicle = simTickCount % REMOTE_PLAYER_VEHICLE_UPDATE_RATE === 0;
 
-  if (sendLocalVehicle || sendRemoteVehicle) {
+  // Remote player live sync (0x26 / 0x29 / 0x2a): strictly routed to other synced peers
+  // (recipientSlot !== targetPlayerIndex) with updateTickCount = 1 and monotonic
+  // remoteUpdateId / remoteSeq so haloce.exe FUN_004e99d0 / FUN_004ea330 / FUN_004798e0
+  // never drops position updates or replays remote animations at >1x speed.
+  if (cli.snapshotSteps >= 7 && syncedObserverSlots.length >= 2) {
+    const remotePackets = world.collectRemotePlayerSyncPackets(
+      syncedObserverSlots,
+      sendRemoteVehicle,
+    );
+    for (const rpkt of remotePackets) {
+      for (const recipientSlot of rpkt.recipientSlots) {
+        const observerPeer = syncedPeersBySlot.get(recipientSlot);
+        if (!observerPeer) {
+          continue;
+        }
+        if (rpkt.msgId === 0x2a && logger.isEnabled("debug", "vehicle")) {
+          const target = world.getPlayer(rpkt.targetPlayerIndex);
+          logger.debug(
+            "vehicle",
+            `[0x2a ->] ${observerPeer.id} driver=${rpkt.targetPlayerIndex} vehObj=${rpkt.objectIndex} pos=(${target?.position.x.toFixed(3) ?? "?"},${target?.position.y.toFixed(3) ?? "?"},${target?.position.z.toFixed(3) ?? "?"})`,
+          );
+        } else if (logger.isEnabled("debug", "sync")) {
+          const target = world.getPlayer(rpkt.targetPlayerIndex);
+          const hex = `0x${rpkt.msgId.toString(16).padStart(2, "0")}`;
+          logger.debug(
+            "sync",
+            `[${hex} ->] ${observerPeer.id} target=${rpkt.targetPlayerIndex} obj=${rpkt.objectIndex} pos=(${target?.position.x.toFixed(3) ?? "?"},${target?.position.y.toFixed(3) ?? "?"},${target?.position.z.toFixed(3) ?? "?"})`,
+          );
+        }
+        logUnreliableTx(rpkt.msgId, observerPeer.id, rpkt.payload, rpkt.objectIndex);
+        observerPeer.sendUnreliablePayload(rpkt.payload);
+      }
+    }
+  }
+
+  const allVehicles = world.getAllVehicles();
+
+  if (sendLocalVehicle) {
     for (const veh of allVehicles) {
       const driver = world.getVehicleDriver(veh);
       if (!driver) {
         continue;
       }
-
-      if (sendLocalVehicle) {
-        const driverSlot = ready.find((s) => s.index === driver.playerIndex);
-        if (driverSlot) {
-          const driverPeer = peers.get(driverSlot.peerId);
-          if (driverPeer && isPeerSnapshotSynced(driverSlot, driverPeer)) {
-            const upd24 = world.consumeLocalVehicle24Update(driver.playerIndex);
-            if (upd24) {
-              const pkt24 = encodeLocalPlayerVehicleUpdate24(upd24);
-              if (logger.isEnabled("debug", "vehicle")) {
-                const sampledFloorZ = floorSampler?.sampleFloorZ(
-                  upd24.position.x,
-                  upd24.position.y,
-                  upd24.position.z,
-                );
-                const floorZStr =
-                  sampledFloorZ !== null && sampledFloorZ !== undefined
-                    ? sampledFloorZ.toFixed(3)
-                    : "n/a";
-                logger.debug(
-                  "vehicle",
-                  `[0x24 ->] slot=${driver.playerIndex} seq=${upd24.localSeq} updateId=${upd24.updateId} vehObj=${upd24.objectIndex} pos=(${upd24.position.x.toFixed(3)},${upd24.position.y.toFixed(3)},${upd24.position.z.toFixed(3)}) floorZ=${floorZStr} vel=(${upd24.velocity.x.toFixed(3)},${upd24.velocity.y.toFixed(3)},${upd24.velocity.z.toFixed(3)}) angVelZ=${upd24.angularVelocity.z.toFixed(3)} fwd=(${upd24.forward.x.toFixed(3)},${upd24.forward.y.toFixed(3)},${upd24.forward.z.toFixed(3)}) thr=${veh.throttle.toFixed(2)} steer=${veh.steer.toFixed(2)}`,
-                );
-              }
-              logUnreliableTx(0x24, driverPeer.id, pkt24, veh.objectIndex);
-              driverPeer.sendUnreliablePayload(pkt24);
-            }
-          }
-        }
+      const driverPeer = syncedPeersBySlot.get(driver.playerIndex);
+      if (!driverPeer) {
+        continue;
       }
-
-      if (sendRemoteVehicle) {
-        const pkt2a = encodeRemotePlayerVehicleState2a({
-          playerIndex: driver.playerIndex + 1,
-          updateId: driver.updateId,
-          baselineId: driver.baselineId,
-          remoteSeq: driver.remoteSeq,
-          updateTickCount: driver.updateTickCount,
-          controlFlags: driver.controlFlags,
-          aimNormal: world.aimNormal(driver),
-          digitalThrottle: driver.digitalThrottle,
-          weaponIndex: driver.weaponIndex,
-          grenadeIndex: driver.grenadeIndex,
-          objectIndex: veh.objectIndex,
-          position: veh.position,
-          velocity: veh.velocity,
-          angularVelocity: veh.angularVelocity,
-          forward: veh.forward,
-          up: veh.up,
-        });
-        for (const observer of ready) {
-          if (observer.index === driver.playerIndex) {
-            continue;
-          }
-          const observerPeer = peers.get(observer.peerId);
-          if (!observerPeer || !isPeerSnapshotSynced(observer, observerPeer)) {
-            continue;
-          }
-          if (logger.isEnabled("debug", "vehicle")) {
-            logger.debug(
-              "vehicle",
-              `[0x2a ->] ${observerPeer.id} driver=${driver.playerIndex} vehObj=${veh.objectIndex} pos=(${veh.position.x.toFixed(3)},${veh.position.y.toFixed(3)},${veh.position.z.toFixed(3)})`,
-            );
-          }
-          logUnreliableTx(0x2a, observerPeer.id, pkt2a, veh.objectIndex);
-          observerPeer.sendUnreliablePayload(pkt2a);
+      const upd24 = world.consumeLocalVehicle24Update(driver.playerIndex);
+      if (upd24) {
+        const pkt24 = encodeLocalPlayerVehicleUpdate24(upd24);
+        if (logger.isEnabled("debug", "vehicle")) {
+          const sampledFloorZ = floorSampler?.sampleFloorZ(
+            upd24.position.x,
+            upd24.position.y,
+            upd24.position.z,
+          );
+          const floorZStr =
+            sampledFloorZ !== null && sampledFloorZ !== undefined
+              ? sampledFloorZ.toFixed(3)
+              : "n/a";
+          logger.debug(
+            "vehicle",
+            `[0x24 ->] slot=${driver.playerIndex} seq=${upd24.localSeq} updateId=${upd24.updateId} vehObj=${upd24.objectIndex} pos=(${upd24.position.x.toFixed(3)},${upd24.position.y.toFixed(3)},${upd24.position.z.toFixed(3)}) floorZ=${floorZStr} vel=(${upd24.velocity.x.toFixed(3)},${upd24.velocity.y.toFixed(3)},${upd24.velocity.z.toFixed(3)}) angVelZ=${upd24.angularVelocity.z.toFixed(3)} fwd=(${upd24.forward.x.toFixed(3)},${upd24.forward.y.toFixed(3)},${upd24.forward.z.toFixed(3)}) thr=${veh.throttle.toFixed(2)} steer=${veh.steer.toFixed(2)}`,
+          );
         }
+        logUnreliableTx(0x24, driverPeer.id, pkt24, veh.objectIndex);
+        driverPeer.sendUnreliablePayload(pkt24);
       }
     }
   }
 
-  const syncedObserverPeers: Gt2PeerSession[] = [];
-  for (const observer of ready) {
-    const observerPeer = peers.get(observer.peerId);
-    if (observerPeer && isPeerSnapshotSynced(observer, observerPeer)) {
-      syncedObserverPeers.push(observerPeer);
-    }
-  }
+  const syncedObserverPeers = Array.from(syncedPeersBySlot.values());
 
   if (syncedObserverPeers.length > 0) {
     for (const veh of allVehicles) {

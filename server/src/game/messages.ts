@@ -1212,6 +1212,61 @@ export function encodeRemotePlayerActionUpdate26(
   });
 }
 
+export interface DecodedRemotePlayerActionUpdate26 {
+  elementCount: number; // 1..16 (wire elementCountMinusOne + 1)
+  playerIndex: number; // 5b (1..16)
+  updateId: number; // 6b
+  baselineId: number; // 1b
+  updateTickCount: number; // 5b
+  controlFlags: number; // 10b
+  aimNormal: Vec3;
+  digitalThrottle: DigitalThrottle;
+  flag1: number; // 1b
+  weaponIndex: number; // 3b
+  grenadeIndex: number; // 2b
+}
+
+/** Decodes `0x26` (Remote Player Action Update, `hf = 0`, single element). */
+export function decodeRemotePlayerActionUpdate26(
+  buf: Uint8Array,
+): DecodedRemotePlayerActionUpdate26 | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_REMOTE_PLAYER_ACTION_UPDATE || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  const elementCount = r.readBits(4) + 1;
+  const playerIndex = r.readBits(5);
+  const updateId = r.readBits(6);
+  const baselineId = r.readBits(1);
+  const updateTickCount = r.readBits(5);
+  const controlFlags = readControlFlags(r);
+  const aimNormal = readNormal8(r);
+  const digitalThrottle = readDigitalThrottle(r);
+  const flag1 = r.readBit();
+  const weaponIndex = r.readBits(3);
+  const grenadeIndex = r.readBits(2);
+  return {
+    elementCount,
+    playerIndex,
+    updateId,
+    baselineId,
+    updateTickCount,
+    controlFlags,
+    aimNormal,
+    digitalThrottle,
+    flag1,
+    weaponIndex,
+    grenadeIndex,
+  };
+}
+
+export interface LocalPlayerPos23 {
+  localSeq: number; // 5b
+  updateId: number; // 6b
+  position: Vec3; // point3d (96b)
+}
+
 /** `0x23` (Local Player Position): `[local_seq (5b), update_id (6b), point3d (96b)]`. */
 export function encodeLocalPlayerPos23(
   localSeq: number,
@@ -1223,6 +1278,20 @@ export function encodeLocalPlayerPos23(
     w.writeBits(updateId & 0x3f, 6);
     writePoint3d(w, position);
   });
+}
+
+/** Decodes `0x23` (Local Player Position, `hf = 0`). */
+export function decodeLocalPlayerPos23(buf: Uint8Array): LocalPlayerPos23 | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_LOCAL_PLAYER_POS || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  return {
+    localSeq: r.readBits(5),
+    updateId: r.readBits(6),
+    position: readPoint3d(r),
+  };
 }
 
 export interface RemotePlayerState29 {
@@ -1258,6 +1327,29 @@ export function encodeRemotePlayerState29(s: RemotePlayerState29): Buffer {
     w.writeBits(s.grenadeIndex & 0x3, 2);
     writeLocalityPosition(w, s.position, null);
   });
+}
+
+/** Decodes `0x29` (Remote Player State Update, `hf = 0`). */
+export function decodeRemotePlayerState29(buf: Uint8Array): RemotePlayerState29 | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_REMOTE_PLAYER_STATE || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  return {
+    playerIndex: r.readBits(5),
+    updateId: r.readBits(6),
+    baselineId: r.readBits(1),
+    remoteSeq: r.readBits(3),
+    updateTickCount: r.readBits(5),
+    controlFlags: readControlFlags(r),
+    aimNormal: readNormal8(r),
+    digitalThrottle: readDigitalThrottle(r),
+    fixed1Bit: r.readBit(),
+    weaponIndex: r.readBits(3),
+    grenadeIndex: r.readBits(2),
+    position: readLocalityPosition(r, null),
+  };
 }
 
 // ---------------------------------------------------------------------------

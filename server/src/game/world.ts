@@ -66,6 +66,9 @@ import {
   MP_SOUND_RUNNING_RIOT,
   MP_SOUND_SCORE_CHIME,
   MP_SOUND_TRIPLE_KILL,
+  encodeRemotePlayerActionUpdate26,
+  encodeRemotePlayerState29,
+  encodeRemotePlayerVehicleState2a,
   type DecodedClientInput0d,
 } from "./messages.js";
 
@@ -1245,8 +1248,17 @@ export interface PlayerWorldState {
   prevUpdateId: number; // 6-bit (previous tick's updateId = N - 1)
   prevPosition: Vec3; // authoritative position from tick N - 1
   inputTickCounter: number; // processed 0x0d tick counter
-  remoteSeq: number; // 3-bit (remote_player_update_sequence_number)
+  remoteSeq: number; // 3-bit (remote_player_update_sequence_number, advances +1 mod 8 per emitted 0x29/0x2a)
+  remoteUpdateId: number; // 6-bit (advances +1 mod 64 per emitted 0x26/0x29/0x2a remote tick)
   baselineId: number; // 1-bit (remote_player_action_update_baseline_id)
+}
+
+export interface RemotePlayerSyncPacket {
+  msgId: 0x26 | 0x29 | 0x2a;
+  targetPlayerIndex: number;
+  objectIndex: number;
+  recipientSlots: number[];
+  payload: Buffer;
 }
 
 export interface WorldStateOptions {
@@ -1806,6 +1818,7 @@ export class WorldState {
       prevPosition: { x: spawnPos.x, y: spawnPos.y, z: spawnPos.z },
       inputTickCounter: 0,
       remoteSeq: 0,
+      remoteUpdateId: 0,
       baselineId: 0,
     };
     this.players.set(playerIndex, state);
@@ -1945,7 +1958,6 @@ export class WorldState {
         this.respawnPlayer(p);
       }
       p.inputTickCounter += 1;
-      p.remoteSeq = (p.remoteSeq + 1) & 0x07;
       return p;
     }
 
@@ -1983,7 +1995,6 @@ export class WorldState {
       // without double-stepping biped movement or colliding with the exited vehicle.
       p.prevControlFlags = p.controlFlags;
       p.inputTickCounter += 1;
-      p.remoteSeq = (p.remoteSeq + 1) & 0x07;
       return p;
     }
 
@@ -2005,7 +2016,6 @@ export class WorldState {
         if (p.vehicleId === null) {
           p.prevControlFlags = p.controlFlags;
           p.inputTickCounter += 1;
-          p.remoteSeq = (p.remoteSeq + 1) & 0x07;
           return p;
         }
         if (
@@ -2016,7 +2026,6 @@ export class WorldState {
           this.forceEjectFromVehicle(p);
           p.prevControlFlags = p.controlFlags;
           p.inputTickCounter += 1;
-          p.remoteSeq = (p.remoteSeq + 1) & 0x07;
           return p;
         }
         if (p.vehicleExitAnimTicks > 0) {
@@ -2027,7 +2036,6 @@ export class WorldState {
             this.completeVehicleExitDetach(p);
             p.prevControlFlags = p.controlFlags;
             p.inputTickCounter += 1;
-            p.remoteSeq = (p.remoteSeq + 1) & 0x07;
             return p;
           }
           // Still playing 0x1b exit animation: remain attached to vehicle without firing/steering.
@@ -2039,7 +2047,6 @@ export class WorldState {
           p.airborne = false;
           p.prevControlFlags = p.controlFlags;
           p.inputTickCounter += 1;
-          p.remoteSeq = (p.remoteSeq + 1) & 0x07;
           return p;
         }
         p.position = { x: veh.position.x, y: veh.position.y, z: veh.position.z };
@@ -2051,7 +2058,6 @@ export class WorldState {
         this.stepSeatedVehicleCombat(p, veh);
         p.prevControlFlags = p.controlFlags;
         p.inputTickCounter += 1;
-        p.remoteSeq = (p.remoteSeq + 1) & 0x07;
         return p;
       }
       p.vehicleId = null;
@@ -2515,7 +2521,6 @@ export class WorldState {
 
     if (p.dead) {
       p.inputTickCounter += 1;
-      p.remoteSeq = (p.remoteSeq + 1) & 0x07;
       return p;
     }
 
@@ -2652,7 +2657,6 @@ export class WorldState {
     p.prevControlFlags = p.controlFlags;
 
     p.inputTickCounter += 1;
-    p.remoteSeq = (p.remoteSeq + 1) & 0x07;
 
     if (process.env.DEBUG_COLLISION === "1") {
       const floorSrc = lastFloorSample?.source ?? "none";
@@ -5010,11 +5014,10 @@ export class WorldState {
       if (d < 0.25) {
         return 0.0;
       }
-      if (!isTeamGame) {
-        if (d < 1.0) {
-          weight *= 0.1;
-        }
-      } else if (other.team !== team) {
+      // In FFA (!isTeamGame), every other live player is an enemy: block spawns within 2.0 wu
+      // and linearly ramp 2.0..5.0 wu so joining/respawning players never spawn right in front of
+      // or on top of an existing player (e.g. adjacent Blood Gulch base spawns 1.79 wu apart).
+      if (!isTeamGame || other.team !== team) {
         if (d < 2.0) {
           return 0.0;
         }
@@ -5022,7 +5025,9 @@ export class WorldState {
           weight *= (d - 2.0) / 3.0;
         }
       } else {
-        if (d >= 1.0 && d < 6.0) {
+        if (d < 1.0) {
+          weight *= 0.1;
+        } else if (d < 6.0) {
           teammateBonus += this.nextSpawnRand();
         }
       }
@@ -5071,17 +5076,49 @@ export class WorldState {
       candidates = byGametype.length > 0 ? byGametype : this.spawnPoints;
     }
 
-    let best: MapSpawnPoint = candidates[0] ? { ...candidates[0] } : this.getSpawnPoint(playerIndex);
-    let bestScore = -1;
+    let best: MapSpawnPoint | null = null;
+    let bestScore = 0;
     for (const sp of candidates) {
       const w = this.scoreSpawnPoint(sp, playerIndex, team);
-      const s = w * this.nextSpawnRand();
+      if (w <= 0) {
+        continue;
+      }
+      const s = w * Math.max(1e-9, this.nextSpawnRand());
       if (s > bestScore) {
         bestScore = s;
         best = sp;
       }
     }
-    return best;
+    if (best) {
+      return best;
+    }
+
+    // Fallback when every candidate has weight 0 (e.g. crowded tiny map): pick the
+    // candidate farthest from all live other players so players still spawn apart.
+    if (candidates.length === 0) {
+      return this.getSpawnPoint(playerIndex);
+    }
+    let farthest = candidates[0];
+    let farthestMinDist = -1;
+    for (const sp of candidates) {
+      let minDist = Number.POSITIVE_INFINITY;
+      for (const other of this.players.values()) {
+        if (other.playerIndex === playerIndex || other.dead) continue;
+        const d = Math.hypot(
+          sp.x - other.position.x,
+          sp.y - other.position.y,
+          sp.z - other.position.z,
+        );
+        if (d < minDist) {
+          minDist = d;
+        }
+      }
+      if (minDist > farthestMinDist) {
+        farthestMinDist = minDist;
+        farthest = sp;
+      }
+    }
+    return farthest;
   }
 
   /**
@@ -7509,8 +7546,115 @@ export class WorldState {
         this.respawnPlayer(p);
       }
       p.inputTickCounter += 1;
-      p.remoteSeq = (p.remoteSeq + 1) & 0x07;
     }
+  }
+
+  /**
+   * Builds per-tick remote player sync packets (`0x26`, `0x29`, `0x2a`) for all live players
+   * observed by at least one OTHER synced peer (`recipientSlot !== target.playerIndex`).
+   *
+   * Matches `haloce.exe` `FUN_004e9030` (`0x26`), `FUN_004e9180` (`0x29`), `FUN_004e9340` (`0x2a`),
+   * `FUN_004e99d0` (action queue), `FUN_004ea330` (strict `+1..+3 mod 8` `remoteSeq`), and
+   * `FUN_004798e0` (`updateTickCount = 1` per 30 Hz server tick):
+   * - Never emits `0x26`/`0x29`/`0x2a` to the owning player (`recipientSlot !== target.playerIndex`).
+   * - Never emits both `0x26` and `0x29`/`0x2a` for the same player on the same tick.
+   * - Advances `remoteUpdateId` (+1 mod 64) once per emitted tick and `remoteSeq` (+1 mod 8)
+   *   strictly once per emitted `0x29`/`0x2a` packet.
+   */
+  collectRemotePlayerSyncPackets(
+    syncedObserverSlots: readonly number[],
+    sendRemoteVehicle: boolean,
+  ): RemotePlayerSyncPacket[] {
+    if (syncedObserverSlots.length < 2) {
+      return [];
+    }
+    const out: RemotePlayerSyncPacket[] = [];
+    for (const other of this.players.values()) {
+      if (other.dead) {
+        continue;
+      }
+      const recipientSlots = syncedObserverSlots.filter((s) => s !== other.playerIndex);
+      if (recipientSlots.length === 0) {
+        continue;
+      }
+      const netPlayerIndex = other.playerIndex + 1;
+      const aimNormal = this.aimNormal(other);
+
+      if (this.isPlayerDrivingVehicle(other) && other.vehicleId !== null) {
+        const veh = this.vehicles.get(other.vehicleId);
+        if (veh && sendRemoteVehicle) {
+          other.remoteUpdateId = (other.remoteUpdateId + 1) & 0x3f;
+          other.remoteSeq = (other.remoteSeq + 1) & 0x07;
+          out.push({
+            msgId: 0x2a,
+            targetPlayerIndex: other.playerIndex,
+            objectIndex: veh.objectIndex,
+            recipientSlots,
+            payload: encodeRemotePlayerVehicleState2a({
+              playerIndex: netPlayerIndex,
+              updateId: other.remoteUpdateId,
+              baselineId: other.baselineId,
+              remoteSeq: other.remoteSeq,
+              updateTickCount: 1,
+              controlFlags: other.controlFlags,
+              aimNormal,
+              digitalThrottle: other.digitalThrottle,
+              weaponIndex: other.weaponIndex,
+              grenadeIndex: other.grenadeIndex,
+              objectIndex: veh.objectIndex,
+              position: veh.position,
+              velocity: veh.velocity,
+              angularVelocity: veh.angularVelocity,
+              forward: veh.forward,
+              up: veh.up,
+            }),
+          });
+          continue;
+        }
+        // Intermediate ticks between 2 Hz 0x2a vehicle updates: send 0x26 action-only update.
+        other.remoteUpdateId = (other.remoteUpdateId + 1) & 0x3f;
+        out.push({
+          msgId: 0x26,
+          targetPlayerIndex: other.playerIndex,
+          objectIndex: other.objectIndex,
+          recipientSlots,
+          payload: encodeRemotePlayerActionUpdate26(other.remoteUpdateId, other.baselineId, 0, {
+            playerIndex: netPlayerIndex,
+            updateTickCount: 1,
+            controlFlags: other.controlFlags,
+            aimNormal,
+            digitalThrottle: other.digitalThrottle,
+            weaponIndex: other.weaponIndex,
+            grenadeIndex: other.grenadeIndex,
+          }),
+        });
+        continue;
+      }
+
+      // On-foot (or vehicle passenger) remote player: emit 30 Hz 0x29 (action + position).
+      other.remoteUpdateId = (other.remoteUpdateId + 1) & 0x3f;
+      other.remoteSeq = (other.remoteSeq + 1) & 0x07;
+      out.push({
+        msgId: 0x29,
+        targetPlayerIndex: other.playerIndex,
+        objectIndex: other.objectIndex,
+        recipientSlots,
+        payload: encodeRemotePlayerState29({
+          playerIndex: netPlayerIndex,
+          updateId: other.remoteUpdateId,
+          baselineId: other.baselineId,
+          remoteSeq: other.remoteSeq,
+          updateTickCount: 1,
+          controlFlags: other.controlFlags,
+          aimNormal,
+          digitalThrottle: other.digitalThrottle,
+          weaponIndex: other.weaponIndex,
+          grenadeIndex: other.grenadeIndex,
+          position: other.position,
+        }),
+      });
+    }
+    return out;
   }
 
   /**
