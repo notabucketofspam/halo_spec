@@ -6,7 +6,10 @@ export const QR2_MAGIC_1 = 0xfd;
 export const QR2_PACKET_QUERY = 0x00;
 export const QR2_PACKET_CHALLENGE = 0x01;
 export const QR2_PACKET_ECHO = 0x02;
+export const QR2_PACKET_HEARTBEAT = 0x03;
+export const QR2_PACKET_ADDERROR = 0x04;
 export const QR2_PACKET_ECHO_RESPONSE = 0x05;
+export const QR2_PACKET_KEEPALIVE = 0x08;
 
 export interface Qr2ServerInfo {
   hostname: string;
@@ -42,10 +45,11 @@ export const DEFAULT_SERVER_INFO: Qr2ServerInfo = {
   game_classic: 0,
 };
 
+// Retail haloceded.exe:0x005711b8 key ID table (0x02 is gamename, 0x03 is gamever, 0x04 is hostport)
 const SERVER_KEY_MAP: ReadonlyArray<readonly [number, keyof Qr2ServerInfo]> = [
   [0x01, "hostname"],
-  [0x02, "gamever"],
-  [0x03, "hostport"],
+  [0x03, "gamever"],
+  [0x04, "hostport"],
   [0x05, "mapname"],
   [0x06, "gametype"],
   [0x07, "gamevariant"],

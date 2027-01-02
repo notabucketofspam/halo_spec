@@ -12,6 +12,8 @@ import { DEFAULT_SERVER_INFO } from "./net/qr2.js";
 
 export interface CliArgs {
   port: number;
+  name: string;
+  public: boolean;
   checksumOverride?: number;
   password: string;
   gamever: string;
@@ -26,6 +28,8 @@ export interface CliArgs {
 
 export function parseCliArgs(argv: string[]): CliArgs {
   let port = 2302;
+  let name = DEFAULT_SERVER_INFO.hostname;
+  let isPublic = false;
   let checksumOverride: number | undefined;
   let password = "";
   let gamever = DEFAULT_SERVER_INFO.gamever;
@@ -60,6 +64,13 @@ export function parseCliArgs(argv: string[]): CliArgs {
       if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
         port = parsed;
       }
+    } else if (arg === "--name" && i + 1 < argv.length) {
+      name = argv[i + 1];
+      i++;
+    } else if (arg.startsWith("--name=")) {
+      name = arg.slice("--name=".length);
+    } else if (arg === "--public") {
+      isPublic = true;
     } else if (arg === "--checksum" && i + 1 < argv.length) {
       const parsed = Number.parseInt(argv[i + 1], 0);
       if (Number.isFinite(parsed)) {
@@ -150,6 +161,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
 
   return {
     port,
+    name,
+    public: isPublic,
     checksumOverride,
     password,
     gamever,
@@ -171,6 +184,8 @@ export function formatCliHelp(): string {
     "",
     "Server Options:",
     "  --port <1-65535>           UDP port to listen on (default: 2302)",
+    `  --name <hostname>          Server display name in browser (default: ${DEFAULT_SERVER_INFO.hostname})`,
+    "  --public                   Send heartbeats to Halo CE 1.10 master server (default: off)",
     "  --password <str>           Optional server join password",
     "  --checksum <hex|dec>       Override map checksum",
     `  --gamever <str>            Override GameSpy gamever (default: ${DEFAULT_SERVER_INFO.gamever})`,

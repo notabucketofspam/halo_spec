@@ -18,7 +18,7 @@ function buildServerKeyValues(info: Qr2ServerInfo): string {
   const pairs: ReadonlyArray<readonly [string, string | number]> = [
     ["hostname", info.hostname],
     ["gamever", info.gamever],
-    ["hostport", ""],
+    ["hostport", info.hostport],
     ["maxplayers", info.maxplayers],
     ["password", info.password],
     ["mapname", info.mapname],

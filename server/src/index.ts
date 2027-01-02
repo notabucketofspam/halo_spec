@@ -122,7 +122,12 @@ import {
   Gt2PeerSession,
   pollGt2TransportPeers,
 } from "./net/gt2.js";
-import { QR1_MAGIC, handleQr1Packet } from "./net/qr1.js";
+import {
+  MasterHeartbeatController,
+  MASTER_SERVER_HOST,
+  MASTER_SERVER_PORT,
+} from "./net/master.js";
+import { QR1_MAGIC, handleQr1Packet, type Qr1PlayerEntry } from "./net/qr1.js";
 import {
   DEFAULT_SERVER_INFO,
   QR2_MAGIC_0,
@@ -155,6 +160,7 @@ if (cli.help) {
 
 const serverInfo = {
   ...DEFAULT_SERVER_INFO,
+  hostname: cli.name,
   gamever: cli.gamever,
   hostport: cli.port,
   password: cli.password.length > 0 ? 1 : 0,
@@ -210,6 +216,46 @@ if (floorSampler) {
 const world = new WorldState(floorSampler, { debugSpawn: cli.debugSpawn });
 
 const socket = dgram.createSocket("udp4");
+
+function getConnectedQr1Players(): Qr1PlayerEntry[] {
+  return slots
+    .filter(
+      (s): s is ClientSlot => s !== null && (s.flags & SLOT_FLAG_CONNECTED) !== 0,
+    )
+    .map((s) => ({
+      name: s.player?.name ?? `Player${s.index + 1}`,
+      score: world.getPlayer(s.index)?.kills ?? 0,
+      ping: s.rtt.pingMs,
+      team: s.player?.team ?? 0,
+    }));
+}
+
+const masterClient: MasterHeartbeatController | null = cli.public
+  ? new MasterHeartbeatController({
+      host: MASTER_SERVER_HOST,
+      port: MASTER_SERVER_PORT,
+      getServerInfo: () => serverInfo,
+      getPlayers: getConnectedQr1Players,
+      send: (payload, port, host, cb) => {
+        socket.send(payload, port, host, (err) => {
+          if (err) {
+            logger.warn(
+              "lifecycle",
+              `[MASTER] Failed to send UDP datagram to ${host}:${port}: ${err.message}`,
+            );
+          }
+          cb?.();
+        });
+      },
+      onLog: (level, message) => {
+        if (level === "warn") {
+          logger.warn("lifecycle", message);
+        } else {
+          logger.info("lifecycle", message);
+        }
+      },
+    })
+  : null;
 
 function generateJoinChallenge(): Buffer {
   // 8-byte null-padded printable ASCII challenge
@@ -1698,16 +1744,14 @@ socket.on("message", (msg, rinfo) => {
   if (msg[0] === QR1_MAGIC) {
     const queryText = msg.toString("ascii").replace(/\0+$/, "");
     logPacket("net", "<-", peerId, msg.length, "QR1", `query=${JSON.stringify(queryText)}`);
-    const connectedPlayers = slots
-      .filter(
-        (s): s is ClientSlot => s !== null && (s.flags & SLOT_FLAG_CONNECTED) !== 0,
-      )
-      .map((s) => ({
-        name: s.player?.name ?? `Player${s.index + 1}`,
-        score: world.getPlayer(s.index)?.kills ?? 0,
-        ping: s.rtt.pingMs,
-        team: s.player?.team ?? 0,
-      }));
+    const isExternal = rinfo.address !== "127.0.0.1" && rinfo.address !== "::1";
+    if (isExternal || cli.public) {
+      logger.info(
+        "lifecycle",
+        `[MASTER] Incoming QR1 query from ${rinfo.address}:${rinfo.port} query=${JSON.stringify(queryText)}`,
+      );
+    }
+    const connectedPlayers = getConnectedQr1Players();
     const reply = handleQr1Packet(msg, serverInfo, connectedPlayers);
     if (reply) {
       logPacket("net", "->", peerId, reply.length, "QR1", `reply=${JSON.stringify(reply.toString("ascii"))}`);
@@ -1719,6 +1763,9 @@ socket.on("message", (msg, rinfo) => {
   // 3. GameSpy QR2: len >= 7 && 0xFE 0xFD
   if (msg.length >= 7 && msg[0] === QR2_MAGIC_0 && msg[1] === QR2_MAGIC_1) {
     logPacket("net", "<-", peerId, msg.length, "QR2", `type=0x${msg[2].toString(16).padStart(2, "0")}`);
+    if (masterClient && masterClient.handleIncomingQr2(msg, rinfo.address, rinfo.port)) {
+      return;
+    }
     const reply = handleQr2Packet(msg, serverInfo);
     if (reply) {
       logPacket("net", "->", peerId, reply.length, "QR2", `type=0x${reply[0].toString(16).padStart(2, "0")}`);
@@ -1785,8 +1832,9 @@ socket.on("listening", () => {
   const addr = socket.address();
   logger.info(
     "lifecycle",
-    `[SERVER] Halo CE Phase 3 server listening on ${addr.address}:${addr.port} map=${serverInfo.mapname} checksum=0x${mapChecksum.toString(16).toUpperCase().padStart(8, "0")}`,
+    `[SERVER] Halo CE Phase 3 server listening on ${addr.address}:${addr.port} name=${JSON.stringify(serverInfo.hostname)} map=${serverInfo.mapname} checksum=0x${mapChecksum.toString(16).toUpperCase().padStart(8, "0")} public=${cli.public}`,
   );
+  masterClient?.start();
 });
 
 const EXACT_TICK_MS = 1000 / 30;
@@ -2027,5 +2075,42 @@ const simTimer = setInterval(() => {
   }
 }, Math.min(16, TICK_INTERVAL_MS));
 simTimer.unref?.();
+
+let shuttingDown = false;
+function handleGracefulShutdown(signal: string): void {
+  if (shuttingDown) {
+    return;
+  }
+  shuttingDown = true;
+  logger.info("lifecycle", `[SERVER] Received ${signal}, shutting down...`);
+  clearInterval(simTimer);
+
+  const finalize = (): void => {
+    try {
+      socket.close(() => {
+        process.exit(0);
+      });
+    } catch {
+      process.exit(0);
+    }
+  };
+
+  if (masterClient) {
+    let finalized = false;
+    const done = (): void => {
+      if (finalized) return;
+      finalized = true;
+      finalize();
+    };
+    const fallbackTimer = setTimeout(done, 250);
+    fallbackTimer.unref?.();
+    masterClient.shutdown(done);
+  } else {
+    finalize();
+  }
+}
+
+process.on("SIGINT", () => handleGracefulShutdown("SIGINT"));
+process.on("SIGTERM", () => handleGracefulShutdown("SIGTERM"));
 
 socket.bind(cli.port);

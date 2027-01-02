@@ -50,7 +50,11 @@ describe("GameSpy QR1 responder", () => {
       const text = resp.toString("ascii");
       assert.ok(text.includes(`\\hostname\\${DEFAULT_SERVER_INFO.hostname}`));
       assert.ok(text.includes(`\\gamever\\${DEFAULT_SERVER_INFO.gamever}`));
-      assert.ok(text.includes(`\\hostport\\\\maxplayers\\${DEFAULT_SERVER_INFO.maxplayers}`));
+      assert.ok(
+        text.includes(
+          `\\hostport\\${DEFAULT_SERVER_INFO.hostport}\\maxplayers\\${DEFAULT_SERVER_INFO.maxplayers}`,
+        ),
+      );
       assert.ok(text.includes(`\\mapname\\${DEFAULT_SERVER_INFO.mapname}`));
       assert.ok(text.includes(`\\gametype\\${DEFAULT_SERVER_INFO.gametype}`));
       assert.ok(text.includes(`\\gamevariant\\${DEFAULT_SERVER_INFO.gamevariant}`));
