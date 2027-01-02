@@ -62,7 +62,6 @@ import {
   encodeRaceScoreboard14,
   encodeRemotePlayerActionUpdate26,
   encodeRemotePlayerState29,
-  encodeRemotePlayerVehiclePos28,
   encodeRemotePlayerVehicleState2a,
   encodeSlayerScoreboard10,
   encodeUnitCreate1d,
@@ -675,7 +674,7 @@ function flushWorldEvents(): void {
     if (ev.type === "vehicle_reset") {
       const v = world.getVehicle(ev.vehicleId);
       if (v) {
-        v.sync05Seq = (v.sync05Seq + 1) % 255;
+        v.sync05Seq = (v.sync05Seq + 1) & 0xff;
         broadcastReliable(
           encodeVehicleUpdate05({
             objectIndex: v.objectIndex,
@@ -1632,6 +1631,10 @@ function runOneSimTick(): void {
       if (other.playerIndex === self.playerIndex) {
         continue;
       }
+      // Skip 0x29 on-foot updates for seated drivers already synced via 0x2a.
+      if (world.isPlayerDrivingVehicle(other)) {
+        continue;
+      }
       const pkt29 = encodeRemotePlayerState29({
         playerIndex: other.playerIndex + 1,
         updateId: other.updateId,
@@ -1700,17 +1703,6 @@ function runOneSimTick(): void {
       }
 
       if (sendRemoteVehicle) {
-        const pkt28 = encodeRemotePlayerVehiclePos28({
-          playerIndex: driver.playerIndex + 1,
-          updateId: driver.updateId,
-          remoteSeq: driver.remoteSeq,
-          objectIndex: veh.objectIndex,
-          position: veh.position,
-          velocity: veh.velocity,
-          angularVelocity: veh.angularVelocity,
-          forward: veh.forward,
-          up: veh.up,
-        });
         const pkt2a = encodeRemotePlayerVehicleState2a({
           playerIndex: driver.playerIndex + 1,
           updateId: driver.updateId,
@@ -1740,11 +1732,9 @@ function runOneSimTick(): void {
           if (logger.isEnabled("debug", "vehicle")) {
             logger.debug(
               "vehicle",
-              `[0x28/0x2a ->] ${observerPeer.id} driver=${driver.playerIndex} vehObj=${veh.objectIndex} pos=(${veh.position.x.toFixed(3)},${veh.position.y.toFixed(3)},${veh.position.z.toFixed(3)})`,
+              `[0x2a ->] ${observerPeer.id} driver=${driver.playerIndex} vehObj=${veh.objectIndex} pos=(${veh.position.x.toFixed(3)},${veh.position.y.toFixed(3)},${veh.position.z.toFixed(3)})`,
             );
           }
-          logUnreliableTx(0x28, observerPeer.id, pkt28, veh.objectIndex);
-          observerPeer.sendUnreliablePayload(pkt28);
           logUnreliableTx(0x2a, observerPeer.id, pkt2a, veh.objectIndex);
           observerPeer.sendUnreliablePayload(pkt2a);
         }
@@ -1785,7 +1775,7 @@ function runOneSimTick(): void {
         continue;
       }
       const isReliableTransition = isImmediate || isWakeTransition || isFinalSleep;
-      veh.sync05Seq = (veh.sync05Seq + 1) % 255;
+      veh.sync05Seq = (veh.sync05Seq + 1) & 0xff;
       veh.forceImmediateSync05 = false;
       veh.pendingSleepSync05 = false;
       veh.lastSync05Tick = simTickCount;
@@ -1829,6 +1819,8 @@ const simTimer = setInterval(() => {
     if (peer.state !== "closed" && peer.isTimedOut(PEER_INACTIVITY_TIMEOUT_MS, now)) {
       logger.info("lifecycle", `[GT2] ${peer.id}: inactivity timeout (${PEER_INACTIVITY_TIMEOUT_MS}ms)`);
       peer.timeoutClose();
+    } else if (peer.state === "connected") {
+      peer.pollRetransmits(now);
     }
   }
   const nowPerf = performance.now();
