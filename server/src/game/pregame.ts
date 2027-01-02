@@ -5,11 +5,57 @@
  * Reference: docs/HALO_CE_NETWORK_SPEC.md §§3.3, 3.5, 5.4.
  */
 
-import { BitWriter, frameBitstreamPacket } from "../net/bitstream.js";
+import { BitWriter, frameBitstreamPacket, parseBitstreamHeader } from "../net/bitstream.js";
 import type { GameVariantConfig } from "./world.js";
 
 export const BITSTREAM_MSG_SERVER_INFO = 0x21;
 export const BITSTREAM_MSG_PROTOCOL_PARAMS = 0x22;
+
+/**
+ * Channel 1 opcodes permitted before `CH0 0x1a` (`ready`) is received.
+ * In `haloce.exe:0x004dd760` (`net_message_dispatch`), any in-game Channel 1 opcode
+ * received while `DAT_006b47b0 != 1` leaves `local_97 == 0` and immediately triggers
+ * `FUN_004dc740()` -> GT2 `0x68` close.
+ */
+export const PREGAME_ALLOWED_CH1_OPCODES: ReadonlySet<number> = new Set<number>([
+  BITSTREAM_MSG_SERVER_INFO,
+  BITSTREAM_MSG_PROTOCOL_PARAMS,
+]);
+
+export interface PayloadGateResult {
+  allowed: boolean;
+  outerMode: 0 | 1;
+  opcode: number | null;
+}
+
+/**
+ * Single pre-ready outbound payload gate (HALO_CE_NETWORK_SPEC.md §4.1):
+ * - Channel 0 frames (`outer_mode === 0`) are always permitted pre-ready.
+ * - Channel 1 frames (`outer_mode === 1`) are blocked while `!isReady` unless the
+ *   opcode is in `PREGAME_ALLOWED_CH1_OPCODES` (`0x21` Server Info, `0x22` Protocol Params).
+ */
+export function checkPreReadyPayloadGate(
+  isReady: boolean,
+  payload: Uint8Array,
+): PayloadGateResult {
+  if (payload.length < 2) {
+    return { allowed: isReady, outerMode: 0, opcode: null };
+  }
+  const outerMode: 0 | 1 = (payload[1] & 0x08) !== 0 ? 1 : 0;
+  if (outerMode === 0) {
+    return { allowed: true, outerMode: 0, opcode: null };
+  }
+  const hdr = parseBitstreamHeader(payload);
+  const opcode = hdr ? hdr.messageType : null;
+  if (isReady) {
+    return { allowed: true, outerMode: 1, opcode };
+  }
+  return {
+    allowed: opcode !== null && PREGAME_ALLOWED_CH1_OPCODES.has(opcode),
+    outerMode: 1,
+    opcode,
+  };
+}
 
 export const REJECT_REASON_MAP_CHECKSUM = 0x00;
 export const REJECT_REASON_BAD_HASH = 0x01;

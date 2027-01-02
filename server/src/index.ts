@@ -10,6 +10,7 @@ import {
   REJECT_REASON_GAME_FULL,
   REJECT_REASON_LABELS,
   REJECT_REASON_MAP_CHECKSUM,
+  checkPreReadyPayloadGate,
   encodeProtocolParams22,
   encodeServerInfo21,
   type RosterPlayer,
@@ -245,10 +246,53 @@ function buildRosterArray(): (RosterPlayer | null)[] {
   return slots.map((s) => (s && s.player ? s.player : null));
 }
 
+function isPeerReadyForChannel1(peerId: string): boolean {
+  const slot = findSlotByPeer(peerId);
+  return slot !== null && (slot.flags & SLOT_FLAG_READY) !== 0;
+}
+
+/**
+ * Single outbound reliable gate: blocks any in-game Channel 1 payload until
+ * `CH0 0x1a` (`SLOT_FLAG_READY`) is received (HALO_CE_NETWORK_SPEC.md §4.1).
+ */
+function sendPeerReliable(peer: Gt2PeerSession, payload: Uint8Array, nowMs?: number): boolean {
+  const gate = checkPreReadyPayloadGate(isPeerReadyForChannel1(peer.id), payload);
+  if (!gate.allowed) {
+    const opHex =
+      gate.opcode !== null ? `0x${gate.opcode.toString(16).padStart(2, "0")}` : "unknown";
+    logger.warn(
+      "lifecycle",
+      `[GUARD] blocked pre-ready reliable CH1 ${opHex} to ${peer.id} len=${payload.length}`,
+    );
+    return false;
+  }
+  peer.sendReliablePayload(payload, nowMs);
+  return true;
+}
+
+/**
+ * Single outbound unreliable gate: blocks any in-game Channel 1 payload until
+ * `CH0 0x1a` (`SLOT_FLAG_READY`) is received (HALO_CE_NETWORK_SPEC.md §4.1).
+ */
+function sendPeerUnreliable(peer: Gt2PeerSession, payload: Uint8Array): boolean {
+  const gate = checkPreReadyPayloadGate(isPeerReadyForChannel1(peer.id), payload);
+  if (!gate.allowed) {
+    const opHex =
+      gate.opcode !== null ? `0x${gate.opcode.toString(16).padStart(2, "0")}` : "unknown";
+    logger.warn(
+      "lifecycle",
+      `[GUARD] blocked pre-ready unreliable CH1 ${opHex} to ${peer.id} len=${payload.length}`,
+    );
+    return false;
+  }
+  peer.sendUnreliablePayload(payload);
+  return true;
+}
+
 function rejectClient(peer: Gt2PeerSession, reasonCode: number): void {
   const label = REJECT_REASON_LABELS[reasonCode] ?? "UNKNOWN";
   logger.warn("lifecycle", `[REJECT] ${peer.id} reason=0x${reasonCode.toString(16).padStart(2, "0")} (${label})`);
-  peer.sendReliablePayload(encodeMachineRejected06(reasonCode));
+  sendPeerReliable(peer, encodeMachineRejected06(reasonCode));
   peer.scheduleClose(1000);
 }
 
@@ -344,7 +388,9 @@ function broadcastConnectedReliable(
       continue;
     }
     const peer = peers.get(slot.peerId);
-    peer?.sendReliablePayload(payload);
+    if (peer) {
+      sendPeerReliable(peer, payload);
+    }
   }
 }
 
@@ -354,7 +400,9 @@ function broadcastReliable(payload: Buffer, filter?: (slot: ClientSlot) => boole
       continue;
     }
     const peer = peers.get(slot.peerId);
-    peer?.sendReliablePayload(payload);
+    if (peer) {
+      sendPeerReliable(peer, payload);
+    }
   }
 }
 
@@ -422,7 +470,7 @@ function flushWorldEvents(): void {
             continue;
           }
           logUnreliableTx(0x01, peer.id, pkt01, projObjIndex);
-          peer.sendUnreliablePayload(pkt01);
+          sendPeerUnreliable(peer, pkt01);
         }
       }
       continue;
@@ -483,7 +531,8 @@ function flushWorldEvents(): void {
       for (const recipient of getReadySlots()) {
         const peer = peers.get(recipient.peerId);
         if (!peer) continue;
-        peer.sendReliablePayload(
+        sendPeerReliable(
+          peer,
           encodeHudGameEvent18({
             playerIndex: ev.playerId >= 0 ? ev.playerId + 1 : 0,
             eventId: ev.eventCode,
@@ -497,13 +546,16 @@ function flushWorldEvents(): void {
       const targetSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
       if (targetSlot) {
         const peer = peers.get(targetSlot.peerId);
-        peer?.sendReliablePayload(
-          encodeHudGameEvent18({
-            playerIndex: ev.playerIndex + 1,
-            eventId: ev.eventId,
-            targetHandle: ev.targetHandle,
-          }),
-        );
+        if (peer) {
+          sendPeerReliable(
+            peer,
+            encodeHudGameEvent18({
+              playerIndex: ev.playerIndex + 1,
+              eventId: ev.eventId,
+              targetHandle: ev.targetHandle,
+            }),
+          );
+        }
       }
       continue;
     }
@@ -518,7 +570,7 @@ function flushWorldEvents(): void {
             shieldDepleted: ev.shieldDepleted,
           });
           logUnreliableTx(0x32, attackerPeer.id, pkt32, ev.victimObjectIndex);
-          attackerPeer.sendUnreliablePayload(pkt32);
+          sendPeerUnreliable(attackerPeer, pkt32);
         }
       }
       continue;
@@ -528,7 +580,10 @@ function flushWorldEvents(): void {
       if (ev.playerIndex !== null) {
         const targetSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
         if (targetSlot) {
-          peers.get(targetSlot.peerId)?.sendReliablePayload(pkt19);
+          const targetPeer = peers.get(targetSlot.peerId);
+          if (targetPeer) {
+            sendPeerReliable(targetPeer, pkt19);
+          }
         }
       } else {
         broadcastReliable(pkt19);
@@ -668,13 +723,17 @@ function flushWorldEvents(): void {
     if (ev.type === "weapon_ammo_scavenged") {
       const scavSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
       if (scavSlot) {
-        peers.get(scavSlot.peerId)?.sendReliablePayload(
-          encodeHudItemPickup06({
-            definitionIndex: ev.definitionIndex,
-            messageIndexOffset: HUD_PICKUP_OFFSET_AMMO,
-            count: ev.roundsAdded,
-          }),
-        );
+        const scavPeer = peers.get(scavSlot.peerId);
+        if (scavPeer) {
+          sendPeerReliable(
+            scavPeer,
+            encodeHudItemPickup06({
+              definitionIndex: ev.definitionIndex,
+              messageIndexOffset: HUD_PICKUP_OFFSET_AMMO,
+              count: ev.roundsAdded,
+            }),
+          );
+        }
       }
       if (ev.isReloading) {
         const pkt2c = encodeWeaponReloadScavenge2c({
@@ -805,15 +864,18 @@ function flushWorldEvents(): void {
         if (pickerSlot) {
           const pickerPeer = peers.get(pickerSlot.peerId);
           const isGrenade = ev.kind === "frag_grenade" || ev.kind === "plasma_grenade";
-          pickerPeer?.sendReliablePayload(
-            encodeHudItemPickup06({
-              definitionIndex: ev.definitionIndex,
-              messageIndexOffset: isGrenade
-                ? HUD_PICKUP_OFFSET_GRENADE
-                : HUD_PICKUP_OFFSET_STANDARD,
-              count: ev.count ?? 1,
-            }),
-          );
+          if (pickerPeer) {
+            sendPeerReliable(
+              pickerPeer,
+              encodeHudItemPickup06({
+                definitionIndex: ev.definitionIndex,
+                messageIndexOffset: isGrenade
+                  ? HUD_PICKUP_OFFSET_GRENADE
+                  : HUD_PICKUP_OFFSET_STANDARD,
+                count: ev.count ?? 1,
+              }),
+            );
+          }
         }
         // Sync updated grenade counts to the client HUD via 0x04 (H_UNIT).
         if (ev.kind === "frag_grenade" || ev.kind === "plasma_grenade") {
@@ -882,16 +944,19 @@ function flushWorldEvents(): void {
       const victimSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
       if (victimSlot) {
         const victimPeer = peers.get(victimSlot.peerId);
-        victimPeer?.sendReliablePayload(
-          encodeDamageEvent0b({
-            damageEffectTag,
-            causerObjectIndex,
-            damageDataFlags: ev.damageFlags & 0xff,
-            damageDirection: { x: 0, y: 0, z: -1 },
-            damageScale: 1.0,
-            damageAmount: ev.rawDamage,
-          }),
-        );
+        if (victimPeer) {
+          sendPeerReliable(
+            victimPeer,
+            encodeDamageEvent0b({
+              damageEffectTag,
+              causerObjectIndex,
+              damageDataFlags: ev.damageFlags & 0xff,
+              damageDirection: { x: 0, y: 0, z: -1 },
+              damageScale: 1.0,
+              damageAmount: ev.rawDamage,
+            }),
+          );
+        }
         sentDamage0bPlayers.add(ev.playerIndex);
       }
       if (ev.applyShield || ev.shieldStunned) {
@@ -1060,11 +1125,17 @@ function flushWorldEvents(): void {
       for (const pkt of deathPackets) {
         if (pkt.scope === "unicast_victim") {
           if (victimSlot) {
-            peers.get(victimSlot.peerId)?.sendReliablePayload(pkt.payload);
+            const victimPeer = peers.get(victimSlot.peerId);
+            if (victimPeer) {
+              sendPeerReliable(victimPeer, pkt.payload);
+            }
           }
         } else if (pkt.scope === "unicast_all") {
           for (const recipient of getReadySlots()) {
-            peers.get(recipient.peerId)?.sendReliablePayload(pkt.payload);
+            const recipientPeer = peers.get(recipient.peerId);
+            if (recipientPeer) {
+              sendPeerReliable(recipientPeer, pkt.payload);
+            }
           }
         } else {
           broadcastReliable(pkt.payload);
@@ -1202,7 +1273,7 @@ function flushWorldEvents(): void {
               respawned.position,
             );
             logUnreliableTx(0x23, respawnPeer.id, pkt23, respawned.objectIndex);
-            respawnPeer.sendUnreliablePayload(pkt23);
+            sendPeerUnreliable(respawnPeer, pkt23);
           }
         }
       }
@@ -1280,7 +1351,7 @@ function handleBitstreamGamePayload(peer: Gt2PeerSession, payload: Buffer): void
         }
         const pkt23 = encodeLocalPlayerPos23(pos23.localSeq, pos23.updateId, pos23.position);
         logUnreliableTx(0x23, peer.id, pkt23, self.objectIndex);
-        peer.sendUnreliablePayload(pkt23);
+        sendPeerUnreliable(peer, pkt23);
       }
     }
     return;
@@ -1347,7 +1418,7 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       "net",
       `[CH0 ->] ${peer.id} 0x03 pong clientTime=${ping.clientTime} serverTime=${serverTime} len=${pong.length}`,
     );
-    peer.sendUnreliablePayload(pong);
+    sendPeerUnreliable(peer, pong);
     return;
   }
 
@@ -1423,9 +1494,21 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
     // 0x07 arrives), and send Channel 0 0x0a unicast.
     const counter = protocolParamsCounter & 0x03;
     protocolParamsCounter = (protocolParamsCounter + 1) & 0x03;
-    peer.sendReliablePayload(encodeProtocolParams22(counter));
-    broadcastConnectedReliable(buildServerInfo21Packet());
-    peer.sendReliablePayload(encodeBeginGame0a(0));
+    const pkt22 = encodeProtocolParams22(counter);
+    const pkt21 = buildServerInfo21Packet();
+    const pkt0a = encodeBeginGame0a(0);
+    logger.info(
+      "lifecycle",
+      `[JOIN ->] ${peer.id} CH1 0x22 len=${pkt22.length} counter=${counter}`,
+    );
+    sendPeerReliable(peer, pkt22);
+    logger.info(
+      "lifecycle",
+      `[JOIN ->] ${peer.id} CH1 0x21 len=${pkt21.length} players=${serverInfo.numplayers} serverState=${serverState}`,
+    );
+    broadcastConnectedReliable(pkt21);
+    logger.info("lifecycle", `[JOIN ->] ${peer.id} CH0 0x0a len=${pkt0a.length}`);
+    sendPeerReliable(peer, pkt0a);
     return;
   }
 
@@ -1527,18 +1610,17 @@ function getOrCreatePeer(peerId: string, address: string, rport: number): Gt2Pee
           const assignedMachineIndex = assignedSlot ? assignedSlot.index : 0;
           const session = peers.get(id);
           if (session) {
+            const pkt04 = encodeServerChallenge04({
+              challenge,
+              fieldA: assignedMachineIndex,
+              fieldB: 0,
+              mapName: serverInfo.mapname,
+            });
             logger.info(
               "lifecycle",
-              `[CH0 ->] 0x04 challenge=${challenge.toString("ascii")} slot=${assignedMachineIndex} map=${serverInfo.mapname}`,
+              `[CH0 ->] 0x04 challenge=${challenge.toString("ascii")} slot=${assignedMachineIndex} map=${serverInfo.mapname} len=${pkt04.length}`,
             );
-            session.sendReliablePayload(
-              encodeServerChallenge04({
-                challenge,
-                fieldA: assignedMachineIndex,
-                fieldB: 0,
-                mapName: serverInfo.mapname,
-              }),
-            );
+            sendPeerReliable(session, pkt04);
           }
         } else if (next === "closed") {
           cleanupPeerSlot(id);
@@ -1752,7 +1834,7 @@ function runOneSimTick(): void {
           );
         }
         logUnreliableTx(rpkt.msgId, observerPeer.id, rpkt.payload, rpkt.objectIndex);
-        observerPeer.sendUnreliablePayload(rpkt.payload);
+        sendPeerUnreliable(observerPeer, rpkt.payload);
       }
     }
   }
@@ -1788,7 +1870,7 @@ function runOneSimTick(): void {
           );
         }
         logUnreliableTx(0x24, driverPeer.id, pkt24, veh.objectIndex);
-        driverPeer.sendUnreliablePayload(pkt24);
+        sendPeerUnreliable(driverPeer, pkt24);
       }
     }
   }
@@ -1848,10 +1930,10 @@ function runOneSimTick(): void {
           );
         }
         if (isReliableTransition) {
-          observerPeer.sendReliablePayload(pkt05);
+          sendPeerReliable(observerPeer, pkt05);
         } else {
           logUnreliableTx(0x05, observerPeer.id, pkt05, veh.objectIndex);
-          observerPeer.sendUnreliablePayload(pkt05);
+          sendPeerUnreliable(observerPeer, pkt05);
         }
       }
     }
