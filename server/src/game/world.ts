@@ -54,7 +54,20 @@ import {
   type VehicleSpawn,
   type WeaponDef,
 } from "./bsp.js";
-import type { DecodedClientInput0d } from "./messages.js";
+import {
+  MP_SOUND_CTF_FLAG_CAPTURED,
+  MP_SOUND_CTF_FLAG_RESET,
+  MP_SOUND_CTF_FLAG_RETURNED,
+  MP_SOUND_CTF_FLAG_TAKEN,
+  MP_SOUND_DOUBLE_KILL,
+  MP_SOUND_KILLING_SPREE,
+  MP_SOUND_KILLTACULAR,
+  MP_SOUND_OBJECTIVE_RESET,
+  MP_SOUND_RUNNING_RIOT,
+  MP_SOUND_SCORE_CHIME,
+  MP_SOUND_TRIPLE_KILL,
+  type DecodedClientInput0d,
+} from "./messages.js";
 
 // Exact `matg` player_information (`globals\globals`, reflexive +0x170 -> +0x174)
 // values from `maps/bloodgulch.map` consumed by `haloce.exe` `FUN_00560490`:
@@ -683,6 +696,23 @@ export interface HudAnnouncementEvent {
   targetHandle: number;
 }
 
+export interface HitConfirmEvent {
+  type: "hit_confirm";
+  attackerIndex: number;
+  victimIndex: number;
+  victimObjectIndex: number;
+  shieldDamageFraction: number;
+  shieldDepleted: boolean;
+}
+
+export interface SoundEvent {
+  type: "sound_event";
+  /** Unicast recipient `playerIndex`, or `null` to broadcast to all ready players. */
+  playerIndex: number | null;
+  /** `globals\globals.globals` `multiplayer_information.sounds` index (`0x00..0x2b`). */
+  soundId: number;
+}
+
 export interface PlayerBetrayalBannedEvent {
   type: "player_betrayal_banned";
   playerIndex: number;
@@ -805,6 +835,8 @@ export type WorldLifecycleEvent =
   | GametypeEvent
   | ScoreboardUpdatedEvent
   | HudAnnouncementEvent
+  | HitConfirmEvent
+  | SoundEvent
   | PlayerBetrayalBannedEvent
   | PlayerTeamChangedEvent
   | MatchStateChangedEvent
@@ -4473,18 +4505,27 @@ export class WorldState {
       return;
     }
     let shieldDamaged = false;
+    let shieldDamageFraction = 0;
+    let shieldDepleted = false;
     if (options?.instantKill && !ffShieldsOnly) {
       shieldDamaged = p.shieldVitality > 0;
+      if (shieldDamaged) {
+        shieldDamageFraction = Math.min(1, p.shieldVitality);
+        shieldDepleted = true;
+      }
       p.shieldVitality = 0;
       p.bodyVitality = p.cannotDie ? 0 : -1;
       p.damageFlags |= 0x08;
       overflow = 0;
     } else if (p.shieldVitality > 0 && !options?.bypassesShields) {
       shieldDamaged = true;
+      const prevShield = p.shieldVitality;
       const shieldNormDmg = effectiveDamage / cfg.maxShieldVitality;
-      const depleted = shieldNormDmg >= p.shieldVitality;
+      const depleted = shieldNormDmg >= prevShield;
+      shieldDamageFraction = Math.min(1, depleted ? prevShield : shieldNormDmg);
+      shieldDepleted = depleted;
       if (depleted) {
-        overflow = effectiveDamage - p.shieldVitality * cfg.maxShieldVitality;
+        overflow = effectiveDamage - prevShield * cfg.maxShieldVitality;
         p.shieldVitality = 0;
         p.damageFlags |= 0x08;
       } else {
@@ -4558,6 +4599,18 @@ export class WorldState {
       shieldStunned: p.shieldRechargeDelay > 0,
       applyShield: shieldDamaged,
     });
+    // Emit `0x32` (Unit Hit Confirmation & Shield Damage Flash) unicast to attacker
+    // when dealing damage to an enemy unit (`haloceded.exe:0x004db080` -> `0x004dae60`).
+    if (attackerObj && attackerObj.playerIndex !== p.playerIndex && !isSameTeamBetrayal) {
+      this.pendingEvents.push({
+        type: "hit_confirm",
+        attackerIndex: attackerObj.playerIndex,
+        victimIndex: p.playerIndex,
+        victimObjectIndex: p.objectIndex,
+        shieldDamageFraction,
+        shieldDepleted,
+      });
+    }
     this.onPlayerDamagedCb?.(p, rawDamage, p.shieldVitality, clampedBody, cause);
 
     if (p.bodyVitality < 0) {
@@ -4674,6 +4727,11 @@ export class WorldState {
               eventId: isTeamGame ? 0x10 : 0x07,
               targetHandle: attackerObj.playerIndex >>> 0,
             });
+            this.pendingEvents.push({
+              type: "sound_event",
+              playerIndex: attackerObj.playerIndex,
+              soundId: MP_SOUND_DOUBLE_KILL,
+            });
           } else if (attackerObj.multikillCount === 3) {
             this.pendingEvents.push({
               type: "hud_event",
@@ -4681,12 +4739,22 @@ export class WorldState {
               eventId: isTeamGame ? 0x0f : 0x09,
               targetHandle: attackerObj.playerIndex >>> 0,
             });
+            this.pendingEvents.push({
+              type: "sound_event",
+              playerIndex: attackerObj.playerIndex,
+              soundId: MP_SOUND_TRIPLE_KILL,
+            });
           } else if (attackerObj.multikillCount >= 4) {
             this.pendingEvents.push({
               type: "hud_event",
               playerIndex: attackerObj.playerIndex,
               eventId: isTeamGame ? 0x0e : 0x0a,
               targetHandle: attackerObj.playerIndex >>> 0,
+            });
+            this.pendingEvents.push({
+              type: "sound_event",
+              playerIndex: attackerObj.playerIndex,
+              soundId: MP_SOUND_KILLTACULAR,
             });
           }
           // Killing sprees (`5`, `10`, multiples of `5`, `FUN_0045bba0`)
@@ -4698,12 +4766,22 @@ export class WorldState {
               eventId: isTeamGame ? 0x12 : 0x0b,
               targetHandle: attackerObj.playerIndex >>> 0,
             });
+            this.pendingEvents.push({
+              type: "sound_event",
+              playerIndex: attackerObj.playerIndex,
+              soundId: MP_SOUND_KILLING_SPREE,
+            });
           } else if (attackerObj.killingSpree >= 10 && attackerObj.killingSpree % 5 === 0) {
             this.pendingEvents.push({
               type: "hud_event",
               playerIndex: attackerObj.playerIndex,
               eventId: isTeamGame ? 0x11 : 0x0c,
               targetHandle: attackerObj.playerIndex >>> 0,
+            });
+            this.pendingEvents.push({
+              type: "sound_event",
+              playerIndex: attackerObj.playerIndex,
+              soundId: MP_SOUND_RUNNING_RIOT,
             });
           }
           // Assists (`180`-tick window, `> 40%` of top attacker's damage, `FUN_0046a4b0`)
@@ -8132,6 +8210,11 @@ export class WorldState {
             score: p.score,
           });
           this.pendingEvents.push({
+            type: "sound_event",
+            playerIndex: p.playerIndex,
+            soundId: MP_SOUND_SCORE_CHIME,
+          });
+          this.pendingEvents.push({
             type: "scoreboard_updated",
             gametype: "oddball",
             playerScores: this.getPlayerScoresSnapshot(),
@@ -8175,6 +8258,11 @@ export class WorldState {
                 score: this.teamScores[p.team],
               });
               this.pendingEvents.push({
+                type: "sound_event",
+                playerIndex: null,
+                soundId: MP_SOUND_CTF_FLAG_CAPTURED,
+              });
+              this.pendingEvents.push({
                 type: "scoreboard_updated",
                 gametype: "ctf",
                 playerScores: this.getPlayerScoresSnapshot(),
@@ -8203,6 +8291,11 @@ export class WorldState {
               teamIndex: p.team,
               score: this.teamScores[p.team] ?? 0,
             });
+            this.pendingEvents.push({
+              type: "sound_event",
+              playerIndex: null,
+              soundId: MP_SOUND_CTF_FLAG_RETURNED,
+            });
           }
         } else {
           flag.carrierPlayerIndex = p.playerIndex;
@@ -8215,6 +8308,11 @@ export class WorldState {
             playerId: p.playerIndex,
             teamIndex: p.team,
             score: this.teamScores[p.team] ?? 0,
+          });
+          this.pendingEvents.push({
+            type: "sound_event",
+            playerIndex: null,
+            soundId: MP_SOUND_CTF_FLAG_TAKEN,
           });
         }
       }
@@ -8237,6 +8335,11 @@ export class WorldState {
               teamIndex: flag.team,
               score: this.teamScores[flag.team] ?? 0,
             });
+            this.pendingEvents.push({
+              type: "sound_event",
+              playerIndex: null,
+              soundId: MP_SOUND_CTF_FLAG_RESET,
+            });
           }
         }
       }
@@ -8252,6 +8355,11 @@ export class WorldState {
             playerId: -1,
             teamIndex: 0,
             score: 0,
+          });
+          this.pendingEvents.push({
+            type: "sound_event",
+            playerIndex: null,
+            soundId: MP_SOUND_OBJECTIVE_RESET,
           });
         }
       }
@@ -8301,6 +8409,11 @@ export class WorldState {
               playerId: p.playerIndex,
               teamIndex: p.team,
               score: p.score,
+            });
+            this.pendingEvents.push({
+              type: "sound_event",
+              playerIndex: p.playerIndex,
+              soundId: MP_SOUND_SCORE_CHIME,
             });
             this.pendingEvents.push({
               type: "scoreboard_updated",

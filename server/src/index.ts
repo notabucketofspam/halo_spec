@@ -42,6 +42,7 @@ import {
   encodeCtfScoreboard11,
   encodeDamageEvent0b,
   encodeGameEngineState16,
+  encodeHitConfirm32,
   encodeHudGameEvent18,
   encodeHudItemPickup06,
   encodeItemCreate1f,
@@ -64,6 +65,7 @@ import {
   encodeRemotePlayerState29,
   encodeRemotePlayerVehicleState2a,
   encodeSlayerScoreboard10,
+  encodeSoundEvent19,
   encodeUnitCreate1d,
   encodeUnitUpdate04,
   encodeUnitVehicleEnterExit09,
@@ -465,6 +467,34 @@ function flushWorldEvents(): void {
             targetHandle: ev.targetHandle,
           }),
         );
+      }
+      continue;
+    }
+    if (ev.type === "hit_confirm") {
+      const attackerSlot = getReadySlots().find((s) => s.index === ev.attackerIndex);
+      if (attackerSlot) {
+        const attackerPeer = peers.get(attackerSlot.peerId);
+        if (attackerPeer && isPeerSnapshotSynced(attackerSlot, attackerPeer)) {
+          const pkt32 = encodeHitConfirm32({
+            objectIndex: ev.victimObjectIndex,
+            shieldDamageFraction: ev.shieldDamageFraction,
+            shieldDepleted: ev.shieldDepleted,
+          });
+          logUnreliableTx(0x32, attackerPeer.id, pkt32, ev.victimObjectIndex);
+          attackerPeer.sendUnreliablePayload(pkt32);
+        }
+      }
+      continue;
+    }
+    if (ev.type === "sound_event") {
+      const pkt19 = encodeSoundEvent19({ soundId: ev.soundId });
+      if (ev.playerIndex !== null) {
+        const targetSlot = getReadySlots().find((s) => s.index === ev.playerIndex);
+        if (targetSlot) {
+          peers.get(targetSlot.peerId)?.sendReliablePayload(pkt19);
+        }
+      } else {
+        broadcastReliable(pkt19);
       }
       continue;
     }

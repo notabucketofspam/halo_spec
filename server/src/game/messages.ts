@@ -57,6 +57,7 @@ export const MSG_PLAYER_STATS = 0x15;
 export const MSG_GAME_ENGINE_STATE = 0x16;
 export const MSG_MAP_RESET = 0x17;
 export const MSG_HUD_GAME_EVENT = 0x18;
+export const MSG_SOUND_EVENT = 0x19;
 export const MSG_PLAYER_TEAM_CHANGE = 0x1a;
 export const MSG_UNIT_DROP_WEAPON = 0x1b;
 /** @deprecated Renamed to `MSG_UNIT_DROP_WEAPON` per §5.3 (`haloce.exe` `FUN_005714b0`). */
@@ -80,6 +81,7 @@ export const MSG_WEAPON_RELOAD_SCAVENGE = 0x2c;
 export const MSG_WEAPON_RELOAD_COMPLETE = 0x2d;
 export const MSG_WEAPON_RELOAD_INTERRUPT = 0x2e;
 export const MSG_PROJECTILE_DETONATE = 0x30;
+export const MSG_HIT_CONFIRM = 0x32;
 export const MSG_MOTD = 0x36;
 
 /** `0x06` `message_index_offset` signed int8 values (spec §5.5). */
@@ -122,6 +124,26 @@ export const HUD_EVENT_RACE_LAP = 0x16;
 export const HUD_EVENT_KOTH_ODDBALL = 0x26;
 export const HUD_EVENT_CTF = 0x2d;
 export const HUD_EVENT_NONE_HANDLE = 0xffffffff;
+
+/**
+ * Verified `0x19` `sound_id` indices into `globals\globals.globals`
+ * `multiplayer_information.sounds` (`0x00..0x2b`, spec §5.5).
+ */
+export const MP_SOUND_ODDBALL_START = 0x00;
+export const MP_SOUND_GAME_OVER = 0x02;
+export const MP_SOUND_LOST_LEAD = 0x03;
+export const MP_SOUND_CTF_FLAG_CAPTURED = 0x08;
+export const MP_SOUND_CTF_FLAG_TAKEN = 0x0b;
+export const MP_SOUND_CTF_FLAG_RETURNED = 0x0c;
+export const MP_SOUND_CTF_FLAG_RESET = 0x0d;
+export const MP_SOUND_DOUBLE_KILL = 0x0e;
+export const MP_SOUND_TRIPLE_KILL = 0x0f;
+export const MP_SOUND_KILLTACULAR = 0x10;
+export const MP_SOUND_RUNNING_RIOT = 0x11;
+export const MP_SOUND_KILLING_SPREE = 0x12;
+export const MP_SOUND_OBJECTIVE_RESET = 0x20;
+export const MP_SOUND_SCORE_CHIME = 0x2a;
+export const MP_SOUND_HIT_CONFIRM = 0x2b;
 
 /** `jpt!` tag datum IDs from `maps/bloodgulch.map` (`matg+0x188` `falling_damage`). */
 export const DEFAULT_FALLING_DAMAGE_DEF_ID = 0xe8d1075b;
@@ -486,6 +508,77 @@ export function encodeHudGameEvent18(e: HudGameEvent18): Buffer {
     w.writeUint32(e.eventId >>> 0);
     w.writeUint32((e.targetHandle ?? HUD_EVENT_NONE_HANDLE) >>> 0);
   });
+}
+
+export interface SoundEvent19 {
+  /** `integer_large` (32b, `globals.globals` `multiplayer_information.sounds` index `0x00..0x2b`). */
+  soundId: number;
+}
+
+/**
+ * `0x19` (Multiplayer Sound Event, 32b body / 51b = 7B framed, `hf == 0` mandatory, Channel 1):
+ * `[sound_id (integer_large, 32b)]`.
+ * Verified against `haloce.exe:0x00623918`, `0x0046e810`, `0x0046e840` (§5.5).
+ */
+export function encodeSoundEvent19(e: SoundEvent19 | number): Buffer {
+  const soundId = typeof e === "number" ? e : e.soundId;
+  return frameBitstreamPacket(MSG_SOUND_EVENT, 0, (w) => {
+    w.writeUint32(soundId >>> 0);
+  });
+}
+
+/** Decodes `0x19` (Multiplayer Sound Event). */
+export function decodeSoundEvent19(buf: Uint8Array): SoundEvent19 | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_SOUND_EVENT || hdr.headerFlag !== 0) {
+    return null;
+  }
+  return {
+    soundId: hdr.reader.readUint32(),
+  };
+}
+
+export interface HitConfirm32 {
+  /** Victim unit network `object_index` (9b, `0..511`). */
+  objectIndex: number;
+  /** `fixed_width_6bits` (6b quantized float in `[0.0, 1.0]`, `q = clamp(round(v * 63), 0, 63)`). */
+  shieldDamageFraction: number;
+  /** `boolean` (1b): `true` if this hit depleted the victim's shields. */
+  shieldDepleted: boolean;
+}
+
+/**
+ * `0x32` (Unit Hit Confirmation & Shield Damage Flash, 16b body / 35b = 5B framed, `hf == 0` mandatory):
+ * `[object_index (9b), shield_damage_fraction (fixed_width_6bits, 6b), shield_depleted (boolean, 1b)]`.
+ * Verified against `haloce.exe:0x00636780`, `0x004f1de0`, `0x004f1420`, `0x004f1c80` (§5.3).
+ */
+export function encodeHitConfirm32(h: HitConfirm32): Buffer {
+  const frac = Number.isFinite(h.shieldDamageFraction)
+    ? Math.max(0, Math.min(1, h.shieldDamageFraction))
+    : 0;
+  const q = Math.max(0, Math.min(63, Math.round(frac * 63)));
+  return frameBitstreamPacket(MSG_HIT_CONFIRM, 0, (w) => {
+    w.writeBits(h.objectIndex & 0x1ff, 9);
+    w.writeBits(q & 0x3f, 6);
+    w.writeBoolean(Boolean(h.shieldDepleted));
+  });
+}
+
+/** Decodes `0x32` (Unit Hit Confirmation & Shield Damage Flash). */
+export function decodeHitConfirm32(buf: Uint8Array): HitConfirm32 | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_HIT_CONFIRM || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  const objectIndex = r.readBits(9);
+  const q = r.readBits(6);
+  const shieldDepleted = r.readBoolean();
+  return {
+    objectIndex,
+    shieldDamageFraction: q / 63,
+    shieldDepleted,
+  };
 }
 
 /** `0x0f` (HUD / Chat Text): `[channel (8b), sender_player_index (8b), hud_chat_message_ptr (8b len + UTF-16LE)]`. */
