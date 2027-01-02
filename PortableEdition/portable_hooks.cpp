@@ -56,6 +56,7 @@ using HaloUpdateCheckWidget_t = void(__cdecl*)(void*);
 constexpr uintptr_t kHaloImageBase = 0x00400000;
 constexpr uintptr_t kHaloCheckForUpdateVa = 0x0057A920;
 constexpr uintptr_t kHaloUpdateCheckWidgetVa = 0x004A7850;
+constexpr uintptr_t kHaloSingleInstanceMutexVa = 0x006BD1D0;
 // Expected prologue at 0x0057A920:
 //   55                         push ebp
 //   8B EC                      mov  ebp, esp
@@ -848,6 +849,16 @@ bool InstallHaloVaHookLocked(uintptr_t targetVa, const uint8_t* expectedSig, siz
     return true;
 }
 
+void ReleaseSingleInstanceMutex() {
+  auto* mutexSlot = reinterpret_cast<HANDLE*>(kHaloSingleInstanceMutexVa);
+  HANDLE hMutex = *mutexSlot;
+  if (hMutex != nullptr && hMutex != INVALID_HANDLE_VALUE) {
+    ReleaseMutex(hMutex);
+    CloseHandle(hMutex);
+    *mutexSlot = nullptr;
+  }
+}
+
 // Must be called with g_hookMutex held.
 void InstallHaloUpdateCheckSkipHookLocked() {
     HMODULE exeMod = GetModuleHandleW(nullptr);
@@ -864,6 +875,7 @@ void InstallHaloUpdateCheckSkipHookLocked() {
     InstallHaloVaHookLocked(kHaloUpdateCheckWidgetVa, kHaloUpdateCheckWidgetSig,
                             sizeof(kHaloUpdateCheckWidgetSig), &HookedHaloUpdateCheckWidget,
                             &g_origHaloUpdateCheckWidget);
+    ReleaseSingleInstanceMutex();
 }
 
 // ============================================================================
