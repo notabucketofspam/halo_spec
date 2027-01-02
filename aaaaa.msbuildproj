@@ -1,9 +1,11 @@
-<Project Sdk="Microsoft.Build.NoTargets/3.7.56">
+﻿<Project Sdk="Microsoft.Build.NoTargets/3.7.56">
   <PropertyGroup>
     <TargetFramework>netstandard2.0</TargetFramework>
+    <BaseOutputPath>.vs\notargets\bin\</BaseOutputPath>
   </PropertyGroup>
   <ItemGroup>
     <None Include="**\*" Exclude="bin\**;obj\**;*.msbuildproj" />
+    <None Remove="PortableEdition\**" />
     <None Remove="server\**" />
     <None Remove=".git\**" />
     <None Remove=".vs\**" />
