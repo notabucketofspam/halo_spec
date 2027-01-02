@@ -1,0 +1,3 @@
+[submodule "PortableEdition/third_party/minhook"]
+	path = PortableEdition/third_party/minhook
+	url = https://github.com/TsudaKageyu/minhook.git
