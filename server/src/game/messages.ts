@@ -82,7 +82,15 @@ export const MSG_WEAPON_RELOAD_COMPLETE = 0x2d;
 export const MSG_WEAPON_RELOAD_INTERRUPT = 0x2e;
 export const MSG_PROJECTILE_DETONATE = 0x30;
 export const MSG_HIT_CONFIRM = 0x32;
+export const MSG_PLAYER_PING_REPLY = 0x34;
+export const MSG_PLAYER_PING_BATCH = 0x35;
 export const MSG_MOTD = 0x36;
+
+/** Retail `haloceded.exe:0x004c97d0` `0x35` ping broadcast cadence (3000 ms). */
+export const PING_BROADCAST_INTERVAL_MS = 3000;
+export const PING_MIN_MS = 0;
+export const PING_MAX_MS = 9999;
+export const PING_EWMA_ALPHA = 0.5;
 
 /** `0x06` `message_index_offset` signed int8 values (spec §5.5). */
 export const HUD_PICKUP_OFFSET_STANDARD = 0;
@@ -1151,6 +1159,138 @@ export function decodeUnitCreate1d(buf: Uint8Array): Required<UnitCreate1d> | nu
     shieldQuantized,
     flag16,
   };
+}
+
+export interface PlayerPingReply34 {
+  /** 0-based `g_players_table` slot index (`player+0x67`, 8b `integer_small`). */
+  playerSlotIndex: number;
+}
+
+/**
+ * `0x34` (Player Ping Reply, Client -> Server, unreliable, 8b body / 27b = 4B framed, `hf=0`):
+ * `[player_slot_index (integer_small, 8b)]`.
+ * Verified against `haloce.exe:0x00633480` / `0x004deef0` and `haloceded.exe:0x005a8e18` / `0x004cca60`.
+ */
+export function encodePlayerPingReply34(playerSlotIndex: number): Buffer {
+  return frameBitstreamPacket(MSG_PLAYER_PING_REPLY, 0, (w) => {
+    w.writeUint8(playerSlotIndex & 0xff);
+  });
+}
+
+/** Decodes `0x34` body from an already-parsed bitstream header reader (`hf == 0`). */
+export function decodePlayerPingReply34FromReader(r: BitReader): PlayerPingReply34 {
+  return {
+    playerSlotIndex: r.readUint8(),
+  };
+}
+
+/** Decodes a framed `0x34` (Player Ping Reply) packet. Rejects `hf != 0` per `haloceded.exe:0x004cca60`. */
+export function decodePlayerPingReply34(buf: Uint8Array): PlayerPingReply34 | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_PLAYER_PING_REPLY || hdr.headerFlag !== 0) {
+    return null;
+  }
+  return decodePlayerPingReply34FromReader(hdr.reader);
+}
+
+export interface PlayerPingEntry35 {
+  /** 0-based `g_players_table` slot index (`player+0x67`, 8b `integer_small`). */
+  playerSlotIndex: number;
+  /** Player RTT in ms (`player+0xdc`, 32b `integer_large`). */
+  pingMs: number;
+}
+
+/**
+ * `0x35` (Batch Player Ping Update, Server -> Client, unreliable, `max_count = 16`, `hf=0`):
+ * `[count - 1 (4b)] + N × [player_slot_index (8b), ping_ms (32b)]` (`23 + 40×N` bits framed).
+ * Verified against `haloce.exe:0x00634b10` / `0x004deef0` / `0x004682b0` and
+ * `haloceded.exe:0x005aa4a8` / `0x004c9710` / `0x004c97d0`.
+ */
+export function encodePlayerPingBatch35(entries: readonly PlayerPingEntry35[]): Buffer {
+  if (entries.length < 1 || entries.length > 16) {
+    throw new RangeError(
+      `encodePlayerPingBatch35 requires 1..16 entries, got ${entries.length}`,
+    );
+  }
+  return frameBitstreamPacket(MSG_PLAYER_PING_BATCH, 0, (w) => {
+    w.writeBits((entries.length - 1) & 0x0f, 4);
+    for (const entry of entries) {
+      const clampedPing = clampRttSampleMs(entry.pingMs);
+      w.writeUint8(entry.playerSlotIndex & 0xff);
+      w.writeUint32(clampedPing >>> 0);
+    }
+  });
+}
+
+/** Decodes a framed `0x35` (Batch Player Ping Update) packet. */
+export function decodePlayerPingBatch35(buf: Uint8Array): PlayerPingEntry35[] | null {
+  const hdr = parseBitstreamHeader(buf);
+  if (!hdr || hdr.messageType !== MSG_PLAYER_PING_BATCH || hdr.headerFlag !== 0) {
+    return null;
+  }
+  const r = hdr.reader;
+  const count = r.readBits(4) + 1;
+  const out: PlayerPingEntry35[] = [];
+  for (let i = 0; i < count; i++) {
+    const playerSlotIndex = r.readUint8();
+    const pingMs = r.readUint32();
+    out.push({ playerSlotIndex, pingMs });
+  }
+  return out;
+}
+
+export interface PeerRttState {
+  /** EWMA-smoothed RTT in floating-point ms. */
+  smoothedMs: number;
+  /** Clamped integer ping in ms transmitted in `0x35` (`player+0xdc`). */
+  pingMs: number;
+  /** Number of `0x34` RTT samples recorded for this peer. */
+  sampleCount: number;
+}
+
+export function createPeerRttState(): PeerRttState {
+  return {
+    smoothedMs: 0,
+    pingMs: 0,
+    sampleCount: 0,
+  };
+}
+
+/** Clamps a raw RTT measurement (in ms) into `[PING_MIN_MS, PING_MAX_MS]`. */
+export function clampRttSampleMs(rawMs: number): number {
+  if (!Number.isFinite(rawMs)) {
+    return PING_MIN_MS;
+  }
+  if (rawMs <= PING_MIN_MS) {
+    return PING_MIN_MS;
+  }
+  if (rawMs >= PING_MAX_MS) {
+    return PING_MAX_MS;
+  }
+  return Math.round(rawMs);
+}
+
+/**
+ * Updates per-peer smoothed RTT from a `0x35` -> `0x34` round-trip sample.
+ * Initializes directly on the first sample (so WAN clients show real RTT immediately)
+ * and applies EWMA smoothing (`alpha = 0.5` default) on subsequent samples.
+ */
+export function recordPeerRttSample(
+  state: PeerRttState,
+  rawMs: number,
+  alpha = PING_EWMA_ALPHA,
+): number {
+  const clamped = Number.isFinite(rawMs)
+    ? Math.max(PING_MIN_MS, Math.min(PING_MAX_MS, rawMs))
+    : PING_MIN_MS;
+  if (state.sampleCount === 0) {
+    state.smoothedMs = clamped;
+  } else {
+    state.smoothedMs = state.smoothedMs * (1 - alpha) + clamped * alpha;
+  }
+  state.sampleCount += 1;
+  state.pingMs = clampRttSampleMs(state.smoothedMs);
+  return state.pingMs;
 }
 
 /** `0x36` (MOTD): `[motd_text (8b len + ASCII, max 255B)]`. */

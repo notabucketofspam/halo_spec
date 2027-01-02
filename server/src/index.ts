@@ -32,11 +32,15 @@ import {
   HUD_PICKUP_OFFSET_STANDARD,
   MSG_CLIENT_INPUT,
   MSG_HUD_CHAT,
+  MSG_PLAYER_PING_REPLY,
   MSG_PLAYER_TEAM_CHANGE,
   NETWORK_OBJECT_INDEX_NONE,
+  PING_BROADCAST_INTERVAL_MS,
   buildPlayerDeathPackets,
+  createPeerRttState,
   decodeChat0fFromReader,
   decodeClientInput0dFromReader,
+  decodePlayerPingReply34FromReader,
   decodePlayerTeamChange1a,
   encodeChat0f,
   encodeCtfScoreboard11,
@@ -55,6 +59,7 @@ import {
   encodeCarriedWeaponUpdate03,
   encodeOddballScoreboard12,
   encodePlayerActionEvent0a,
+  encodePlayerPingBatch35,
   encodePlayerStats15,
   encodePlayerTeamChange1a,
   encodePlayerUnitBind08,
@@ -73,7 +78,10 @@ import {
   encodeWeaponReloadComplete2d,
   encodeWeaponReloadInterrupt2e,
   encodeWeaponReloadScavenge2c,
+  recordPeerRttSample,
   resolvePlayerArmorChangeColors,
+  type PeerRttState,
+  type PlayerPingEntry35,
 } from "./game/messages.js";
 import {
   buildInitialSnapshotPlan,
@@ -135,6 +143,8 @@ interface ClientSlot {
   player: RosterPlayer | null;
   snapshotEndSerial?: number;
   postSnapshotSeen?: boolean;
+  rtt: PeerRttState;
+  lastPingReplyCycleId: number;
 }
 
 const cli = parseCliArgs(process.argv.slice(2));
@@ -151,6 +161,8 @@ const serverInfo = {
 };
 
 let simTickCount = 0;
+let lastPingBroadcastPerfMs: number | null = null;
+let currentPingCycleId = 0;
 
 function getServerTimeMs(): number {
   return Math.floor(performance.now()) >>> 0;
@@ -227,6 +239,8 @@ function allocateFreeSlot(peerId: string, challenge: Buffer): ClientSlot | null 
         flags: 0,
         challenge,
         player: null,
+        rtt: createPeerRttState(),
+        lastPingReplyCycleId: -1,
       };
       slots[i] = slot;
       return slot;
@@ -1368,6 +1382,24 @@ function handleBitstreamGamePayload(peer: Gt2PeerSession, payload: Buffer): void
     return;
   }
 
+  if (hdr.messageType === MSG_PLAYER_PING_REPLY && hdr.headerFlag === 0) {
+    const reply = decodePlayerPingReply34FromReader(hdr.reader);
+    if (
+      reply.playerSlotIndex === slot.index &&
+      lastPingBroadcastPerfMs !== null &&
+      slot.lastPingReplyCycleId !== currentPingCycleId
+    ) {
+      const rawRttMs = performance.now() - lastPingBroadcastPerfMs;
+      const pingMs = recordPeerRttSample(slot.rtt, rawRttMs);
+      slot.lastPingReplyCycleId = currentPingCycleId;
+      logger.debug(
+        "net",
+        `[0x34 <-] ${peer.id} slot=${slot.index} rawRtt=${rawRttMs.toFixed(1)}ms ping=${pingMs}ms`,
+      );
+    }
+    return;
+  }
+
   if (hdr.messageType === MSG_HUD_CHAT && hdr.headerFlag === 0) {
     const chat = decodeChat0fFromReader(hdr.reader);
     const senderName = slot.player?.name ?? `Player${slot.index + 1}`;
@@ -1673,7 +1705,7 @@ socket.on("message", (msg, rinfo) => {
       .map((s) => ({
         name: s.player?.name ?? `Player${s.index + 1}`,
         score: world.getPlayer(s.index)?.kills ?? 0,
-        ping: 0,
+        ping: s.rtt.pingMs,
         team: s.player?.team ?? 0,
       }));
     const reply = handleQr1Packet(msg, serverInfo, connectedPlayers);
@@ -1865,6 +1897,37 @@ function runOneSimTick(): void {
 
   const syncedObserverPeers = Array.from(syncedPeersBySlot.values());
 
+  // Retail haloceded.exe:0x004c97d0 -> 0x004c9710: broadcast unreliable Channel 1 0x35
+  // every 3000 ms to ready, snapshot-synced clients with every active player's (slotIndex, pingMs).
+  // haloce.exe:0x004deef0 updates player+0xdc (F1 scoreboard) and replies with 0x34.
+  if (syncedObserverPeers.length > 0) {
+    const nowPerfMs = performance.now();
+    if (
+      lastPingBroadcastPerfMs === null ||
+      nowPerfMs - lastPingBroadcastPerfMs >= PING_BROADCAST_INTERVAL_MS
+    ) {
+      const pingEntries: PlayerPingEntry35[] = [];
+      for (const s of ready) {
+        if (pingEntries.length >= 16) {
+          break;
+        }
+        pingEntries.push({
+          playerSlotIndex: s.index,
+          pingMs: s.rtt.pingMs,
+        });
+      }
+      if (pingEntries.length > 0) {
+        const pkt35 = encodePlayerPingBatch35(pingEntries);
+        lastPingBroadcastPerfMs = nowPerfMs;
+        currentPingCycleId += 1;
+        for (const observerPeer of syncedObserverPeers) {
+          logUnreliableTx(0x35, observerPeer.id, pkt35);
+          sendPeerUnreliable(observerPeer, pkt35);
+        }
+      }
+    }
+  }
+
   if (syncedObserverPeers.length > 0) {
     for (const veh of allVehicles) {
       if (world.shouldSuppressDeltaVehicleUpdate05(veh)) {
@@ -1953,6 +2016,7 @@ const simTimer = setInterval(() => {
   lastSimNowMs = nowPerf;
   if (getReadySlots().length === 0) {
     simAccumMs = 0;
+    lastPingBroadcastPerfMs = null;
     return;
   }
   let steps = 0;

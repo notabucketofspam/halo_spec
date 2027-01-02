@@ -168,7 +168,10 @@ function readCString(buf: Uint8Array, offset: number, maxLen: number): string {
   return Buffer.from(buf.subarray(offset, end)).toString("ascii");
 }
 
-// --- 0x01 / 0x03: Channel 0 keepalive ping/pong (unreliable) ---
+// --- 0x01 / 0x03: Channel 0 keepalive & client clock-offset ping/pong (unreliable) ---
+// Note: CH0 0x01/0x03 is client-initiated every 3000 ms for client-side clock-offset estimation
+// (haloce.exe conn+0xad8). Retail server-side RTT measurement and F1 scoreboard ping (player+0xdc)
+// use Channel 1 0x35 (server -> client) <-> 0x34 (client -> server) in game/messages.ts.
 
 export function parseClientPing01(payload: Uint8Array): { clientTime: number } | null {
   if (payload.length < 4) {
