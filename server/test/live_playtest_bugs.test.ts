@@ -408,7 +408,7 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
     world.drainEvents();
 
     const spawnedIds: number[] = [];
-    const spawnedVx: number[] = [];
+    const spawnedSpeeds: number[] = [];
     const spawnedVz: number[] = [];
 
     p.controlFlags = CONTROL_FLAG_PRIMARY_TRIGGER;
@@ -421,7 +421,7 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
       if (world.activeProjectiles.length > beforeCount) {
         const bolt = world.activeProjectiles[world.activeProjectiles.length - 1]!;
         spawnedIds.push(bolt.id);
-        spawnedVx.push(bolt.velocity.x);
+        spawnedSpeeds.push(Math.hypot(bolt.velocity.x, bolt.velocity.y, bolt.velocity.z));
         spawnedVz.push(bolt.velocity.z);
       }
       world.stepProjectiles();
@@ -429,19 +429,32 @@ describe("Live-playtest bug fixes (#1 tan void, 0x18 targetHandle, #5 reload sou
 
     assert.equal(spawnedIds.length, 3, "must spawn 3 consecutive plasma rifle bolts");
     assert.equal(new Set(spawnedIds).size, 3, "each shot must have a distinct projectile id");
+    const maxSpreadVz = prDef.projectile!.initialVelocity * Math.sin(prDef.err) + 1e-4;
     for (let i = 0; i < 3; i++) {
       assert.ok(
-        Math.abs(spawnedVx[i]! - prDef.projectile!.initialVelocity) < 1e-4,
-        `shot ${i + 1} vx must equal initialVelocity (${prDef.projectile!.initialVelocity}), got ${spawnedVx[i]}`,
+        Math.abs(spawnedSpeeds[i]! - prDef.projectile!.initialVelocity) < 1e-4,
+        `shot ${i + 1} speed must equal initialVelocity (${prDef.projectile!.initialVelocity}), got ${spawnedSpeeds[i]}`,
       );
-      assert.ok(Math.abs(spawnedVz[i]!) < 1e-5, `shot ${i + 1} vz must be 0 on horizontal aim`);
-    }
-    // Verify all 3 bolts are still flying horizontally without dropping into the ground
-    assert.equal(world.activeProjectiles.length, 3, "all 3 bolts should remain airborne in flight");
-    for (const bolt of world.activeProjectiles) {
       assert.ok(
-        Math.abs(bolt.position.z - world.getPlayerEyePosition(p).z) < 1e-4,
-        `plasma bolt should maintain eye height without gravity drop, got z=${bolt.position.z}`,
+        Math.abs(spawnedVz[i]!) <= maxSpreadVz,
+        `shot ${i + 1} vz must stay within angular spread cone (${maxSpreadVz}), got ${spawnedVz[i]}`,
+      );
+    }
+    // Verify all 3 bolts are still flying linearly without gravity drop
+    assert.equal(world.activeProjectiles.length, 3, "all 3 bolts should remain airborne in flight");
+    const eyeZ = world.getPlayerEyePosition(p).z;
+    for (let i = 0; i < world.activeProjectiles.length; i++) {
+      const bolt = world.activeProjectiles[i]!;
+      const curSpeed = Math.hypot(bolt.velocity.x, bolt.velocity.y, bolt.velocity.z);
+      const curDirZ = bolt.velocity.z / curSpeed;
+      const initDirZ = spawnedVz[i]! / spawnedSpeeds[i]!;
+      assert.ok(
+        Math.abs(curDirZ - initDirZ) < 1e-5,
+        `plasma bolt flight pitch must remain constant with zero gravity drop, got dirZ=${curDirZ} vs ${initDirZ}`,
+      );
+      assert.ok(
+        Math.abs(bolt.position.z - eyeZ) < 0.2,
+        `plasma bolt should stay near eye height without gravity drop, got z=${bolt.position.z}`,
       );
       assert.ok(bolt.position.x > 0.5, "plasma bolt should travel forward as a projectile");
     }

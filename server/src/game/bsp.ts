@@ -215,6 +215,7 @@ export interface WeaponTriggerDef {
   flags?: number; // trg+0x00 uint32 (bit 13 / 0x2000 = client-predicted projectile)
   rpsMin: number; // trg+0x04
   rpsMax: number; // trg+0x08
+  accelerationTimeSec?: number; // trg+0x10 float32 (seconds to ramp rpsMin -> rpsMax)
   magazineIndex?: number; // trg+0x20 int16 (-1 = no magazine)
   roundsPerShot?: number; // trg+0x22 int16
   projectilesPerShot: number; // trg+0x6e int16
@@ -235,10 +236,15 @@ export interface WeaponDef {
   reloadTimeSec?: number; // mag+0x14 float32 (reload_time in seconds)
   magChamberTimeSec?: number; // mag+0x1c float32 (chamber_time in seconds)
   chamberTimeSec: number; // mag+0x14 (reload_time) or mag+0x1c (chamber_time) when reload_time == 0
+  heatRecoveryThreshold?: number; // weap+0x34c float32 (0.25 PR/PP)
+  overheatThreshold?: number; // weap+0x350 float32 (1.0 PR/PP)
+  heatLossPerSecond?: number; // weap+0x354 float32 (active/overheated: 1.0/s = 1/30 per tick PR/PP)
+  passiveHeatLossPerSecond?: number; // weap+0x35c float32 (passive: 0.30/s PR, 0.65/s PP)
   fpAnimDatum?: number; // weap+0x478 (0xffffffff = no FP animations)
   triggerFlags?: number; // trg[0]+0x00 uint32
   rpsMin: number; // trg+0x04
   rpsMax: number; // trg+0x08
+  accelerationTimeSec?: number; // trg[0]+0x10 float32 (0.1 s AR, 0.25 s PR)
   projectilesPerShot: number; // trg+0x6e int16
   minErr: number; // trg+0x7c (rad)
   err: number; // trg+0x80 (rad)
@@ -596,6 +602,7 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       triggerFlags: WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
       rpsMin: 15.0,
       rpsMax: 15.0,
+      accelerationTimeSec: Math.fround(0.1),
       projectilesPerShot: 1,
       minErr: Math.fround(0.0349066),
       err: Math.fround(0.113446),
@@ -673,9 +680,14 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       magMax: 0,
       magSize: 0,
       chamberTimeSec: 0,
+      heatRecoveryThreshold: Math.fround(0.25),
+      overheatThreshold: Math.fround(1.0),
+      heatLossPerSecond: Math.fround(1.0),
+      passiveHeatLossPerSecond: Math.fround(0.3),
       triggerFlags: WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
       rpsMin: 7.0,
       rpsMax: 10.0,
+      accelerationTimeSec: Math.fround(0.25),
       projectilesPerShot: 1,
       minErr: Math.fround(0.00872665),
       err: Math.fround(0.0872665),
@@ -693,13 +705,42 @@ function buildDefaultCombatConfig(): MapCombatConfig {
       magMax: 0,
       magSize: 0,
       chamberTimeSec: 0,
+      heatRecoveryThreshold: Math.fround(0.25),
+      overheatThreshold: Math.fround(1.0),
+      heatLossPerSecond: Math.fround(1.0),
+      passiveHeatLossPerSecond: Math.fround(0.65),
       triggerFlags: WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
       rpsMin: 5.0,
       rpsMax: 5.0,
+      accelerationTimeSec: 0,
       projectilesPerShot: 1,
       minErr: 0,
       err: 0,
       projectileDatum: 0xe76605f2,
+      triggers: [
+        {
+          flags: WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
+          rpsMin: 5.0,
+          rpsMax: 5.0,
+          accelerationTimeSec: 0,
+          projectilesPerShot: 1,
+          minErr: 0,
+          err: 0,
+          projectileDatum: 0xe76605f2,
+          projectile: projectilesByDatum.get(0xe76605f2),
+        },
+        {
+          flags: WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED,
+          rpsMin: 0,
+          rpsMax: 0,
+          accelerationTimeSec: 0,
+          projectilesPerShot: 1,
+          minErr: 0,
+          err: 0,
+          projectileDatum: 0xe77c0608,
+          projectile: projectilesByDatum.get(0xe77c0608),
+        },
+      ],
       meleeDamageDatum: 0xe75c05e8,
       meleeDamageEffect: damageEffectsByDatum.get(0xe75c05e8),
       projectile: projectilesByDatum.get(0xe76605f2),
@@ -3743,9 +3784,15 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
       }
     }
 
+    const heatRecoveryThreshold = readFinite(metaOff + 0x34c, 0);
+    const overheatThreshold = readFinite(metaOff + 0x350, 0);
+    const heatLossPerSecond = readFinite(metaOff + 0x354, 0);
+    const passiveHeatLossPerSecond = readFinite(metaOff + 0x35c, 0);
+
     let triggerFlags = WEAPON_TRIGGER_FLAG_CLIENT_PREDICTED;
     let rpsMin = 0;
     let rpsMax = 0;
+    let accelerationTimeSec = 0;
     let projectilesPerShot = 1;
     let minErr = 0;
     let err = 0;
@@ -3761,6 +3808,7 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
         const tFlags = buf.readUInt32LE(trgOff + 0x00);
         const tRpsMin = readFinite(trgOff + 0x04, 0);
         const tRpsMax = readFinite(trgOff + 0x08, 0);
+        const tAccelTimeSec = readFinite(trgOff + 0x10, 0);
         const tMagazineIndex = buf.readInt16LE(trgOff + 0x20);
         const tRpsShot = buf.readInt16LE(trgOff + 0x22);
         const tRoundsPerShot = tRpsShot > 0 ? tRpsShot : 1;
@@ -3773,6 +3821,7 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
           flags: tFlags,
           rpsMin: tRpsMin,
           rpsMax: tRpsMax,
+          accelerationTimeSec: tAccelTimeSec,
           magazineIndex: tMagazineIndex,
           roundsPerShot: tRoundsPerShot,
           projectilesPerShot: tProjectilesPerShot,
@@ -3785,6 +3834,7 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
           triggerFlags = tFlags;
           rpsMin = tRpsMin;
           rpsMax = tRpsMax;
+          accelerationTimeSec = tAccelTimeSec;
           projectilesPerShot = tProjectilesPerShot;
           minErr = tMinErr;
           err = tErr;
@@ -3806,10 +3856,15 @@ export function parseMapCombatConfig(buf: Buffer): MapCombatConfig | null {
       reloadTimeSec,
       magChamberTimeSec,
       chamberTimeSec,
+      heatRecoveryThreshold,
+      overheatThreshold,
+      heatLossPerSecond,
+      passiveHeatLossPerSecond,
       fpAnimDatum,
       triggerFlags,
       rpsMin,
       rpsMax,
+      accelerationTimeSec,
       projectilesPerShot,
       minErr,
       err,

@@ -181,6 +181,9 @@ export const VEHICLE_BSP_PULLBACK = Math.fround(0.0078125); // 1/128 wu anti-tun
 export const VEHICLE_BSP_PULLBACK_FALLBACK = Math.fround(0.03125); // 1/32 fallback when |dot(n, disp)| ~ 0
 
 // Phase 10A: Pickups, powerups, speed multipliers & gametype rules
+export const PLASMA_PISTOL_FULL_CHARGE_TICKS = 30; // 1.0 s at 30 Hz
+export const PLASMA_PISTOL_HOLD_CHARGE_AGE_PER_SEC = Math.fround(0.05); // 5% battery/sec while holding full overcharge
+export const WEAPON_SPREAD_BLOOM_DECAY_TICKS = 15; // 0.5 s trigger-release decay back to min_err
 export const EQUIPMENT_PICKUP_RADIUS = Math.fround(0.6);
 export const OVERSHIELD_MAX_VITALITY = Math.fround(3.0); // 225.0 raw shields
 export const OVERSHIELD_CHARGE_TICKS = 60; // 2.0s charge-up immunity window (FUN_004d9fb0)
@@ -474,6 +477,7 @@ export interface WeaponRuntimeState {
   roundsReserve: number;
   heat: number; // 0..1
   age: number; // 0..1
+  overheated?: boolean; // true once heat >= overheatThreshold until heat <= heatRecoveryThreshold
   reloadTimer: number; // ticks remaining
   reloadTicksTotal?: number; // total ticks for current reload (for >50% interrupt check)
   magState?: number; // haloceded.exe:0x004ae320: 0=idle, 1=reloading, 2=pending_chamber, 3=chambering
@@ -482,6 +486,8 @@ export interface WeaponRuntimeState {
   fireCooldown: number; // ticks remaining (trigger 0)
   secondaryFireCooldown?: number; // ticks remaining (trigger 1, e.g. Banshee Fuel Rod / Scorpion MG)
   chargeTicks?: number; // ticks holding primary_trigger on multi-trigger plasma weapons (e.g. Plasma Pistol trg[1])
+  triggerRamp?: number; // 0..1 RPS acceleration ramp progress (trg+0x10 acceleration_time)
+  spreadError?: number; // 0..1 angular spread bloom progress (min_err -> err_lo)
 }
 
 export interface ActiveProjectile {
@@ -2906,11 +2912,47 @@ export class WorldState {
     if (p.meleeCooldown > 0) p.meleeCooldown -= 1;
     if (p.grenadeThrowCooldownTicks > 0) p.grenadeThrowCooldownTicks -= 1;
 
-    // Tick active weapon cooldowns/reload and cool down inactive weapons
+    // Tick active weapon cooldowns/reload and cool down all carried weapons using tag-driven rates
     for (let i = 0; i < p.weapons.length; i++) {
       const w = p.weapons[i];
       if (w.fireCooldown > 0) w.fireCooldown -= 1;
-      if (w.heat > 0) w.heat = Math.max(0, w.heat - 0.015);
+
+      const overheatThreshold =
+        (w.def.overheatThreshold ?? 0) > 0 ? w.def.overheatThreshold! : 1.0;
+      const heatRecoveryThreshold =
+        (w.def.heatRecoveryThreshold ?? 0) > 0 ? w.def.heatRecoveryThreshold! : 0.25;
+      const activeCoolingPerTick =
+        ((w.def.heatLossPerSecond ?? 0) > 0 ? w.def.heatLossPerSecond! : 1.0) / 30;
+      const passiveCoolingPerTick =
+        ((w.def.passiveHeatLossPerSecond ?? 0) > 0 ? w.def.passiveHeatLossPerSecond! : 0.45) / 30;
+
+      if (!w.overheated && w.def.isBattery && w.heat >= overheatThreshold) {
+        w.overheated = true;
+      }
+      if (w.heat > 0) {
+        const coolingRate = w.overheated ? activeCoolingPerTick : passiveCoolingPerTick;
+        w.heat = Math.max(0, w.heat - coolingRate);
+      }
+      if (w.overheated && w.heat <= heatRecoveryThreshold) {
+        w.overheated = false;
+      }
+
+      if (i !== p.weaponIndex) {
+        const accelSec = w.def.accelerationTimeSec ?? w.def.triggers?.[0]?.accelerationTimeSec ?? 0;
+        if (accelSec > 0 && (w.triggerRamp ?? 0) > 0) {
+          const nextRamp = (w.triggerRamp ?? 0) - 1 / (accelSec * 30);
+          w.triggerRamp = nextRamp <= 1e-6 ? 0 : nextRamp;
+        } else {
+          w.triggerRamp = 0;
+        }
+        if ((w.spreadError ?? 0) > 0) {
+          const nextErr = (w.spreadError ?? 0) - 1 / WEAPON_SPREAD_BLOOM_DECAY_TICKS;
+          w.spreadError = nextErr <= 1e-6 ? 0 : nextErr;
+        }
+        if ((w.chargeTicks ?? 0) > 0) {
+          w.chargeTicks = 0;
+        }
+      }
       if (w.reloadTimer > 0) {
         // Per haloce.exe:0x004c48f0 / 0x004c6c30 (§5.3), 0x2d sets mag.state = 2 and
         // only advances 2 -> 3 -> 0 when trigger states (weap+0x261 / +0x289) are 0.
@@ -3015,28 +3057,81 @@ export class WorldState {
       const releasedPrimary =
         (cur & CONTROL_FLAG_PRIMARY_TRIGGER) === 0 &&
         (prev & CONTROL_FLAG_PRIMARY_TRIGGER) !== 0;
+      const activeOverheatThreshold =
+        (active.def.overheatThreshold ?? 0) > 0 ? active.def.overheatThreshold! : 1.0;
+      const activeAccelSec =
+        active.def.accelerationTimeSec ?? active.def.triggers?.[0]?.accelerationTimeSec ?? 0;
+      const activeBlockedByHeat =
+        active.def.isBattery &&
+        (active.overheated === true || active.heat >= activeOverheatThreshold);
 
       if (hasChargedTrigger) {
         if (holdingPrimary && active.fireCooldown <= 0 && active.reloadTimer <= 0) {
-          const canCharge = active.heat < 1.0 && active.age > 0;
+          const canCharge = !activeBlockedByHeat && active.age > 0;
           if (canCharge) {
             active.chargeTicks = (active.chargeTicks ?? 0) + 1;
+            if (active.chargeTicks > PLASMA_PISTOL_FULL_CHARGE_TICKS) {
+              const prevAge = active.age;
+              active.age = Math.max(
+                0,
+                active.age - PLASMA_PISTOL_HOLD_CHARGE_AGE_PER_SEC / 30,
+              );
+              if (active.age !== prevAge) {
+                this.pendingEvents.push({
+                  type: "weapon_age_updated",
+                  playerIndex: p.playerIndex,
+                  objectIndex: p.objectIndex,
+                  weaponObjectId: active.objectIndex,
+                  age: active.age,
+                });
+              }
+              if (active.age <= 0) {
+                active.chargeTicks = 0;
+              }
+            }
+          } else {
+            active.chargeTicks = 0;
           }
         } else if (releasedPrimary && (active.chargeTicks ?? 0) > 0) {
-          const charged = (active.chargeTicks ?? 0) >= 30;
+          const charged = (active.chargeTicks ?? 0) >= PLASMA_PISTOL_FULL_CHARGE_TICKS;
           active.chargeTicks = 0;
-          if (active.fireCooldown <= 0 && active.reloadTimer <= 0 && active.heat < 1.0 && active.age > 0) {
+          if (
+            active.fireCooldown <= 0 &&
+            active.reloadTimer <= 0 &&
+            !activeBlockedByHeat &&
+            active.age > 0
+          ) {
             this.fireWeapon(p, active, charged ? 1 : 0);
           }
+        } else if (!holdingPrimary) {
+          active.chargeTicks = 0;
         }
-      } else if (
-        holdingPrimary &&
-        active.fireCooldown <= 0 &&
-        active.reloadTimer <= 0
-      ) {
-        const canFire = active.def.isBattery ? active.heat < 1.0 && active.age > 0 : active.roundsLoaded > 0;
-        if (canFire) {
+      } else {
+        const canSustainFire =
+          holdingPrimary &&
+          active.reloadTimer <= 0 &&
+          (active.def.isBattery ? !activeBlockedByHeat && active.age > 0 : active.roundsLoaded > 0);
+        if (canSustainFire && active.fireCooldown <= 0) {
           this.fireWeapon(p, active, 0);
+        }
+        // Ramp RPS over acceleration_time while holding primary trigger; decay on release or lockout
+        if (canSustainFire && !active.overheated) {
+          if (activeAccelSec > 0) {
+            active.triggerRamp = Math.min(1, (active.triggerRamp ?? 0) + 1 / (activeAccelSec * 30));
+          } else {
+            active.triggerRamp = 1;
+          }
+        } else {
+          if (activeAccelSec > 0) {
+            const nextRamp = (active.triggerRamp ?? 0) - 1 / (activeAccelSec * 30);
+            active.triggerRamp = nextRamp <= 1e-6 ? 0 : nextRamp;
+          } else {
+            active.triggerRamp = 0;
+          }
+          if ((active.spreadError ?? 0) > 0) {
+            const nextErr = (active.spreadError ?? 0) - 1 / WEAPON_SPREAD_BLOOM_DECAY_TICKS;
+            active.spreadError = nextErr <= 1e-6 ? 0 : nextErr;
+          }
         }
       }
     }
@@ -3336,13 +3431,27 @@ export class WorldState {
 
     const rpsMin = trg ? trg.rpsMin : def.rpsMin;
     const rpsMax = trg ? trg.rpsMax : def.rpsMax;
-    const rps = rpsMax > 0 ? rpsMax : rpsMin > 0 ? rpsMin : 1.0;
-    w.fireCooldown = Math.max(1, Math.round(30 / rps));
+    const ramp = Math.max(0, Math.min(1, w.triggerRamp ?? 0));
+    const rps =
+      rpsMin > 0 && rpsMax > rpsMin
+        ? rpsMin + (rpsMax - rpsMin) * ramp
+        : rpsMax > 0
+          ? rpsMax
+          : rpsMin > 0
+            ? rpsMin
+            : 1.0;
+    const cooldownTicks = Math.max(1, Math.round(30 / rps));
+    w.fireCooldown = cooldownTicks;
     if (def.isBattery) {
+      const overheatThreshold =
+        (def.overheatThreshold ?? 0) > 0 ? def.overheatThreshold! : 1.0;
       const heatCost = triggerIndex > 0 ? 0.5 : 0.08;
       const ageCost = triggerIndex > 0 ? 0.1 : 0.005;
       const prevAge = w.age;
-      w.heat = Math.min(1.0, w.heat + heatCost);
+      w.heat = Math.min(Math.max(1.0, overheatThreshold), w.heat + heatCost);
+      if (w.heat >= overheatThreshold) {
+        w.overheated = true;
+      }
       w.age = Math.max(0, w.age - ageCost);
       if (w.age !== prevAge) {
         this.pendingEvents.push({
@@ -3359,23 +3468,52 @@ export class WorldState {
 
     const eye = this.getPlayerEyePosition(p);
     const count = Math.max(1, trg ? trg.projectilesPerShot : def.projectilesPerShot);
-    const err = Math.max(
-      0,
-      trg ? (trg.err > 0 ? trg.err : trg.minErr) : def.err > 0 ? def.err : def.minErr,
-    );
+    const minErr = Math.max(0, trg ? trg.minErr : def.minErr);
+    const maxErr = Math.max(minErr, trg ? trg.err : def.err);
+    const bloom = Math.max(0, Math.min(1, w.spreadError ?? 0));
+    const spreadAngle = minErr + (maxErr - minErr) * bloom;
+    const multiErr = maxErr > 0 ? maxErr : minErr;
     const speed = projDef.initialVelocity;
+
+    const baseCosP = Math.cos(p.pitch);
+    const fwdX = Math.cos(p.yaw) * baseCosP;
+    const fwdY = Math.sin(p.yaw) * baseCosP;
+    const fwdZ = Math.sin(p.pitch);
+    const rightX = -Math.sin(p.yaw);
+    const rightY = Math.cos(p.yaw);
+    const upX = -Math.cos(p.yaw) * Math.sin(p.pitch);
+    const upY = -Math.sin(p.yaw) * Math.sin(p.pitch);
+    const upZ = baseCosP;
 
     const isClientPredicted = isWeaponTriggerClientPredicted(def, triggerIndex);
     for (let i = 0; i < count; i++) {
-      // Deterministic spread when count > 1, small/zero spread for single shots
-      const yawJitter = count > 1 ? ((i / (count - 1)) * 2 - 1) * err * 0.5 : 0;
-      const pitchJitter = count > 1 ? (((i % 3) - 1) * err * 0.3) : 0;
-      const yaw = p.yaw + yawJitter;
-      const pitch = p.pitch + pitchJitter;
-      const cosP = Math.cos(pitch);
-      const dirX = Math.cos(yaw) * cosP;
-      const dirY = Math.sin(yaw) * cosP;
-      const dirZ = Math.sin(pitch);
+      let dirX: number;
+      let dirY: number;
+      let dirZ: number;
+      if (count > 1) {
+        const yawJitter = ((i / (count - 1)) * 2 - 1) * multiErr * 0.5;
+        const pitchJitter = ((i % 3) - 1) * multiErr * 0.3;
+        const yaw = p.yaw + yawJitter;
+        const pitch = p.pitch + pitchJitter;
+        const cosP = Math.cos(pitch);
+        dirX = Math.cos(yaw) * cosP;
+        dirY = Math.sin(yaw) * cosP;
+        dirZ = Math.sin(pitch);
+      } else if (spreadAngle > 0) {
+        const r = Math.sqrt(this.nextRandom()) * spreadAngle;
+        const theta = this.nextRandom() * Math.PI * 2;
+        const cosT = Math.cos(theta);
+        const sinT = Math.sin(theta);
+        const sinR = Math.sin(r);
+        const cosR = Math.cos(r);
+        dirX = fwdX * cosR + (rightX * cosT + upX * sinT) * sinR;
+        dirY = fwdY * cosR + (rightY * cosT + upY * sinT) * sinR;
+        dirZ = fwdZ * cosR + upZ * sinT * sinR;
+      } else {
+        dirX = fwdX;
+        dirY = fwdY;
+        dirZ = fwdZ;
+      }
 
       const usesObjectIndex = !isClientPredicted;
       const projId = usesObjectIndex ? this.allocateObjectIndex() : this.nextProjectileId++;
@@ -3409,6 +3547,10 @@ export class WorldState {
           usesObjectIndex: true,
         });
       }
+    }
+
+    if (count === 1 && maxErr > minErr) {
+      w.spreadError = Math.min(1, bloom + Math.max(1 / 30, cooldownTicks / 30));
     }
   }
 
