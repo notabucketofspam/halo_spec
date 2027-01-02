@@ -52,16 +52,28 @@ Non-Halo registry calls in `haloce.exe` (must pass through to real `ADVAPI32.DLL
 
 ---
 
-## 3. Chosen Hooking Strategy
+## 3. Chosen Hooking Strategy (Process-Wide via MinHook)
 
 1. **`dinput8.dll` Proxy**:
    - Export undecorated `DirectInput8Create` via `dinput8.def`.
    - Lazily load the real `%SystemRoot%\SysWOW64\dinput8.dll` (via `GetSystemDirectoryA`) inside `DirectInput8Create`, never inside `DllMain`.
-2. **Registry Virtualization (`ADVAPI32.DLL` IAT Hook)**:
-   - Because `haloce.exe` has no central registry wrapper and calls `ADVAPI32.DLL` directly from 12 functions, IAT-hooking `RegOpenKeyExA`, `RegCreateKeyExA`, `RegQueryValueExA`, `RegSetValueExA`, and `RegCloseKey` in the main executable module is the cleanest, safest, calling-convention-safe approach.
-   - Intercept only `HKLM`/`HKCU` keys under `Software\Microsoft\Microsoft Games\Halo CE` and `Software\GameSpy\GameSpy 3D\Registration` (case-insensitive), issuing synthetic odd-numbered `HKEY` handles tracked in a mutex-protected table. All other keys/handles pass directly to the original Win32 APIs.
-   - Back virtual keys with `<exe_dir>\halo_portable.ini`, supporting `REG_SZ` (plain text), `REG_DWORD` (`dword:0xXXXXXXXX`), and `REG_BINARY` (`hex:aa,bb,...`), and auto-creating `halo_portable.ini` with sensible non-DRM defaults (e.g., `EXE Path`, `Version`, `LangID`, `DistID`, `FIRSTRUN`, `gamma`, `ExitFlag`) if missing.
-3. **Profile Path Redirection (Single Call-Site Patch at `0x00544306`)**:
-   - Because `FUN_00449d00` appends `\My Games\Halo CE` after calling `SHGetFolderPathA`, hooking `SHGetFolderPathA` alone would yield `<exe_dir>\userdata\My Games\Halo CE`.
-   - Instead, verify the exact 5-byte instruction at `0x00544306` (`E8 F5 59 F0 FF`, `CALL 0x00449d00`) and patch it to call our `void __cdecl ResolvePortableProfilePath()` routine.
-   - `ResolvePortableProfilePath()` checks `GetCommandLineA()` for an explicit `-path <dir>` argument (honoring it verbatim if present); otherwise it writes `<exe_dir>\userdata` into `DAT_00647830` and creates the directory if missing.
+   - Pass `lpReserved != nullptr` from `DLL_PROCESS_DETACH` to `portable::ShutdownHooks(bool processTerminating)` and skip `MH_Uninitialize()` during process termination so exit cannot hang or crash.
+2. **Process-Wide Registry Virtualization (MinHook Inline Hooks)**:
+   - Vendored x86 **MinHook** (compiled statically with `/MT`) inline-hooks both ANSI and Unicode registry APIs across the entire process—covering `haloce.exe` as well as runtime-loaded mod DLLs such as `controls\loader.dll` and `hac.dll` (HAC2):
+     - `RegOpenKeyExA`, `RegOpenKeyExW`
+     - `RegCreateKeyExA`, `RegCreateKeyExW`
+     - `RegQueryValueExA`, `RegQueryValueExW`
+     - `RegSetValueExA`, `RegSetValueExW`
+     - `RegCloseKey`
+   - Forwarded exports (e.g., `ADVAPI32.dll` -> `KERNELBASE.dll`) are resolved via `GetProcAddress` and deduplicated by target address so no function is hooked twice.
+   - Intercept only `HKLM`/`HKCU` keys under `Software\Microsoft\Microsoft Games\Halo CE` and `Software\GameSpy\GameSpy 3D\Registration` (case-insensitive), issuing synthetic odd-numbered `HKEY` handles tracked in a mutex-protected table. All other keys/handles pass directly to the original trampolines.
+   - A `thread_local bool` re-entrancy guard wraps INI queries/writes (with `g_keyMutex` unlocked across Win32 calls) so `GetPrivateProfileStringA` / `WritePrivateProfileStringA`'s internal `IniFileMapping` registry lookups pass straight through to the trampolines without recursion or deadlock.
+   - Virtual keys are backed by `<exe_dir>\halo_portable.ini`, supporting `REG_SZ` (plain text, with proper UTF-16 `cbData` byte lengths and null terminators for `W` APIs), `REG_DWORD` (`dword:0xXXXXXXXX`), and `REG_BINARY` (`hex:aa,bb,...`), auto-creating `halo_portable.ini` with non-DRM defaults if missing.
+3. **Process-Wide `Documents` (`CSIDL_PERSONAL`) Redirection & Delayed Shell Hook Installation**:
+   - Instead of patching hardcoded `haloce.exe` VAs, inline-hook the Windows Shell folder APIs process-wide:
+     - `SHGetFolderPathA`, `SHGetFolderPathW`
+     - `SHGetSpecialFolderPathA`, `SHGetSpecialFolderPathW`
+     - `SHGetKnownFolderPath` (matching `IsEqualGUID(rfid, FOLDERID_Documents)`, allocating the result with `CoTaskMemAlloc`)
+   - Mask CSIDL flags so **only** `(csidl & 0xFF) == CSIDL_PERSONAL` (`0x0005`) is intercepted; all other CSIDLs and KNOWNFOLDERIDs pass through untouched.
+   - When intercepted, ensure `<exe_dir>\userdata` exists and return it in the caller's buffer. Both `haloce.exe` (when `-path` is not supplied) and mod DLLs such as `hac.dll` append `\My Games\Halo CE`, so they naturally share `<exe_dir>\userdata\My Games\Halo CE\` while explicit `-path <dir>` arguments continue to work natively.
+   - Because `haloce.exe` loads `dinput8.dll` *before* `shfolder.dll`/`shell32.dll`, `InstallHooks()` hooks any already-loaded `SHELL32`/`SHFOLDER` exports and—if `SHELL32.dll` is not yet mapped—hooks `KERNELBASE!LoadLibraryExW` to install the Shell hooks *after* the original `LoadLibraryExW` call returns (outside the OS loader lock), avoiding `LoadLibrary` inside `DllMain` and `MH_EnableHook` inside loader notifications.

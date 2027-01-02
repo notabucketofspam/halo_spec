@@ -5,6 +5,6 @@
 namespace portable {
 
 void InstallHooks();
-void ShutdownHooks();
+void ShutdownHooks(bool processTerminating);
 
 } // namespace portable

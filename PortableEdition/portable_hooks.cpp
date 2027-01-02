@@ -1,6 +1,10 @@
 #include "portable_hooks.h"
 
-#include <algorithm>
+#include <knownfolders.h>
+#include <objbase.h>
+#include <shlobj.h>
+
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -10,37 +14,126 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#include "MinHook.h"
 
 namespace portable {
 namespace {
 
 constexpr const char* kMissingSentinel = "__HALO_PORTABLE_MISSING_VALUE__";
 
-// Verified haloce.exe 1.0.10 VAs (image base 0x00400000)
-constexpr uintptr_t kProfilePathCallSiteVA = 0x00544306; // CALL 0x00449d00
-constexpr uintptr_t kProfilePathBufferVA = 0x00647830;   // char[260]
-constexpr uint8_t kExpectedCallBytes[5] = {0xE8, 0xF5, 0x59, 0xF0, 0xFF};
-
+// Registry API function pointer types
 using RegOpenKeyExA_t = LSTATUS(WINAPI*)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
+using RegOpenKeyExW_t = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
 using RegCreateKeyExA_t = LSTATUS(WINAPI*)(HKEY, LPCSTR, DWORD, LPSTR, DWORD, REGSAM,
                                            const LPSECURITY_ATTRIBUTES, PHKEY, LPDWORD);
+using RegCreateKeyExW_t = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, LPWSTR, DWORD, REGSAM,
+                                           const LPSECURITY_ATTRIBUTES, PHKEY, LPDWORD);
 using RegQueryValueExA_t = LSTATUS(WINAPI*)(HKEY, LPCSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+using RegQueryValueExW_t = LSTATUS(WINAPI*)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
 using RegSetValueExA_t = LSTATUS(WINAPI*)(HKEY, LPCSTR, DWORD, DWORD, const BYTE*, DWORD);
+using RegSetValueExW_t = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, DWORD, const BYTE*, DWORD);
 using RegCloseKey_t = LSTATUS(WINAPI*)(HKEY);
 
-RegOpenKeyExA_t g_origRegOpenKeyExA = nullptr;
-RegCreateKeyExA_t g_origRegCreateKeyExA = nullptr;
-RegQueryValueExA_t g_origRegQueryValueExA = nullptr;
-RegSetValueExA_t g_origRegSetValueExA = nullptr;
-RegCloseKey_t g_origRegCloseKey = nullptr;
+// Shell folder API function pointer types
+using SHGetFolderPathA_t = HRESULT(WINAPI*)(HWND, int, HANDLE, DWORD, LPSTR);
+using SHGetFolderPathW_t = HRESULT(WINAPI*)(HWND, int, HANDLE, DWORD, LPWSTR);
+using SHGetSpecialFolderPathA_t = BOOL(WINAPI*)(HWND, LPSTR, int, BOOL);
+using SHGetSpecialFolderPathW_t = BOOL(WINAPI*)(HWND, LPWSTR, int, BOOL);
+using SHGetKnownFolderPath_t = HRESULT(WINAPI*)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR*);
+
+// Loader API function pointer type
+using LoadLibraryExW_t = HMODULE(WINAPI*)(LPCWSTR, HANDLE, DWORD);
+
+// Per-slot trampolines so distinct target addresses (if a DLL wraps rather than forwards)
+// never overwrite each other's trampoline pointer.
+template <int Slot>
+struct RegTrampolines {
+    static inline RegOpenKeyExA_t openA = nullptr;
+    static inline RegOpenKeyExW_t openW = nullptr;
+    static inline RegCreateKeyExA_t createA = nullptr;
+    static inline RegCreateKeyExW_t createW = nullptr;
+    static inline RegQueryValueExA_t queryA = nullptr;
+    static inline RegQueryValueExW_t queryW = nullptr;
+    static inline RegSetValueExA_t setA = nullptr;
+    static inline RegSetValueExW_t setW = nullptr;
+    static inline RegCloseKey_t closeKey = nullptr;
+};
+
+template <int Slot>
+struct ShellTrampolines {
+    static inline SHGetFolderPathA_t getFolderPathA = nullptr;
+    static inline SHGetFolderPathW_t getFolderPathW = nullptr;
+    static inline SHGetSpecialFolderPathA_t getSpecialFolderPathA = nullptr;
+    static inline SHGetSpecialFolderPathW_t getSpecialFolderPathW = nullptr;
+    static inline SHGetKnownFolderPath_t getKnownFolderPath = nullptr;
+};
+
+LoadLibraryExW_t g_origLoadLibraryExW = nullptr;
 
 std::string g_exeDir;
 std::string g_iniPath;
+std::string g_userdataDirA;
+std::wstring g_userdataDirW;
 
 std::mutex g_keyMutex;
 std::unordered_map<HKEY, std::string> g_virtualKeys;
 uintptr_t g_nextVirtualHandle = 0x7A100001; // Odd values never collide with real kernel HKEYs
+
+std::mutex g_hookMutex;
+std::unordered_set<void*> g_hookedTargets;
+bool g_minHookInitialized = false;
+std::atomic<bool> g_shellHooksInstalled{false};
+
+thread_local bool t_inRegistryHook = false;
+thread_local bool t_inLoadLibraryHook = false;
+
+struct ScopedBoolGuard {
+    bool& flag;
+    explicit ScopedBoolGuard(bool& f) : flag(f) { flag = true; }
+    ~ScopedBoolGuard() { flag = false; }
+    ScopedBoolGuard(const ScopedBoolGuard&) = delete;
+    ScopedBoolGuard& operator=(const ScopedBoolGuard&) = delete;
+};
+
+std::string WideToAnsi(std::wstring_view wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    int needed = WideCharToMultiByte(CP_ACP, 0, wide.data(), static_cast<int>(wide.size()),
+                                     nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_ACP, 0, wide.data(), static_cast<int>(wide.size()),
+                        out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::string WideToAnsi(LPCWSTR wide) {
+    if (!wide || wide[0] == L'\0') {
+        return {};
+    }
+    return WideToAnsi(std::wstring_view(wide));
+}
+
+std::wstring AnsiToWide(std::string_view ansi) {
+    if (ansi.empty()) {
+        return {};
+    }
+    int needed = MultiByteToWideChar(CP_ACP, 0, ansi.data(), static_cast<int>(ansi.size()),
+                                     nullptr, 0);
+    if (needed <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, ansi.data(), static_cast<int>(ansi.size()),
+                        out.data(), needed);
+    return out;
+}
 
 std::string TrimSlashes(std::string_view s) {
     while (!s.empty() && (s.front() == '\\' || s.front() == '/')) {
@@ -89,8 +182,8 @@ bool TryGetRootHiveName(HKEY hKey, std::string& outHive) {
     return false;
 }
 
-bool ResolveVirtualSection(HKEY hKey, LPCSTR lpSubKey, std::string& outSection) {
-    std::string sub = lpSubKey ? TrimSlashes(lpSubKey) : std::string();
+bool ResolveVirtualSection(HKEY hKey, std::string_view subKey, std::string& outSection) {
+    std::string sub = TrimSlashes(subKey);
 
     {
         std::lock_guard<std::mutex> lock(g_keyMutex);
@@ -160,6 +253,12 @@ void EnsureDefaultIniExists() {
     }
 }
 
+void EnsureUserdataDirExists() {
+    if (!g_userdataDirW.empty()) {
+        CreateDirectoryW(g_userdataDirW.c_str(), nullptr);
+    }
+}
+
 int HexNibble(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -202,46 +301,15 @@ std::string EncodeHexBytes(const BYTE* data, DWORD size) {
     return out;
 }
 
-LSTATUS WINAPI HookedRegOpenKeyExA(HKEY hKey, LPCSTR lpSubKey, DWORD ulOptions,
-                                   REGSAM samDesired, PHKEY phkResult) {
-    std::string section;
-    if (ResolveVirtualSection(hKey, lpSubKey, section)) {
-        if (!phkResult) {
-            return ERROR_INVALID_PARAMETER;
-        }
-        *phkResult = AllocateVirtualKey(section);
-        return ERROR_SUCCESS;
-    }
-    return g_origRegOpenKeyExA(hKey, lpSubKey, ulOptions, samDesired, phkResult);
-}
-
-LSTATUS WINAPI HookedRegCreateKeyExA(HKEY hKey, LPCSTR lpSubKey, DWORD Reserved, LPSTR lpClass,
-                                     DWORD dwOptions, REGSAM samDesired,
-                                     const LPSECURITY_ATTRIBUTES lpSecurityAttributes,
-                                     PHKEY phkResult, LPDWORD lpdwDisposition) {
-    std::string section;
-    if (ResolveVirtualSection(hKey, lpSubKey, section)) {
-        if (!phkResult) {
-            return ERROR_INVALID_PARAMETER;
-        }
-        *phkResult = AllocateVirtualKey(section);
-        if (lpdwDisposition) {
-            *lpdwDisposition = REG_OPENED_EXISTING_KEY;
-        }
-        return ERROR_SUCCESS;
-    }
-    return g_origRegCreateKeyExA(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired,
-                                 lpSecurityAttributes, phkResult, lpdwDisposition);
-}
-
-LSTATUS WINAPI HookedRegQueryValueExA(HKEY hKey, LPCSTR lpValueName, LPDWORD lpReserved,
-                                      LPDWORD lpType, LPBYTE lpData, LPDWORD lpcbData) {
-    std::string section;
-    if (!LookupVirtualKey(hKey, section)) {
-        return g_origRegQueryValueExA(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData);
+// Shared INI query helper used by both RegQueryValueExA and RegQueryValueExW.
+// Caller must hold t_inRegistryHook = true and must NOT hold g_keyMutex.
+LSTATUS QueryVirtualValue(const std::string& section, const std::string& valueName, bool isWide,
+                          LPDWORD lpType, LPBYTE lpData, LPDWORD lpcbData) {
+    if (lpData && !lpcbData) {
+        return ERROR_INVALID_PARAMETER;
     }
 
-    const char* keyName = (lpValueName && lpValueName[0] != '\0') ? lpValueName : "(Default)";
+    const char* keyName = !valueName.empty() ? valueName.c_str() : "(Default)";
     std::string raw(4096, '\0');
     DWORD len = GetPrivateProfileStringA(section.c_str(), keyName, kMissingSentinel, raw.data(),
                                          static_cast<DWORD>(raw.size()), g_iniPath.c_str());
@@ -265,8 +333,8 @@ LSTATUS WINAPI HookedRegQueryValueExA(HKEY hKey, LPCSTR lpValueName, LPDWORD lpR
             *lpType = REG_DWORD;
         }
         if (lpData) {
-            if (!lpcbData || *lpcbData < sizeof(DWORD)) {
-                if (lpcbData) *lpcbData = sizeof(DWORD);
+            if (*lpcbData < sizeof(DWORD)) {
+                *lpcbData = sizeof(DWORD);
                 return ERROR_MORE_DATA;
             }
             std::memcpy(lpData, &value, sizeof(DWORD));
@@ -287,8 +355,8 @@ LSTATUS WINAPI HookedRegQueryValueExA(HKEY hKey, LPCSTR lpValueName, LPDWORD lpR
         }
         DWORD needed = static_cast<DWORD>(bytes.size());
         if (lpData) {
-            if (!lpcbData || *lpcbData < needed) {
-                if (lpcbData) *lpcbData = needed;
+            if (*lpcbData < needed) {
+                *lpcbData = needed;
                 return ERROR_MORE_DATA;
             }
             if (needed > 0) {
@@ -301,14 +369,30 @@ LSTATUS WINAPI HookedRegQueryValueExA(HKEY hKey, LPCSTR lpValueName, LPDWORD lpR
         return ERROR_SUCCESS;
     }
 
-    // Default: REG_SZ (null-terminated ASCII string)
+    // Default: REG_SZ (null-terminated ANSI or UTF-16 string)
     if (lpType) {
         *lpType = REG_SZ;
     }
+    if (isWide) {
+        std::wstring wide = AnsiToWide(raw);
+        DWORD needed = static_cast<DWORD>((wide.size() + 1) * sizeof(wchar_t));
+        if (lpData) {
+            if (*lpcbData < needed) {
+                *lpcbData = needed;
+                return ERROR_MORE_DATA;
+            }
+            std::memcpy(lpData, wide.c_str(), needed);
+        }
+        if (lpcbData) {
+            *lpcbData = needed;
+        }
+        return ERROR_SUCCESS;
+    }
+
     DWORD needed = static_cast<DWORD>(raw.size() + 1);
     if (lpData) {
-        if (!lpcbData || *lpcbData < needed) {
-            if (lpcbData) *lpcbData = needed;
+        if (*lpcbData < needed) {
+            *lpcbData = needed;
             return ERROR_MORE_DATA;
         }
         std::memcpy(lpData, raw.c_str(), needed);
@@ -319,14 +403,11 @@ LSTATUS WINAPI HookedRegQueryValueExA(HKEY hKey, LPCSTR lpValueName, LPDWORD lpR
     return ERROR_SUCCESS;
 }
 
-LSTATUS WINAPI HookedRegSetValueExA(HKEY hKey, LPCSTR lpValueName, DWORD Reserved, DWORD dwType,
-                                    const BYTE* lpData, DWORD cbData) {
-    std::string section;
-    if (!LookupVirtualKey(hKey, section)) {
-        return g_origRegSetValueExA(hKey, lpValueName, Reserved, dwType, lpData, cbData);
-    }
-
-    const char* keyName = (lpValueName && lpValueName[0] != '\0') ? lpValueName : "(Default)";
+// Shared INI write helper used by both RegSetValueExA and RegSetValueExW.
+// Caller must hold t_inRegistryHook = true and must NOT hold g_keyMutex.
+LSTATUS SetVirtualValue(const std::string& section, const std::string& valueName, bool isWide,
+                        DWORD dwType, const BYTE* lpData, DWORD cbData) {
+    const char* keyName = !valueName.empty() ? valueName.c_str() : "(Default)";
     std::string encoded;
 
     if (dwType == REG_DWORD) {
@@ -341,7 +422,18 @@ LSTATUS WINAPI HookedRegSetValueExA(HKEY hKey, LPCSTR lpValueName, DWORD Reserve
         encoded = (lpData && cbData > 0) ? EncodeHexBytes(lpData, cbData) : "hex:";
     } else {
         // REG_SZ / REG_EXPAND_SZ
-        if (lpData && cbData > 0) {
+        if (isWide) {
+            if (lpData && cbData >= sizeof(wchar_t)) {
+                size_t wcharCount = cbData / sizeof(wchar_t);
+                std::wstring wide(wcharCount, L'\0');
+                std::memcpy(wide.data(), lpData, wcharCount * sizeof(wchar_t));
+                size_t nullPos = wide.find(L'\0');
+                if (nullPos != std::wstring::npos) {
+                    wide.resize(nullPos);
+                }
+                encoded = WideToAnsi(wide);
+            }
+        } else if (lpData && cbData > 0) {
             const char* str = reinterpret_cast<const char*>(lpData);
             size_t len = strnlen(str, cbData);
             encoded.assign(str, len);
@@ -354,7 +446,171 @@ LSTATUS WINAPI HookedRegSetValueExA(HKEY hKey, LPCSTR lpValueName, DWORD Reserve
     return ERROR_SUCCESS;
 }
 
+// ============================================================================
+// Registry Detours (Slot 0 = KERNELBASE, Slot 1 = ADVAPI32 fallback if distinct)
+// ============================================================================
+
+template <int Slot>
+LSTATUS WINAPI HookedRegOpenKeyExA(HKEY hKey, LPCSTR lpSubKey, DWORD ulOptions,
+                                   REGSAM samDesired, PHKEY phkResult) {
+    if (t_inRegistryHook) {
+        return RegTrampolines<Slot>::openA(hKey, lpSubKey, ulOptions, samDesired, phkResult);
+    }
+    std::string section;
+    if (ResolveVirtualSection(hKey, lpSubKey ? std::string_view(lpSubKey) : std::string_view{},
+                              section)) {
+        if (!phkResult) {
+            return ERROR_INVALID_PARAMETER;
+        }
+        *phkResult = AllocateVirtualKey(section);
+        return ERROR_SUCCESS;
+    }
+    return RegTrampolines<Slot>::openA(hKey, lpSubKey, ulOptions, samDesired, phkResult);
+}
+
+template <int Slot>
+LSTATUS WINAPI HookedRegOpenKeyExW(HKEY hKey, LPCWSTR lpSubKey, DWORD ulOptions,
+                                   REGSAM samDesired, PHKEY phkResult) {
+    if (t_inRegistryHook) {
+        return RegTrampolines<Slot>::openW(hKey, lpSubKey, ulOptions, samDesired, phkResult);
+    }
+    std::string subAnsi = WideToAnsi(lpSubKey);
+    std::string section;
+    if (ResolveVirtualSection(hKey, subAnsi, section)) {
+        if (!phkResult) {
+            return ERROR_INVALID_PARAMETER;
+        }
+        *phkResult = AllocateVirtualKey(section);
+        return ERROR_SUCCESS;
+    }
+    return RegTrampolines<Slot>::openW(hKey, lpSubKey, ulOptions, samDesired, phkResult);
+}
+
+template <int Slot>
+LSTATUS WINAPI HookedRegCreateKeyExA(HKEY hKey, LPCSTR lpSubKey, DWORD Reserved, LPSTR lpClass,
+                                     DWORD dwOptions, REGSAM samDesired,
+                                     const LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+                                     PHKEY phkResult, LPDWORD lpdwDisposition) {
+    if (t_inRegistryHook) {
+        return RegTrampolines<Slot>::createA(hKey, lpSubKey, Reserved, lpClass, dwOptions,
+                                             samDesired, lpSecurityAttributes, phkResult,
+                                             lpdwDisposition);
+    }
+    std::string section;
+    if (ResolveVirtualSection(hKey, lpSubKey ? std::string_view(lpSubKey) : std::string_view{},
+                              section)) {
+        if (!phkResult) {
+            return ERROR_INVALID_PARAMETER;
+        }
+        *phkResult = AllocateVirtualKey(section);
+        if (lpdwDisposition) {
+            *lpdwDisposition = REG_OPENED_EXISTING_KEY;
+        }
+        return ERROR_SUCCESS;
+    }
+    return RegTrampolines<Slot>::createA(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired,
+                                         lpSecurityAttributes, phkResult, lpdwDisposition);
+}
+
+template <int Slot>
+LSTATUS WINAPI HookedRegCreateKeyExW(HKEY hKey, LPCWSTR lpSubKey, DWORD Reserved, LPWSTR lpClass,
+                                     DWORD dwOptions, REGSAM samDesired,
+                                     const LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+                                     PHKEY phkResult, LPDWORD lpdwDisposition) {
+    if (t_inRegistryHook) {
+        return RegTrampolines<Slot>::createW(hKey, lpSubKey, Reserved, lpClass, dwOptions,
+                                             samDesired, lpSecurityAttributes, phkResult,
+                                             lpdwDisposition);
+    }
+    std::string subAnsi = WideToAnsi(lpSubKey);
+    std::string section;
+    if (ResolveVirtualSection(hKey, subAnsi, section)) {
+        if (!phkResult) {
+            return ERROR_INVALID_PARAMETER;
+        }
+        *phkResult = AllocateVirtualKey(section);
+        if (lpdwDisposition) {
+            *lpdwDisposition = REG_OPENED_EXISTING_KEY;
+        }
+        return ERROR_SUCCESS;
+    }
+    return RegTrampolines<Slot>::createW(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired,
+                                         lpSecurityAttributes, phkResult, lpdwDisposition);
+}
+
+template <int Slot>
+LSTATUS WINAPI HookedRegQueryValueExA(HKEY hKey, LPCSTR lpValueName, LPDWORD lpReserved,
+                                      LPDWORD lpType, LPBYTE lpData, LPDWORD lpcbData) {
+    if (t_inRegistryHook) {
+        return RegTrampolines<Slot>::queryA(hKey, lpValueName, lpReserved, lpType, lpData,
+                                            lpcbData);
+    }
+    std::string section;
+    if (!LookupVirtualKey(hKey, section)) {
+        return RegTrampolines<Slot>::queryA(hKey, lpValueName, lpReserved, lpType, lpData,
+                                            lpcbData);
+    }
+
+    ScopedBoolGuard guard(t_inRegistryHook);
+    std::string valueName = lpValueName ? std::string(lpValueName) : std::string();
+    return QueryVirtualValue(section, valueName, false, lpType, lpData, lpcbData);
+}
+
+template <int Slot>
+LSTATUS WINAPI HookedRegQueryValueExW(HKEY hKey, LPCWSTR lpValueName, LPDWORD lpReserved,
+                                      LPDWORD lpType, LPBYTE lpData, LPDWORD lpcbData) {
+    if (t_inRegistryHook) {
+        return RegTrampolines<Slot>::queryW(hKey, lpValueName, lpReserved, lpType, lpData,
+                                            lpcbData);
+    }
+    std::string section;
+    if (!LookupVirtualKey(hKey, section)) {
+        return RegTrampolines<Slot>::queryW(hKey, lpValueName, lpReserved, lpType, lpData,
+                                            lpcbData);
+    }
+
+    ScopedBoolGuard guard(t_inRegistryHook);
+    std::string valueName = WideToAnsi(lpValueName);
+    return QueryVirtualValue(section, valueName, true, lpType, lpData, lpcbData);
+}
+
+template <int Slot>
+LSTATUS WINAPI HookedRegSetValueExA(HKEY hKey, LPCSTR lpValueName, DWORD Reserved, DWORD dwType,
+                                    const BYTE* lpData, DWORD cbData) {
+    if (t_inRegistryHook) {
+        return RegTrampolines<Slot>::setA(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+    }
+    std::string section;
+    if (!LookupVirtualKey(hKey, section)) {
+        return RegTrampolines<Slot>::setA(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+    }
+
+    ScopedBoolGuard guard(t_inRegistryHook);
+    std::string valueName = lpValueName ? std::string(lpValueName) : std::string();
+    return SetVirtualValue(section, valueName, false, dwType, lpData, cbData);
+}
+
+template <int Slot>
+LSTATUS WINAPI HookedRegSetValueExW(HKEY hKey, LPCWSTR lpValueName, DWORD Reserved, DWORD dwType,
+                                    const BYTE* lpData, DWORD cbData) {
+    if (t_inRegistryHook) {
+        return RegTrampolines<Slot>::setW(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+    }
+    std::string section;
+    if (!LookupVirtualKey(hKey, section)) {
+        return RegTrampolines<Slot>::setW(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+    }
+
+    ScopedBoolGuard guard(t_inRegistryHook);
+    std::string valueName = WideToAnsi(lpValueName);
+    return SetVirtualValue(section, valueName, true, dwType, lpData, cbData);
+}
+
+template <int Slot>
 LSTATUS WINAPI HookedRegCloseKey(HKEY hKey) {
+    if (t_inRegistryHook) {
+        return RegTrampolines<Slot>::closeKey(hKey);
+    }
     {
         std::lock_guard<std::mutex> lock(g_keyMutex);
         auto it = g_virtualKeys.find(hKey);
@@ -363,147 +619,214 @@ LSTATUS WINAPI HookedRegCloseKey(HKEY hKey) {
             return ERROR_SUCCESS;
         }
     }
-    return g_origRegCloseKey(hKey);
+    return RegTrampolines<Slot>::closeKey(hKey);
 }
 
-bool PatchIatEntry(HMODULE module, const char* targetDll, const char* targetFunc,
-                   void* hookFunc, void** outOriginal) {
-    auto* base = reinterpret_cast<uint8_t*>(module);
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
-        return false;
-    }
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) {
-        return false;
-    }
+// ============================================================================
+// Shell Folder Detours (Slot 0 = SHELL32, Slot 1 = SHFOLDER fallback if distinct)
+// ============================================================================
 
-    auto& importDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (importDir.VirtualAddress == 0 || importDir.Size == 0) {
-        return false;
-    }
-
-    auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + importDir.VirtualAddress);
-    for (; desc->Name != 0; ++desc) {
-        const char* dllName = reinterpret_cast<const char*>(base + desc->Name);
-        if (_stricmp(dllName, targetDll) != 0) {
-            continue;
+template <int Slot>
+HRESULT WINAPI HookedSHGetFolderPathA(HWND hwnd, int csidl, HANDLE hToken, DWORD dwFlags,
+                                      LPSTR pszPath) {
+    if ((csidl & 0xFF) == CSIDL_PERSONAL) {
+        if (!pszPath) {
+            return E_INVALIDARG;
         }
+        EnsureUserdataDirExists();
+        lstrcpynA(pszPath, g_userdataDirA.c_str(), MAX_PATH);
+        return S_OK;
+    }
+    return ShellTrampolines<Slot>::getFolderPathA(hwnd, csidl, hToken, dwFlags, pszPath);
+}
 
-        auto* origThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(
-            base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
-        auto* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + desc->FirstThunk);
-
-        for (; origThunk->u1.AddressOfData != 0; ++origThunk, ++iatThunk) {
-            if (IMAGE_SNAP_BY_ORDINAL(origThunk->u1.Ordinal)) {
-                continue;
-            }
-            auto* importByName =
-                reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + origThunk->u1.AddressOfData);
-            if (std::strcmp(reinterpret_cast<const char*>(importByName->Name), targetFunc) != 0) {
-                continue;
-            }
-
-            DWORD oldProtect = 0;
-            if (!VirtualProtect(&iatThunk->u1.Function, sizeof(uintptr_t), PAGE_READWRITE,
-                                &oldProtect)) {
-                return false;
-            }
-            if (outOriginal && !*outOriginal) {
-                *outOriginal = reinterpret_cast<void*>(iatThunk->u1.Function);
-            }
-            iatThunk->u1.Function = reinterpret_cast<uintptr_t>(hookFunc);
-            DWORD dummy = 0;
-            VirtualProtect(&iatThunk->u1.Function, sizeof(uintptr_t), oldProtect, &dummy);
-            return true;
+template <int Slot>
+HRESULT WINAPI HookedSHGetFolderPathW(HWND hwnd, int csidl, HANDLE hToken, DWORD dwFlags,
+                                      LPWSTR pszPath) {
+    if ((csidl & 0xFF) == CSIDL_PERSONAL) {
+        if (!pszPath) {
+            return E_INVALIDARG;
         }
+        EnsureUserdataDirExists();
+        lstrcpynW(pszPath, g_userdataDirW.c_str(), MAX_PATH);
+        return S_OK;
+    }
+    return ShellTrampolines<Slot>::getFolderPathW(hwnd, csidl, hToken, dwFlags, pszPath);
+}
+
+template <int Slot>
+BOOL WINAPI HookedSHGetSpecialFolderPathA(HWND hwnd, LPSTR pszPath, int csidl, BOOL fCreate) {
+    if ((csidl & 0xFF) == CSIDL_PERSONAL) {
+        if (!pszPath) {
+            return FALSE;
+        }
+        EnsureUserdataDirExists();
+        lstrcpynA(pszPath, g_userdataDirA.c_str(), MAX_PATH);
+        return TRUE;
+    }
+    return ShellTrampolines<Slot>::getSpecialFolderPathA(hwnd, pszPath, csidl, fCreate);
+}
+
+template <int Slot>
+BOOL WINAPI HookedSHGetSpecialFolderPathW(HWND hwnd, LPWSTR pszPath, int csidl, BOOL fCreate) {
+    if ((csidl & 0xFF) == CSIDL_PERSONAL) {
+        if (!pszPath) {
+            return FALSE;
+        }
+        EnsureUserdataDirExists();
+        lstrcpynW(pszPath, g_userdataDirW.c_str(), MAX_PATH);
+        return TRUE;
+    }
+    return ShellTrampolines<Slot>::getSpecialFolderPathW(hwnd, pszPath, csidl, fCreate);
+}
+
+template <int Slot>
+HRESULT WINAPI HookedSHGetKnownFolderPath(REFKNOWNFOLDERID rfid, DWORD dwFlags, HANDLE hToken,
+                                          PWSTR* ppszPath) {
+    if (IsEqualGUID(rfid, FOLDERID_Documents)) {
+        if (!ppszPath) {
+            return E_INVALIDARG;
+        }
+        EnsureUserdataDirExists();
+        const size_t bytes = (g_userdataDirW.size() + 1) * sizeof(wchar_t);
+        auto* out = static_cast<PWSTR>(CoTaskMemAlloc(bytes));
+        if (!out) {
+            *ppszPath = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        std::memcpy(out, g_userdataDirW.c_str(), bytes);
+        *ppszPath = out;
+        return S_OK;
+    }
+    return ShellTrampolines<Slot>::getKnownFolderPath(rfid, dwFlags, hToken, ppszPath);
+}
+
+// ============================================================================
+// Hook Installation & Deduplication Helpers
+// ============================================================================
+
+// Must be called with g_hookMutex held.
+template <typename FnPtr>
+bool HookExportLocked(HMODULE module, const char* exportName, FnPtr detour, FnPtr* outOrig) {
+    if (!module) {
+        return false;
+    }
+    void* target = reinterpret_cast<void*>(GetProcAddress(module, exportName));
+    if (!target) {
+        return false;
+    }
+    if (!g_hookedTargets.insert(target).second) {
+        return false; // Already hooked (e.g., forwarded export resolved to same address)
+    }
+
+    if (MH_CreateHook(target, reinterpret_cast<void*>(detour),
+                      reinterpret_cast<void**>(outOrig)) != MH_OK) {
+        g_hookedTargets.erase(target);
+        return false;
+    }
+    if (MH_EnableHook(target) != MH_OK) {
+        MH_RemoveHook(target);
+        g_hookedTargets.erase(target);
+        *outOrig = nullptr;
+        return false;
+    }
+    return true;
+}
+
+template <int Slot>
+void InstallRegistryHooksForModuleLocked(HMODULE mod) {
+    if (!mod) {
+        return;
+    }
+    HookExportLocked(mod, "RegOpenKeyExA", &HookedRegOpenKeyExA<Slot>, &RegTrampolines<Slot>::openA);
+    HookExportLocked(mod, "RegOpenKeyExW", &HookedRegOpenKeyExW<Slot>, &RegTrampolines<Slot>::openW);
+    HookExportLocked(mod, "RegCreateKeyExA", &HookedRegCreateKeyExA<Slot>,
+                     &RegTrampolines<Slot>::createA);
+    HookExportLocked(mod, "RegCreateKeyExW", &HookedRegCreateKeyExW<Slot>,
+                     &RegTrampolines<Slot>::createW);
+    HookExportLocked(mod, "RegQueryValueExA", &HookedRegQueryValueExA<Slot>,
+                     &RegTrampolines<Slot>::queryA);
+    HookExportLocked(mod, "RegQueryValueExW", &HookedRegQueryValueExW<Slot>,
+                     &RegTrampolines<Slot>::queryW);
+    HookExportLocked(mod, "RegSetValueExA", &HookedRegSetValueExA<Slot>, &RegTrampolines<Slot>::setA);
+    HookExportLocked(mod, "RegSetValueExW", &HookedRegSetValueExW<Slot>, &RegTrampolines<Slot>::setW);
+    HookExportLocked(mod, "RegCloseKey", &HookedRegCloseKey<Slot>, &RegTrampolines<Slot>::closeKey);
+}
+
+template <int Slot>
+void InstallShellHooksForModuleLocked(HMODULE mod) {
+    if (!mod) {
+        return;
+    }
+    HookExportLocked(mod, "SHGetFolderPathA", &HookedSHGetFolderPathA<Slot>,
+                     &ShellTrampolines<Slot>::getFolderPathA);
+    HookExportLocked(mod, "SHGetFolderPathW", &HookedSHGetFolderPathW<Slot>,
+                     &ShellTrampolines<Slot>::getFolderPathW);
+    HookExportLocked(mod, "SHGetSpecialFolderPathA", &HookedSHGetSpecialFolderPathA<Slot>,
+                     &ShellTrampolines<Slot>::getSpecialFolderPathA);
+    HookExportLocked(mod, "SHGetSpecialFolderPathW", &HookedSHGetSpecialFolderPathW<Slot>,
+                     &ShellTrampolines<Slot>::getSpecialFolderPathW);
+    HookExportLocked(mod, "SHGetKnownFolderPath", &HookedSHGetKnownFolderPath<Slot>,
+                     &ShellTrampolines<Slot>::getKnownFolderPath);
+}
+
+// Installs Shell hooks for any currently loaded SHELL32 / SHFOLDER modules.
+// Returns true once SHELL32.dll is mapped and hooked.
+bool TryInstallShellHooksLocked() {
+    HMODULE shell32 = GetModuleHandleW(L"SHELL32.dll");
+    HMODULE shfolder = GetModuleHandleW(L"SHFOLDER.dll");
+
+    if (shell32) {
+        InstallShellHooksForModuleLocked<0>(shell32);
+    }
+    if (shfolder) {
+        InstallShellHooksForModuleLocked<1>(shfolder);
+    }
+
+    if (shell32) {
+        g_shellHooksInstalled.store(true, std::memory_order_release);
+        return true;
     }
     return false;
 }
 
-bool TryGetCliPathArg(std::string& outPath) {
-    const char* cmdLine = GetCommandLineA();
-    if (!cmdLine) {
-        return false;
-    }
-
-    std::vector<std::string> args;
-    const char* p = cmdLine;
-    while (*p) {
-        while (*p == ' ' || *p == '\t') {
-            ++p;
-        }
-        if (!*p) {
-            break;
-        }
-        std::string token;
-        bool inQuotes = false;
-        while (*p) {
-            if (*p == '"') {
-                inQuotes = !inQuotes;
-                ++p;
-            } else if (!inQuotes && (*p == ' ' || *p == '\t')) {
-                break;
-            } else {
-                token.push_back(*p++);
+HMODULE WINAPI HookedLoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
+    HMODULE result = g_origLoadLibraryExW(lpLibFileName, hFile, dwFlags);
+    if (result && !t_inLoadLibraryHook && !g_shellHooksInstalled.load(std::memory_order_acquire)) {
+        if (GetModuleHandleW(L"SHELL32.dll") || GetModuleHandleW(L"SHFOLDER.dll")) {
+            ScopedBoolGuard guard(t_inLoadLibraryHook);
+            std::lock_guard<std::mutex> lock(g_hookMutex);
+            if (!g_shellHooksInstalled.load(std::memory_order_relaxed)) {
+                TryInstallShellHooksLocked();
             }
         }
-        args.push_back(std::move(token));
     }
-
-    for (size_t i = 1; i + 1 < args.size(); ++i) {
-        if (_stricmp(args[i].c_str(), "-path") == 0 && !args[i + 1].empty()) {
-            outPath = args[i + 1];
-            return true;
-        }
-    }
-    return false;
-}
-
-void __cdecl ResolvePortableProfilePath() {
-    auto* haloProfileBuf = reinterpret_cast<char*>(kProfilePathBufferVA);
-    std::string targetPath;
-    if (!TryGetCliPathArg(targetPath)) {
-        targetPath = g_exeDir + "\\userdata";
-        CreateDirectoryA(targetPath.c_str(), nullptr);
-    }
-
-    std::memset(haloProfileBuf, 0, MAX_PATH);
-    lstrcpynA(haloProfileBuf, targetPath.c_str(), MAX_PATH);
-}
-
-void InstallProfilePathHook() {
-    auto* callSite = reinterpret_cast<uint8_t*>(kProfilePathCallSiteVA);
-    if (std::memcmp(callSite, kExpectedCallBytes, sizeof(kExpectedCallBytes)) != 0) {
-        return;
-    }
-
-    DWORD oldProtect = 0;
-    if (!VirtualProtect(callSite, 5, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        return;
-    }
-
-    intptr_t relOffset = reinterpret_cast<intptr_t>(&ResolvePortableProfilePath) -
-                         static_cast<intptr_t>(kProfilePathCallSiteVA + 5);
-    callSite[0] = 0xE8; // CALL rel32
-    std::memcpy(callSite + 1, &relOffset, 4);
-
-    DWORD dummy = 0;
-    VirtualProtect(callSite, 5, oldProtect, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), callSite, 5);
+    return result;
 }
 
 void InitPaths() {
-    char exePath[MAX_PATH] = {};
-    DWORD len = GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
+    char exePathA[MAX_PATH] = {};
+    DWORD lenA = GetModuleFileNameA(nullptr, exePathA, MAX_PATH);
+    if (lenA == 0 || lenA >= MAX_PATH) {
         g_exeDir = ".";
     } else {
-        std::string full(exePath, len);
+        std::string full(exePathA, lenA);
         size_t slash = full.find_last_of("\\/");
         g_exeDir = (slash != std::string::npos) ? full.substr(0, slash) : ".";
     }
     g_iniPath = g_exeDir + "\\halo_portable.ini";
+    g_userdataDirA = g_exeDir + "\\userdata";
+
+    wchar_t exePathW[MAX_PATH] = {};
+    DWORD lenW = GetModuleFileNameW(nullptr, exePathW, MAX_PATH);
+    if (lenW == 0 || lenW >= MAX_PATH) {
+        g_userdataDirW = L".\\userdata";
+    } else {
+        std::wstring fullW(exePathW, lenW);
+        size_t slash = fullW.find_last_of(L"\\/");
+        std::wstring dirW = (slash != std::wstring::npos) ? fullW.substr(0, slash) : L".";
+        g_userdataDirW = dirW + L"\\userdata";
+    }
 }
 
 } // namespace
@@ -512,33 +835,52 @@ void InstallHooks() {
     InitPaths();
     EnsureDefaultIniExists();
 
-    HMODULE mainMod = GetModuleHandleA(nullptr);
-    if (!mainMod) {
+    std::lock_guard<std::mutex> lock(g_hookMutex);
+    if (g_minHookInitialized) {
         return;
     }
 
-    PatchIatEntry(mainMod, "ADVAPI32.dll", "RegOpenKeyExA",
-                  reinterpret_cast<void*>(&HookedRegOpenKeyExA),
-                  reinterpret_cast<void**>(&g_origRegOpenKeyExA));
-    PatchIatEntry(mainMod, "ADVAPI32.dll", "RegCreateKeyExA",
-                  reinterpret_cast<void*>(&HookedRegCreateKeyExA),
-                  reinterpret_cast<void**>(&g_origRegCreateKeyExA));
-    PatchIatEntry(mainMod, "ADVAPI32.dll", "RegQueryValueExA",
-                  reinterpret_cast<void*>(&HookedRegQueryValueExA),
-                  reinterpret_cast<void**>(&g_origRegQueryValueExA));
-    PatchIatEntry(mainMod, "ADVAPI32.dll", "RegSetValueExA",
-                  reinterpret_cast<void*>(&HookedRegSetValueExA),
-                  reinterpret_cast<void**>(&g_origRegSetValueExA));
-    PatchIatEntry(mainMod, "ADVAPI32.dll", "RegCloseKey",
-                  reinterpret_cast<void*>(&HookedRegCloseKey),
-                  reinterpret_cast<void**>(&g_origRegCloseKey));
+    if (MH_Initialize() != MH_OK) {
+        return;
+    }
+    g_minHookInitialized = true;
 
-    InstallProfilePathHook();
+    // 1. Hook registry APIs process-wide (KERNELBASE first, then ADVAPI32 if distinct).
+    HMODULE kernelBase = GetModuleHandleW(L"KERNELBASE.dll");
+    HMODULE advapi32 = GetModuleHandleW(L"ADVAPI32.dll");
+    InstallRegistryHooksForModuleLocked<0>(kernelBase);
+    InstallRegistryHooksForModuleLocked<1>(advapi32);
+
+    // 2. Hook Shell folder APIs if already loaded; otherwise install a loader-lock-safe
+    //    delayed hook on KERNELBASE!LoadLibraryExW to catch SHELL32/SHFOLDER on load.
+    if (!TryInstallShellHooksLocked()) {
+        HMODULE loaderMod = kernelBase ? kernelBase : GetModuleHandleW(L"KERNEL32.dll");
+        HookExportLocked(loaderMod, "LoadLibraryExW", &HookedLoadLibraryExW, &g_origLoadLibraryExW);
+    }
 }
 
-void ShutdownHooks() {
-    std::lock_guard<std::mutex> lock(g_keyMutex);
-    g_virtualKeys.clear();
+void ShutdownHooks(bool processTerminating) {
+    if (processTerminating) {
+        // Process is exiting: other threads may already be terminated by the OS.
+        // Skip MH_Uninitialize() to avoid loader-lock / thread-suspension hangs or crashes.
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_hookMutex);
+        if (g_minHookInitialized) {
+            MH_DisableHook(MH_ALL_HOOKS);
+            MH_Uninitialize();
+            g_minHookInitialized = false;
+        }
+        g_hookedTargets.clear();
+        g_shellHooksInstalled.store(false, std::memory_order_release);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_keyMutex);
+        g_virtualKeys.clear();
+    }
 }
 
 } // namespace portable

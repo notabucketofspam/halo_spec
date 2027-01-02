@@ -48,14 +48,14 @@ extern "C" HRESULT WINAPI DirectInput8Create(HINSTANCE hinst, DWORD dwVersion, R
     return g_realDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
     switch (ul_reason_for_call) {
     case DLL_PROCESS_ATTACH:
         DisableThreadLibraryCalls(hModule);
         portable::InstallHooks();
         break;
     case DLL_PROCESS_DETACH:
-        portable::ShutdownHooks();
+        portable::ShutdownHooks(lpReserved != nullptr);
         break;
     default:
         break;
