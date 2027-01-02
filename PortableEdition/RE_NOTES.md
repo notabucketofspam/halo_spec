@@ -99,10 +99,21 @@ When clicking **Multiplayer -> Internet**, Halo CE's UI enters an update-check t
   - Reads `Version` (`FUN_0057adb0`) and `DistID` (`FUN_0057ae40`), waits for proxy detection (`DAT_006bdba0 == 1`), and calls `FUN_005c0f70(0x28b5, version, distId, 0x57aeb0, 1, 0)` (GameSpy `ptCheckForPatch`).
   - Callback `0x0057aeb0` sets `DAT_0063acfc = 2` (no update) or `3` (update available).
   - If an update is accepted, `FUN_004a7830 -> FUN_0057a9f0` writes `currentupdate.cfg` and spawns `haloupdate.exe` (`0x00611810`).
-- **UI transition (`FUN_004a7850`)**:
-  - When `FUN_0057a920()` returns `0` or `2`, `FUN_004a7850` immediately sets `DAT_006b42bc = 1` (queried by `FUN_004a7840` to allow entering the Internet server browser), sets `DAT_006b42bd = 1` (stops polling), and starts the short UI transition timer into the server list.
+- **UI transition (`FUN_004a7780`, `FUN_004a7850`, `FUN_004a7840`, `FUN_0049d850`, `FUN_0049cc90`, `FUN_0049ab90`)**:
+  - Selecting **Internet** invokes `FUN_004a7780` (event handler table `0x0062ddc0`), which resets `DAT_006b42bc = 0` and `DAT_006b42bd = 0`, and opens stock `ui.map`'s "Checking for updates" widget unconditionally.
+  - Each render frame, `FUN_0049d850` runs the widget's `game_data_inputs` callbacks from table `0x0062e108` — invoking `FUN_004a7850(widget)` (`void __cdecl`, table entry `0x0062e1e8`, index `0x38`) **before** checking `if (*(uint8_t*)(widget + 0x10) == 0) return;` (the widget's visibility flag).
+  - When `FUN_0057a920()` returns `0` or `2`, `FUN_004a7850` sets `DAT_006b42bc = 1`, `DAT_006b42bd = 1` (stops polling), `*(uint32_t*)(widget + 0x18) = FUN_00449b80()` (`creation_time` in ms), and schedules a visible fade-out timer before closing:
+    - First visit (`DAT_0062e101 != 0`, initialized to `1` in `.data`): `ms_to_auto_close` (`widget + 0x1C`) = `750` (`0x2ee`), `ms_to_fade_out` (`widget + 0x20`) = `500` (**1.25 s total**), then clears `DAT_0062e101 = 0`.
+    - Subsequent visits (`DAT_0062e101 == 0`): `ms_to_auto_close` = `300`, `ms_to_fade_out` = `300` (**600 ms total**).
+  - During the UI tick (`FUN_0049ae10` -> `FUN_0049cc90`), once `ms_to_auto_close + ms_to_fade_out <= DAT_006b4024 - creation_time` (with `ms_to_auto_close == 1` also clearing `widget[0x10] = 0`), `FUN_0049cc90` closes the root widget via `FUN_0049ab90(root)`.
+  - `FUN_0049ab90` fires event `0x19` (on-close), calling `FUN_004a7840()` (`uint8_t __cdecl (void)`, table `0x0062ddc0` entry `0x0062e098`, index `0xb6`), which simply returns `DAT_006b42bc`. When it returns `1`, `FUN_0049ab90` calls `FUN_0049f450` to open the Internet server browser widget.
 
 ### Hook Implementation (`PortableEdition/portable_hooks.cpp`)
-- **Target VA**: `0x0057A920` (`FUN_0057a920`), calling convention `int __cdecl (void)` (0 arguments, returns `int` in `EAX`, plain `RET`).
-- **Safety guard**: Verifies `GetModuleHandleW(nullptr) == 0x00400000`, checks memory commit/readability via `VirtualQuery`, and validates the exact 19-byte prologue (`55 8B EC 83 E4 F8 81 EC 14 01 00 00 83 3D FC AC 63 00 FF`) before installing the MinHook inline detour.
-- **Detour behavior**: `HookedHaloCheckForUpdate()` immediately returns `2` ("up to date / no update available"), bypassing thread creation, `currentupdate.cfg` cleanup, and the defunct `hpcup.bungie.net` HTTP request while leaving Winsock/WinINet untouched for HAC2 and the server browser.
+- **Update-check poll detour (`0x0057A920`, `FUN_0057a920`)**:
+  - Calling convention: `int __cdecl (void)` (0 arguments, returns `int` in `EAX`, plain `RET`).
+  - Guarded by `GetModuleHandleW(nullptr) == 0x00400000`, `VirtualQuery` commit/readability check, and exact 19-byte prologue match (`55 8B EC 83 E4 F8 81 EC 14 01 00 00 83 3D FC AC 63 00 FF`).
+  - `HookedHaloCheckForUpdate()` immediately returns `2` ("up to date / no update available"), bypassing thread creation (`FUN_0057a8c0`), `currentupdate.cfg` cleanup, and the defunct `hpcup.bungie.net` HTTP request while leaving Winsock/WinINet untouched for HAC2 and the server browser.
+- **UI popup skip detour (`0x004A7850`, `FUN_004a7850`)**:
+  - Calling convention: `void __cdecl (void* widget)` (1 stack argument, plain `RET`).
+  - Guarded by the same `InstallHaloVaHookLocked` checks and exact 21-byte prologue match (`55 8B 6C 24 08 56 57 8B 7D 34 8B 47 2C 8B 48 2C A0 BD 42 6B 00`), installed only after `FUN_0057a920` is hooked.
+  - `HookedHaloUpdateCheckWidget(void* widget)` calls the original `FUN_004a7850(widget)` (so Halo CE itself sets `DAT_006b42bc = 1`, `DAT_006b42bd = 1`, and `DAT_0062e101 = 0` with no direct global writes), then sets `widget[0x10] = 0` (hiding the widget before `FUN_0049d850` draws a single frame), backdates `creation_time` (`widget + 0x18`) by `1000 ms`, and sets `ms_to_auto_close` (`widget + 0x1C`) = `1` and `ms_to_fade_out` (`widget + 0x20`) = `0`. On the very next `FUN_0049cc90` tick, `FUN_0049ab90` closes the hidden widget and `FUN_004a7840() == 1` immediately opens the Internet server browser.

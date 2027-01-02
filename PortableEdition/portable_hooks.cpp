@@ -49,10 +49,13 @@ using SHGetKnownFolderPath_t = HRESULT(WINAPI*)(REFKNOWNFOLDERID, DWORD, HANDLE,
 using LoadLibraryExW_t = HMODULE(WINAPI*)(LPCWSTR, HANDLE, DWORD);
 
 // Halo CE 1.0.10 (01.00.10.0621) legacy online update-check poll/launcher (FUN_0057a920)
+// and "Checking for updates" UI widget update callback (FUN_004a7850)
 using HaloCheckForUpdate_t = int(__cdecl*)();
+using HaloUpdateCheckWidget_t = void(__cdecl*)(void*);
 
 constexpr uintptr_t kHaloImageBase = 0x00400000;
 constexpr uintptr_t kHaloCheckForUpdateVa = 0x0057A920;
+constexpr uintptr_t kHaloUpdateCheckWidgetVa = 0x004A7850;
 // Expected prologue at 0x0057A920:
 //   55                         push ebp
 //   8B EC                      mov  ebp, esp
@@ -63,6 +66,20 @@ constexpr uint8_t kHaloCheckForUpdateSig[] = {
     0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8,
     0x81, 0xEC, 0x14, 0x01, 0x00, 0x00,
     0x83, 0x3D, 0xFC, 0xAC, 0x63, 0x00, 0xFF,
+};
+// Expected prologue at 0x004A7850:
+//   55                         push ebp
+//   8B 6C 24 08                mov  ebp, dword ptr [esp + 8]
+//   56                         push esi
+//   57                         push edi
+//   8B 7D 34                   mov  edi, dword ptr [ebp + 0x34]
+//   8B 47 2C                   mov  eax, dword ptr [edi + 0x2c]
+//   8B 48 2C                   mov  ecx, dword ptr [eax + 0x2c]
+//   A0 BD 42 6B 00             mov  al, byte ptr [0x006b42bd]
+constexpr uint8_t kHaloUpdateCheckWidgetSig[] = {
+    0x55, 0x8B, 0x6C, 0x24, 0x08, 0x56, 0x57,
+    0x8B, 0x7D, 0x34, 0x8B, 0x47, 0x2C, 0x8B, 0x48, 0x2C,
+    0xA0, 0xBD, 0x42, 0x6B, 0x00,
 };
 
 // Per-slot trampolines so distinct target addresses (if a DLL wraps rather than forwards)
@@ -91,6 +108,7 @@ struct ShellTrampolines {
 
 LoadLibraryExW_t g_origLoadLibraryExW = nullptr;
 HaloCheckForUpdate_t g_origHaloCheckForUpdate = nullptr;
+HaloUpdateCheckWidget_t g_origHaloUpdateCheckWidget = nullptr;
 
 std::string g_exeDir;
 std::string g_iniPath;
@@ -744,16 +762,90 @@ HRESULT WINAPI HookedSHGetKnownFolderPath(REFKNOWNFOLDERID rfid, DWORD dwFlags, 
 }
 
 // ============================================================================
-// Halo CE Legacy Online Update Check Detour (FUN_0057a920)
+// Halo CE Legacy Online Update Check Detours (FUN_0057a920 & FUN_004a7850)
 // ============================================================================
 
 // Short-circuits haloce.exe's defunct GameSpy/Bungie update check
 // (http://hpcup.bungie.net/motd/vercheck.asp) triggered on Multiplayer -> Internet.
 // Returning 2 ("no update available / up to date") causes FUN_004a7850 to set
-// DAT_006b42bc = 1 and transition cleanly into the Internet server browser without
-// spawning the background HTTP thread (FUN_0057a8c0) or touching currentupdate.cfg.
+// DAT_006b42bc = 1 and DAT_006b42bd = 1 without spawning the background HTTP
+// thread (FUN_0057a8c0) or touching currentupdate.cfg.
 int __cdecl HookedHaloCheckForUpdate() {
     return 2;
+}
+
+// Skips the stock ui.map "Checking for updates" dialog popup completely.
+// FUN_0049d850 invokes FUN_004a7850(widget) before rendering the widget, then
+// returns immediately if widget[0x10] (visible) == 0. Normally FUN_004a7850 sets
+// a 750ms+500ms (first visit) or 300ms+300ms (subsequent) auto-close/fade timer.
+// Letting the original callback run sets DAT_006b42bc = 1 and DAT_006b42bd = 1
+// (via our FUN_0057a920 hook returning 2); we then hide the widget and expire
+// its auto-close timer (ms_to_auto_close = 1, ms_to_fade_out = 0) so FUN_0049cc90
+// immediately closes it via FUN_0049ab90 -> FUN_004a7840() == 1 -> FUN_0049f450
+// (Internet server browser) without rendering a single frame of the popup.
+void __cdecl HookedHaloUpdateCheckWidget(void* widget) {
+    if (g_origHaloUpdateCheckWidget) {
+        g_origHaloUpdateCheckWidget(widget);
+    }
+    if (!widget) {
+        return;
+    }
+
+    auto* w = static_cast<uint8_t*>(widget);
+    w[0x10] = 0; // Hide widget before FUN_0049d850 draws it or its children
+
+    auto* msToAutoClose = reinterpret_cast<uint32_t*>(w + 0x1C);
+    if (*msToAutoClose != 1) {
+        *reinterpret_cast<uint32_t*>(w + 0x18) -= 1000; // Backdate creation_time
+        *msToAutoClose = 1;                             // Nonzero auto-close + hide sentinel
+        *reinterpret_cast<uint32_t*>(w + 0x20) = 0;     // Zero fade-out duration
+    }
+}
+
+// Must be called with g_hookMutex held.
+template <typename FnPtr>
+bool InstallHaloVaHookLocked(uintptr_t targetVa, const uint8_t* expectedSig, size_t sigLen,
+                             FnPtr detour, FnPtr* outOrig) {
+    auto* target = reinterpret_cast<const uint8_t*>(targetVa);
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (VirtualQuery(target, &mbi, sizeof(mbi)) != sizeof(mbi)) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT) {
+        return false;
+    }
+    constexpr DWORD kReadableMask =
+        PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & kReadableMask) == 0 || (mbi.Protect & PAGE_GUARD) != 0) {
+        return false;
+    }
+    uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if (targetVa + sigLen > regionEnd) {
+        return false;
+    }
+
+    if (std::memcmp(target, expectedSig, sigLen) != 0) {
+        return false;
+    }
+
+    void* targetPtr = reinterpret_cast<void*>(targetVa);
+    if (!g_hookedTargets.insert(targetPtr).second) {
+        return false;
+    }
+
+    if (MH_CreateHook(targetPtr, reinterpret_cast<void*>(detour),
+                      reinterpret_cast<void**>(outOrig)) != MH_OK) {
+        g_hookedTargets.erase(targetPtr);
+        return false;
+    }
+    if (MH_EnableHook(targetPtr) != MH_OK) {
+        MH_RemoveHook(targetPtr);
+        g_hookedTargets.erase(targetPtr);
+        *outOrig = nullptr;
+        return false;
+    }
+    return true;
 }
 
 // Must be called with g_hookMutex held.
@@ -763,45 +855,15 @@ void InstallHaloUpdateCheckSkipHookLocked() {
         return;
     }
 
-    auto* target = reinterpret_cast<const uint8_t*>(kHaloCheckForUpdateVa);
-    MEMORY_BASIC_INFORMATION mbi = {};
-    if (VirtualQuery(target, &mbi, sizeof(mbi)) != sizeof(mbi)) {
-        return;
-    }
-    if (mbi.State != MEM_COMMIT) {
-        return;
-    }
-    constexpr DWORD kReadableMask =
-        PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if ((mbi.Protect & kReadableMask) == 0 || (mbi.Protect & PAGE_GUARD) != 0) {
-        return;
-    }
-    uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    if (kHaloCheckForUpdateVa + sizeof(kHaloCheckForUpdateSig) > regionEnd) {
+    if (!InstallHaloVaHookLocked(kHaloCheckForUpdateVa, kHaloCheckForUpdateSig,
+                                 sizeof(kHaloCheckForUpdateSig), &HookedHaloCheckForUpdate,
+                                 &g_origHaloCheckForUpdate)) {
         return;
     }
 
-    if (std::memcmp(target, kHaloCheckForUpdateSig, sizeof(kHaloCheckForUpdateSig)) != 0) {
-        return;
-    }
-
-    void* targetPtr = reinterpret_cast<void*>(kHaloCheckForUpdateVa);
-    if (!g_hookedTargets.insert(targetPtr).second) {
-        return;
-    }
-
-    if (MH_CreateHook(targetPtr, reinterpret_cast<void*>(&HookedHaloCheckForUpdate),
-                      reinterpret_cast<void**>(&g_origHaloCheckForUpdate)) != MH_OK) {
-        g_hookedTargets.erase(targetPtr);
-        return;
-    }
-    if (MH_EnableHook(targetPtr) != MH_OK) {
-        MH_RemoveHook(targetPtr);
-        g_hookedTargets.erase(targetPtr);
-        g_origHaloCheckForUpdate = nullptr;
-        return;
-    }
+    InstallHaloVaHookLocked(kHaloUpdateCheckWidgetVa, kHaloUpdateCheckWidgetSig,
+                            sizeof(kHaloUpdateCheckWidgetSig), &HookedHaloUpdateCheckWidget,
+                            &g_origHaloUpdateCheckWidget);
 }
 
 // ============================================================================
