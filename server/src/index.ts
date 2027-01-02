@@ -1766,7 +1766,7 @@ socket.on("message", (msg, rinfo) => {
     if (masterClient && masterClient.handleIncomingQr2(msg, rinfo.address, rinfo.port)) {
       return;
     }
-    const reply = handleQr2Packet(msg, serverInfo);
+    const reply = handleQr2Packet(msg, serverInfo, getConnectedQr1Players());
     if (reply) {
       logPacket("net", "->", peerId, reply.length, "QR2", `type=0x${reply[0].toString(16).padStart(2, "0")}`);
       socket.send(reply, rinfo.port, rinfo.address);
