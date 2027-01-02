@@ -117,3 +117,42 @@ When clicking **Multiplayer -> Internet**, Halo CE's UI enters an update-check t
   - Calling convention: `void __cdecl (void* widget)` (1 stack argument, plain `RET`).
   - Guarded by the same `InstallHaloVaHookLocked` checks and exact 21-byte prologue match (`55 8B 6C 24 08 56 57 8B 7D 34 8B 47 2C 8B 48 2C A0 BD 42 6B 00`), installed only after `FUN_0057a920` is hooked.
   - `HookedHaloUpdateCheckWidget(void* widget)` calls the original `FUN_004a7850(widget)` (so Halo CE itself sets `DAT_006b42bc = 1`, `DAT_006b42bd = 1`, and `DAT_0062e101 = 0` with no direct global writes), then sets `widget[0x10] = 0` (hiding the widget before `FUN_0049d850` draws a single frame), backdates `creation_time` (`widget + 0x18`) by `1000 ms`, and sets `ms_to_auto_close` (`widget + 0x1C`) = `1` and `ms_to_fade_out` (`widget + 0x20`) = `0`. On the very next `FUN_0049cc90` tick, `FUN_0049ab90` closes the hidden widget and `FUN_004a7840() == 1` immediately opens the Internet server browser.
+
+---
+
+## 5. Single-Instance Check (`FUN_00546180`)
+
+Halo CE enforces its single-instance limit at the very beginning of `WinMain` (`0x005445e0`) via `FUN_00546180(0)` (`void __cdecl FUN_00546180(DWORD mode)`), its sole call site in `haloce.exe`.
+
+### Verified Addresses, APIs & Identifiers
+- **Call site in `WinMain`**: `0x00544618` (`XOR EBX, EBX; PUSH EBX; CALL 0x00546180` — bytes `33 DB 53 E8 63 1B 00 00`), immediately after `CALL 0x00582590` (`0x00544610`, which loads `strings.dll` and reads `LangID`).
+- **Globals**:
+  - `DAT_006bd1d0`: `HANDLE` for the created mutex. Only referenced inside `FUN_00546180` and at `WinMain` exit (`0x00544df9`: `if (DAT_006bd1d0 != NULL) { CloseHandle(DAT_006bd1d0); DAT_006bd1d0 = NULL; }`).
+  - `DAT_006399ac`: stores `mode` (`0` = client, `1` = dedicated server, `-1` on failure/exit).
+  - `DAT_006bd1d4`: acquired slot index (`0` for client, `0..7` for dedicated server, `-1` on failure).
+- **Mutex name pointer table** (`0x006399b0`, 9 entries):
+  - Index `0` (client, `mode == 0`, VA `0x0061090c`): `"Global\\{cff2f1a0-500e-4fae-a789-ceaa827d8c08}"` (skips the 7-byte `"Global\\"` prefix if `GetVersionExA` reports `dwMajorVersion < 5`).
+  - Indices `1..8` (dedicated server, `mode == 1`, VAs `0x006108dc` down to `0x0061078c` in `-0x30` steps): `"Global\\{38642482-262e-4413-bd01-01b4ccd937ae}1"` .. `"...}8"`.
+- **Window name string**: `"Halo"` at `0x00610784` (passed as both `lpClassName` and `lpWindowName` to `FindWindowA`).
+- **Win32 APIs called in `FUN_00546180`**:
+  - `GetVersionExA` (`0x005461ac`, IAT `0x005df154`)
+  - `CreateMutexA(NULL, TRUE, lpName)` (`0x00546206`, IAT `0x005df2f8`)
+  - `GetLastError()` (`0x0054620d`, IAT `0x005df280`) — checked against `ERROR_ALREADY_EXISTS` (`0xb7`)
+  - `CloseHandle` (`0x00546223`, `0x0054627d`, IAT `0x005df2f0`)
+  - `FindWindowA("Halo", "Halo")` (`0x005462ad`, IAT `0x005df398`)
+  - On duplicate with an existing window: `GetWindowPlacement` (`0x005462c7`), `SetForegroundWindow` (`0x005462ce`), `ShowWindow(hWnd, SW_RESTORE)` (`0x005462de`), then `_exit(1)` (`0x005462e6`, `CALL 0x005cabb4`).
+  - On duplicate with no window found (or `mode == 1`): `FUN_00582060(0x92, (char *)0x7e, 1)` (`0x005462f4`, fatal error dialog).
+- **Key conditional branches**:
+  - `0x00546211`: `CMP ESI, 0xb7` -> `0x0054621c`: `JNZ 0x00546230` (`75 12`) — skips `CloseHandle` and records success if not `ERROR_ALREADY_EXISTS`.
+  - `0x00546254`: `CMP ESI, 0xb7` -> `0x0054625c`: `JZ 0x00546275` (`74 17`) — post-loop branch into the cleanup + focus/exit path (`0x00546275` -> `0x00546299` -> `_exit(1)`).
+- **Built-in CLI flag**: **None.** `FUN_00546180(0)` runs before `WinMain` copies `lpCmdLine` or calls `FUN_00545b70`, and takes a hardcoded `0`.
+
+### Load Timing vs. `dinput8.dll` & Import Table Audit
+- **Executes BEFORE `dinput8.dll` loads**: `FUN_00546180(0)` runs at `0x00544618`, whereas `LoadLibraryA("dinput8.dll")` (`0x0061048c`) does not run until `0x00544ade` (after `strings.dll`, `FIRSTRUN`/`eula.dll`, CLI parsing, `FUN_00445230`, `d3d9.dll`, and `dsound.dll`). A duplicate instance therefore cannot hook `CreateMutexA` from its own `dinput8.dll` in time.
+- **Static Import Table (`RVA 0x213680`) — all Windows KnownDLLs**:
+  - `KERNEL32.dll` (157), `USER32.dll` (67), `GDI32.dll` (10), `ADVAPI32.dll` (26), `ole32.dll` (5), `OLEAUT32.dll` (2).
+  - Because every static import is a Windows KnownDLL, none can be shadowed from the game directory as a drop-in proxy before `WinMain`.
+- **Delay-Load Import Table (`RVA 0x213218`)**:
+  - `WS2_32.dll`, `DSOUND.dll`, `WINMM.dll`, `vorbisfile.dll`, `SHELL32.dll`, `binkw32.dll`, `WININET.dll`, `VERSION.dll`, `WSOCK32.dll` — all delay-loaded, so none load before `WinMain` or before `0x00544618`.
+- **Only local DLL loaded before `FUN_00546180`**: `strings.dll` (`LoadLibraryA("strings.dll")` inside `FUN_00582590` at `0x00544610`), which is a ~1.46 MB resource DLL (0 exports, ~1.07 MB `.rsrc`) passed directly to `LoadStringA`/`FindResourceExA`, making it awkward to proxy cleanly.
+- **Zero-patch bypass inside `dinput8.dll` (via Instance #1)**: Although Instance #2's `dinput8.dll` loads too late to intercept its own `CreateMutexA`, **Instance #1's** `dinput8.dll` can release the mutex right after loading (`0x00544ade`) by closing and nulling `*(HANDLE*)0x006bd1d0` (guarded by `GetModuleHandleW(nullptr) == 0x00400000`). Because `DAT_006bd1d0` is never used again until `WinMain`'s null-checked `CloseHandle` at `0x00544df9`, destroying the mutex in each running instance allows subsequent instances to pass `FUN_00546180(0)` cleanly with zero EXE patches and no extra proxy DLLs (only caveat: launching two instances simultaneously before Instance #1 reaches `0x00544ade`, or running alongside an un-shimmed stock instance).
