@@ -10,3 +10,5 @@ package-lock.json
 *proj.user
 dist/
 *.tsbuildinfo
+Release/
+Debug/
