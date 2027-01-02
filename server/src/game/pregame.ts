@@ -13,13 +13,19 @@ export const BITSTREAM_MSG_PROTOCOL_PARAMS = 0x22;
 
 /**
  * Channel 1 opcodes permitted before `CH0 0x1a` (`ready`) is received.
- * In `haloce.exe:0x004dd760` (`net_message_dispatch`), any in-game Channel 1 opcode
- * received while `DAT_006b47b0 != 1` leaves `local_97 == 0` and immediately triggers
- * `FUN_004dc740()` -> GT2 `0x68` close.
+ *
+ * In retail `haloce.exe:0x004decc0`, `FUN_004ef910` (the `CH1 0x22` handler) is
+ * gated on `DAT_006b8240 == 1`, which is permanently `0` (0 writes in the binary;
+ * retail `haloceded.exe:0x004d89f0` likewise has `DAT_00620a10 == 0` and never
+ * transmits `0x22`). Sending `0x22` causes `FUN_004ef910` to return without
+ * calling `FUN_004efea0`/`FUN_004eff80`, leaving `local_97 == 0` so `FUN_004decc0`
+ * calls `FUN_004dc740` and returns `0`. If `0x22` is the last packet drained by
+ * `FUN_004de5d0` in a frame (common over WAN jitter, masked on localhost), the
+ * client disconnects with GT2 `0x68` ("Lost network connection.").
+ * Therefore only `CH1 0x21` (Server Info) is permitted pre-ready.
  */
 export const PREGAME_ALLOWED_CH1_OPCODES: ReadonlySet<number> = new Set<number>([
   BITSTREAM_MSG_SERVER_INFO,
-  BITSTREAM_MSG_PROTOCOL_PARAMS,
 ]);
 
 export interface PayloadGateResult {
@@ -32,7 +38,7 @@ export interface PayloadGateResult {
  * Single pre-ready outbound payload gate (HALO_CE_NETWORK_SPEC.md §4.1):
  * - Channel 0 frames (`outer_mode === 0`) are always permitted pre-ready.
  * - Channel 1 frames (`outer_mode === 1`) are blocked while `!isReady` unless the
- *   opcode is in `PREGAME_ALLOWED_CH1_OPCODES` (`0x21` Server Info, `0x22` Protocol Params).
+ *   opcode is in `PREGAME_ALLOWED_CH1_OPCODES` (`0x21` Server Info only).
  */
 export function checkPreReadyPayloadGate(
   isReady: boolean,

@@ -11,7 +11,6 @@ import {
   REJECT_REASON_LABELS,
   REJECT_REASON_MAP_CHECKSUM,
   checkPreReadyPayloadGate,
-  encodeProtocolParams22,
   encodeServerInfo21,
   type RosterPlayer,
 } from "./game/pregame.js";
@@ -181,7 +180,6 @@ const mapChecksum = resolveMapChecksum(serverInfo.mapname, cli.checksumOverride)
 const MOTD_TEXT = "Welcome to Clean-Room Halo CE TS Server";
 
 let serverState = 0; // 0 = loading, 1 = active
-let protocolParamsCounter = 0;
 const slots: (ClientSlot | null)[] = Array.from({ length: MAX_SLOTS }, () => null);
 const peers = new Map<string, Gt2PeerSession>();
 const pendingChallenges = new Map<string, Buffer>();
@@ -1489,20 +1487,16 @@ function handleChannel0GamePayload(peer: Gt2PeerSession, payload: Buffer): void 
       `[JOIN] ${peer.id} slot=${slot.index} player=${slot.player.name} numplayers=${serverInfo.numplayers}/${serverInfo.maxplayers}`,
     );
 
-    // Send Channel 1 0x22 unicast, broadcast updated Channel 1 0x21 roster to ALL
-    // connected peers (haloceded.exe:FUN_004cc5b0 -> FUN_004cc380 so existing clients
-    // populate roster[slot.index] with the new player's name/color/machineIndex before
-    // 0x07 arrives), and send Channel 0 0x0a unicast.
-    const counter = protocolParamsCounter & 0x03;
-    protocolParamsCounter = (protocolParamsCounter + 1) & 0x03;
-    const pkt22 = encodeProtocolParams22(counter);
+    // Broadcast updated Channel 1 0x21 roster to ALL connected peers
+    // (haloceded.exe:FUN_004cc5b0 -> FUN_004cc380 so existing clients populate
+    // roster[slot.index] with the new player's name/color/machineIndex before
+    // 0x07 arrives), then send Channel 0 0x0a unicast.
+    // Do NOT send CH1 0x22: retail haloceded.exe:FUN_004d89f0 has DAT_00620a10 == 0
+    // (never sends 0x22) and retail haloce.exe:FUN_004ef910 has DAT_006b8240 == 0,
+    // which leaves local_97 == 0 in FUN_004decc0 and triggers GT2 0x68 disconnect
+    // whenever 0x22 lands in its own client frame over WAN.
     const pkt21 = buildServerInfo21Packet();
     const pkt0a = encodeBeginGame0a(0);
-    logger.info(
-      "lifecycle",
-      `[JOIN ->] ${peer.id} CH1 0x22 len=${pkt22.length} counter=${counter}`,
-    );
-    sendPeerReliable(peer, pkt22);
     logger.info(
       "lifecycle",
       `[JOIN ->] ${peer.id} CH1 0x21 len=${pkt21.length} players=${serverInfo.numplayers} serverState=${serverState}`,

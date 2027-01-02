@@ -320,7 +320,7 @@ describe("Pre-game CH0/CH1 handshake decode & exact 3-packet [JOIN] trace", () =
 });
 
 describe("Single pre-ready Channel 1 gate across 15+ sim ticks (500+ ms WAN map-load window)", () => {
-  it("allows only CH0 frames and CH1 0x21/0x22 before ready, and blocks every in-game CH1 opcode", () => {
+  it("allows only CH0 frames and CH1 0x21 before ready, and blocks CH1 0x22 and every in-game CH1 opcode", () => {
     const allowedPreReady = [
       encodeServerChallenge04({
         challenge: Buffer.from("A8282BBF", "ascii"),
@@ -331,7 +331,6 @@ describe("Single pre-ready Channel 1 gate across 15+ sim ticks (500+ ms WAN map-
       encodeServerPong03(100, 200),
       encodeMachineRejected06(2),
       encodeBeginGame0a(0),
-      encodeProtocolParams22(0),
       encodeServerInfo21({
         serverName: "HALO SERVER",
         mapName: "bloodgulch",
@@ -344,6 +343,13 @@ describe("Single pre-ready Channel 1 gate across 15+ sim ticks (500+ ms WAN map-
       assert.equal(checkPreReadyPayloadGate(false, pkt).allowed, true);
       assert.equal(checkPreReadyPayloadGate(true, pkt).allowed, true);
     }
+
+    // Retail haloce.exe:0x004ef910 has DAT_006b8240 == 0, so CH1 0x22 leaves local_97 == 0
+    // in FUN_004decc0 and triggers GT2 0x68 over WAN when split across a client frame boundary.
+    const gate22 = checkPreReadyPayloadGate(false, encodeProtocolParams22(0));
+    assert.equal(gate22.allowed, false, "CH1 0x22 must be blocked pre-ready");
+    assert.equal(gate22.outerMode, 1);
+    assert.equal(gate22.opcode, BITSTREAM_MSG_PROTOCOL_PARAMS);
 
     const blockedPreReady = [
       encodeObjectDelete00(10),
@@ -458,7 +464,7 @@ describe("Single pre-ready Channel 1 gate across 15+ sim ticks (500+ ms WAN map-
       team: 0,
       playerListIndex: 1,
     };
-    assert.equal(sendGated(peer1.peer, peer1Ready, encodeProtocolParams22(0), true), true);
+    assert.equal(sendGated(peer1.peer, peer1Ready, encodeProtocolParams22(0), true), false);
     assert.equal(
       sendGated(
         peer1.peer,
@@ -478,9 +484,9 @@ describe("Single pre-ready Channel 1 gate across 15+ sim ticks (500+ ms WAN map-
       true,
     );
     assert.equal(sendGated(peer1.peer, peer1Ready, encodeBeginGame0a(0), true), true);
-    assert.equal(peer1.peer.getPendingReliableCount(), 3);
+    assert.equal(peer1.peer.getPendingReliableCount(), 2);
 
-    // Clear the 3 initial join-accept datagrams; now simulate 20 sim ticks (~667 ms WAN map load)
+    // Clear the 2 initial join-accept datagrams; now simulate 20 sim ticks (~667 ms WAN map load)
     peer1.sent.length = 0;
     peer0.sent.length = 0;
 
@@ -588,7 +594,12 @@ describe("Single pre-ready Channel 1 gate across 15+ sim ticks (500+ ms WAN map-
       1,
       "only sendPeerUnreliable should call .sendUnreliablePayload()",
     );
-    assert.match(indexSrc, /\[JOIN ->\] .*CH1 0x22/);
+    assert.doesNotMatch(
+      indexSrc,
+      /encodeProtocolParams22\(/,
+      "server/src/index.ts must not send CH1 0x22 (retail haloce.exe:0x004ef910 has DAT_006b8240==0 and disconnects with GT2 0x68 over WAN)",
+    );
+    assert.doesNotMatch(indexSrc, /\[JOIN ->\] .*CH1 0x22/);
     assert.match(indexSrc, /\[JOIN ->\] .*CH1 0x21/);
     assert.match(indexSrc, /\[JOIN ->\] .*CH0 0x0a/);
   });
